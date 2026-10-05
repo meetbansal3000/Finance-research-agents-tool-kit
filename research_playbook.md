@@ -12,6 +12,7 @@
 8. Research only, no buy/sell calls. Give the bull case, the bear case, and what would change the picture.
 9. Save each output to `/reports/TICKER_task_YYYY-MM-DD.md`.
 10. Stay inside this project folder. Ask before installing anything new.
+11. Never do arithmetic yourself, always call the calculation toolkit in `/tools/calc/`.
 
 ---
 
