@@ -16,7 +16,7 @@ import datetime
 from typing import Dict, Any, List, Optional
 
 from tools.ledger import ProvenanceLedger
-from tools.nvidia_client import NvidiaNimClient, DEFAULT_MODEL, SUPPORTED_MODELS
+from tools.nvidia_client import NvidiaNimClient, DEFAULT_MODEL, SUPPORTED_MODELS, ACTIVE_MODELS
 
 
 class NvidiaResearchAgent:
@@ -175,11 +175,7 @@ class NvidiaResearchAgent:
         Execute multi-model cross-examination across multiple NVIDIA NIM architectures
         (e.g., Nemotron 70B, Llama 3.1 70B, Mixtral 8x22B) to eliminate single-model bias.
         """
-        target_models = models or [
-            "nvidia/nemotron-3-ultra-550b-a55b",
-            "nvidia/nemotron-3.5-lightning-30b-a3b",
-            "meta/llama-3.1-70b-instruct",
-        ]
+        target_models = models or list(ACTIVE_MODELS)
 
         responses: Dict[str, Any] = {}
         for m in target_models:
@@ -196,6 +192,8 @@ class NvidiaResearchAgent:
                 ],
                 model=m,
                 temperature=0.2,
+                max_tokens=900,
+                enable_thinking=False,
                 ledger=self.ledger,
                 ticker=ticker,
                 task_label=f"consensus_{m.replace('/', '_')}",

@@ -646,11 +646,14 @@ class FilingExtractor:
         if not ug:
             raise ValueError("SEC EDGAR us-gaap facts unavailable for Apple Inc. (CIK0000320193)")
 
-        # Discover anchor Form 10-K from Revenues
+        # Discover anchor Form 10-K from Revenues (prefer original FY25 filing over FY26 comparative column)
         rev_units = ug.get("RevenueFromContractWithCustomerExcludingAssessedTax", {}).get("units", {}).get("USD", [])
         m_rev = [u for u in rev_units if u.get("form") == "10-K" and u.get("end") == "2025-09-27" and u.get("accn")]
-        target_accn = m_rev[-1]["accn"] if m_rev else "0000320193-25-000079"
-        target_fy = m_rev[-1].get("fy", 2025) if m_rev else 2025
+        m_rev = sorted(m_rev, key=lambda x: (str(x.get("filed", "")), str(x.get("accn", ""))))
+        m_rev_fy25 = [u for u in m_rev if "-25-" in str(u.get("accn", ""))]
+        anchor_rev = m_rev_fy25[0] if m_rev_fy25 else (m_rev[0] if m_rev else None)
+        target_accn = anchor_rev["accn"] if anchor_rev else "0000320193-25-000079"
+        target_fy = anchor_rev.get("fy", 2025) if anchor_rev else 2025
 
         def get_required_fact(concept_candidates: List[str], end_d: str = "2025-09-27", is_instant: bool = True) -> Tuple[float, str]:
             for concept in concept_candidates:
@@ -918,8 +921,6 @@ class FilingExtractor:
                     accession=target_accn,
                     notes=f"{k}: \"{item['snippet']}\""
                 )
-        return data
-
         return data
 
     def fetch_form_20f_financials(self, ticker: str, cik: str, ledger: Optional[ProvenanceLedger] = None) -> Dict[str, Any]:

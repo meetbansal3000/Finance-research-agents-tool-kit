@@ -33,6 +33,13 @@ from tools.ledger import ProvenanceLedger
 DEFAULT_NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
 DEFAULT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b"
 
+ACTIVE_MODELS = [
+    "nvidia/nemotron-3-ultra-550b-a55b",
+    "nvidia/nemotron-3.5-lightning-30b-a3b",
+    "poolside/laguna-xs-2.1",
+]
+
+# Legacy + active registry retained for backwards-compatible callers/tests
 SUPPORTED_MODELS = [
     "nvidia/nemotron-3-ultra-550b-a55b",
     "nvidia/nemotron-3.5-lightning-30b-a3b",
@@ -114,8 +121,12 @@ class NvidiaNimClient:
         return bool(self.api_keys and not self.offline_mode)
 
     def get_supported_models(self) -> List[str]:
-        """Return list of recommended NVIDIA NIM models."""
+        """Return list of supported NVIDIA NIM models."""
         return list(SUPPORTED_MODELS)
+
+    def get_active_models(self) -> List[str]:
+        """Return verified live-active NVIDIA NIM models (excluding EOL models)."""
+        return list(ACTIVE_MODELS)
 
     def get_openai_client(self):
         """
@@ -134,8 +145,8 @@ class NvidiaNimClient:
         model: Optional[str] = None,
         temperature: float = 0.2,
         top_p: float = 0.7,
-        max_tokens: int = 2048,
-        enable_thinking: bool = False,
+        max_tokens: int = 4096,
+        enable_thinking: Optional[bool] = None,
         reasoning_budget: Optional[int] = None,
         ledger: Optional[ProvenanceLedger] = None,
         ticker: Optional[str] = None,
@@ -149,9 +160,11 @@ class NvidiaNimClient:
         Records every response to the ProvenanceLedger with source_tag='NVIDIA_NIM_INFERENCE'.
         """
         chosen_model = model or self.default_model
-        # Auto-enable thinking for Nemotron thinking models if not specified
-        if "nemotron" in chosen_model.lower() and enable_thinking is False and "70b" not in chosen_model.lower():
-            enable_thinking = True
+        # Auto-enable bounded thinking for Nemotron thinking models only when not explicitly set
+        if enable_thinking is None:
+            enable_thinking = ("nemotron" in chosen_model.lower() and "70b" not in chosen_model.lower())
+        if enable_thinking and reasoning_budget is None:
+            reasoning_budget = max(256, max_tokens // 2)
 
         start_time = time.time()
         reasoning_content = None
@@ -167,10 +180,28 @@ class NvidiaNimClient:
                     enable_thinking=enable_thinking,
                     reasoning_budget=reasoning_budget,
                 )
-                latency_ms = (time.time() - start_time) * 1000.0
-                content = result["content"]
+                content = (result.get("content") or "").strip()
                 reasoning_content = result.get("reasoning_content")
                 usage = result["usage"]
+
+                # Guard against thinking tokens exhausting max_tokens and leaving empty content
+                if not content and enable_thinking:
+                    retry_res = self._call_nvidia_api_with_failover(
+                        messages=messages,
+                        model=chosen_model,
+                        temperature=temperature,
+                        top_p=top_p,
+                        max_tokens=max_tokens,
+                        enable_thinking=False,
+                        reasoning_budget=None,
+                    )
+                    if (retry_res.get("content") or "").strip():
+                        content = retry_res["content"].strip()
+                        usage = retry_res.get("usage", usage)
+                    elif reasoning_content:
+                        content = str(reasoning_content).strip()
+
+                latency_ms = (time.time() - start_time) * 1000.0
                 offline_fallback = False
                 source_desc = f"NVIDIA NIM ({chosen_model})"
             except Exception as e:
@@ -259,18 +290,28 @@ class NvidiaNimClient:
                 status = http_err.code
                 error_body = http_err.read().decode("utf-8", errors="ignore")
                 last_error = RuntimeError(f"NVIDIA NIM HTTP {status} (Key: {self.get_masked_key()}): {error_body[:200]}")
+                # Fail fast on terminal client/model errors (400, 404, 410 Gone)
+                if status in (400, 404, 410, 422):
+                    raise last_error
                 # Rate limit (429) or quota or auth failure -> Rotate key immediately
                 if status in (401, 403, 429) and len(self.api_keys) > 1:
                     self.rotate_key()
                     time.sleep(0.5)
                     continue
-                elif status in (502, 503, 504):
+                elif status in (500, 502, 503, 504):
                     time.sleep(1.0)
                     continue
                 raise last_error
             except Exception as e:
                 last_error = e
-                if len(self.api_keys) > 1 and "Connection" in str(e):
+                status = getattr(e, "status_code", None)
+                if status in (400, 404, 410, 422):
+                    raise RuntimeError(f"NVIDIA NIM HTTP {status}: {e}") from e
+                if status in (401, 403, 429) and len(self.api_keys) > 1:
+                    self.rotate_key()
+                    time.sleep(0.5)
+                    continue
+                if len(self.api_keys) > 1 and ("Connection" in str(e) or status in (500, 502, 503, 504)):
                     self.rotate_key()
                 time.sleep(0.5)
                 continue
@@ -528,7 +569,9 @@ class NvidiaNimClient:
             messages=messages,
             model=self.default_model,
             temperature=0.2,
+            max_tokens=1400,
             enable_thinking=True,
+            reasoning_budget=512,
             ledger=ledger,
             ticker=ticker,
             task_label="adversarial_critique",

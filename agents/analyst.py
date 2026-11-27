@@ -371,14 +371,15 @@ class AnalystAgent:
         hist_fcf = {}
         hist_fcf_ledger_ids = {}
         for u in us_gaap.get("NetCashProvidedByUsedInOperatingActivities", {}).get("units", {}).get("USD", []):
-            if u.get("form") in ("10-K", "10-Q") and "val" in u:
+            # Filter strictly to full annual 10-K FY periods so 10-Q quarters do not pollute annual FCF
+            if u.get("form") == "10-K" and (u.get("fp") in (None, "FY")) and "val" in u:
                 period_end = u.get("end")
                 fy_key = f"FY{u.get('fy') or (period_end[:4] if period_end else '')}"
                 ocf_v = float(u["val"])
                 ocf_accn = u.get("accn", "")
                 capex_matches = [
                     cu for cu in us_gaap.get("PaymentsToAcquirePropertyPlantAndEquipment", {}).get("units", {}).get("USD", [])
-                    if cu.get("form") in ("10-K", "10-Q") and cu.get("end") == period_end and "val" in cu
+                    if cu.get("form") == "10-K" and (cu.get("fp") in (None, "FY")) and cu.get("end") == period_end and "val" in cu
                 ]
                 capex_v = float(capex_matches[-1]["val"]) if capex_matches else 0.0
                 capex_accn = capex_matches[-1].get("accn", "") if capex_matches else ""
@@ -1114,7 +1115,13 @@ class AnalystAgent:
             "historical_fcf_series": None
         }
 
-    def run_workflow(self, ticker: str, workflow_number: int = 1) -> Dict[str, Any]:
+    def run_workflow(
+        self,
+        ticker: str,
+        workflow_number: int = 1,
+        enable_ai: bool = False,
+        enable_rag: bool = True,
+    ) -> Dict[str, Any]:
         """Execute the specified research workflow and produce audited report and sidecar."""
         data = self.fetch_company_data(ticker)
         curr = data["currency"]
@@ -1249,10 +1256,52 @@ class AnalystAgent:
             notes=f"{ticker} Implied 5-Year FCF CAGR (%)"
         )
 
+        # Dynamic ChromaDB RAG + Optional Live AI Qualitative Synthesis
+        qual_synthesis = {
+            "bullets": [],
+            "rag_sources": [],
+            "kb_chunks_used": 0,
+            "model_used": "deterministic-template",
+            "ai_generated": False,
+        }
+        if enable_rag or enable_ai:
+            try:
+                from tools.rag_synthesis import fetch_rag_grounding, synthesize_qualitative_analysis
+                rag_res = fetch_rag_grounding(
+                    ticker=ticker,
+                    query=f"{data['company_name']} segment drivers competitive moat risks customer concentration capital allocation",
+                    top_k=4,
+                ) if enable_rag else {"hits": [], "context_block": "", "sources": [], "total_indexed": 0}
+                note_payload = data.get("customer_concentration_detail")
+                if not note_payload and data.get("customer_concentration") is not None:
+                    note_payload = {"status": "SUCCESS", "max_customer_concentration_pct": data.get("customer_concentration")}
+                qual_synthesis = synthesize_qualitative_analysis(
+                    ticker=ticker,
+                    company_name=data["company_name"],
+                    role="analyst",
+                    verified_summary={
+                        "rev_growth_pct": round(float(rev_growth_pct), 2),
+                        "op_margin_pct": round(float(op_margin_pct), 2) if op_margin_pct is not None else None,
+                        "implied_growth_pct": round(float(implied_growth), 2),
+                        "period": data.get("period"),
+                    },
+                    rag_data=rag_res,
+                    note_disclosure=note_payload,
+                    ledger=self.ledger,
+                    enable_ai=enable_ai,
+                )
+            except Exception:
+                pass
+        dynamic_qual_block = "\n".join(qual_synthesis.get("bullets") or [])
+
         # Scale units for display
         l_ids = data["ledger_ids"]
         if is_inr:
             # Display in Crore
+            inr_qual_block = dynamic_qual_block or (
+                "- [UNVERIFIED: model memory] The company commands global leadership across enterprise IT services, cloud migration, and cognitive business operations.\n"
+                "- [UNVERIFIED: model memory] Strong long-term multi-year customer relationships underpin industry-leading return metrics."
+            )
             rev_disp = data["revenue"] / 1e7
             op_disp = (data["operating_income"] / 1e7) if data.get("operating_income") is not None else None
             pbt_disp = (data["pbt"] / 1e7) if data.get("pbt") is not None else None
@@ -1336,8 +1385,7 @@ class AnalystAgent:
 
 ### Qualitative Thesis & Strategic Context
 
-- [UNVERIFIED: model memory] The company commands global leadership across enterprise IT services, cloud migration, and cognitive business operations.
-- [UNVERIFIED: model memory] Strong long-term multi-year customer relationships underpin industry-leading return metrics.
+{inr_qual_block}
 - [ANALYSIS] The implied growth rate of {implied_growth:.2f}% [{l_implied}] reflects market valuation expectations relative to historical compounding.
 
 ---
@@ -1357,15 +1405,23 @@ class AnalystAgent:
             unit_str = "M"
             net_debt_str = f"-{sym}{abs(net_debt_disp):,.0f}" if net_debt_disp < 0 else f"{sym}{net_debt_disp:,.0f}"
 
-            if ticker == "MSFT":
-                qual_1 = "- [UNVERIFIED: model memory] Microsoft commands global enterprise leadership across cloud computing, productivity suites, and developer platforms."
-                qual_2 = "- [UNVERIFIED: model memory] Expanding enterprise cloud migrations and AI workload adoption support recurring enterprise software margins."
+            if dynamic_qual_block:
+                usd_qual_block = dynamic_qual_block
+            elif ticker == "MSFT":
+                usd_qual_block = (
+                    "- [UNVERIFIED: model memory] Microsoft commands global enterprise leadership across cloud computing, productivity suites, and developer platforms.\n"
+                    "- [UNVERIFIED: model memory] Expanding enterprise cloud migrations and AI workload adoption support recurring enterprise software margins."
+                )
             elif ticker == "AAPL":
-                qual_1 = "- [UNVERIFIED: model memory] Apple maintains strong ecosystem retention across hardware devices and subscription services."
-                qual_2 = "- [UNVERIFIED: model memory] Installed base expansion supports recurring high-margin services revenue."
+                usd_qual_block = (
+                    "- [UNVERIFIED: model memory] Apple maintains strong ecosystem retention across hardware devices and subscription services.\n"
+                    "- [UNVERIFIED: model memory] Installed base expansion supports recurring high-margin services revenue."
+                )
             else:
-                qual_1 = f"- [UNVERIFIED: model memory] {data['company_name']} maintains competitive market positioning across its core operating business lines."
-                qual_2 = f"- [UNVERIFIED: model memory] Multi-year customer relationships and global distribution support continuous operations."
+                usd_qual_block = (
+                    f"- [UNVERIFIED: model memory] {data['company_name']} maintains competitive market positioning across its core operating business lines.\n"
+                    "- [UNVERIFIED: model memory] Multi-year customer relationships and global distribution support continuous operations."
+                )
 
             rep_text = f"""# Equity Research Report: {data['company_name']} ({ticker})
 **Listing Details:** {data['exchange']} | Accounting Standard: {data['accounting_standard']} | Fiscal Year-End: {data['fiscal_year_end']}  
@@ -1408,8 +1464,7 @@ class AnalystAgent:
 
 ### Qualitative Thesis & Strategic Context
 
-{qual_1}
-{qual_2}
+{usd_qual_block}
 - [ANALYSIS] The implied growth rate of {implied_growth:.2f}% [{l_implied}] exceeds the baseline growth assumption and reflects a premium multiple.
 
 ---
@@ -1482,7 +1537,11 @@ class AnalystAgent:
                 "fcf_yield_pct": fcf_yield_pct,
                 "dcf_fair_value": dcf_fair_value,
                 "implied_growth_pct": implied_growth
-            }
+            },
+            "rag_sources": qual_synthesis.get("rag_sources", []),
+            "kb_chunks_used": qual_synthesis.get("kb_chunks_used", 0),
+            "ai_model": qual_synthesis.get("model_used", "deterministic-template"),
+            "ai_generated": qual_synthesis.get("ai_generated", False),
         }
 
     def correct_report(

@@ -184,7 +184,8 @@ class MeridianMultiAssetOrchestrator:
             "var_analysis": var_analysis,
             "stress_analysis": stress_analysis,
             "audit_summary": consolidated_risk,
-            "red_flags": consolidated_risk["red_flags_register"]
+            "red_flags": consolidated_risk["red_flags_register"],
+            "provenance_ledger_id": var_analysis.get("provenance_ledger_id")
         }
 
         # Master Orchestrator Provenance Registration

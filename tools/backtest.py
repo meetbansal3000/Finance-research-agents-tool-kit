@@ -11,6 +11,7 @@ import json
 import datetime
 from typing import Dict, Any, List, Optional
 import numpy as np
+import pandas as pd
 import yfinance as yf
 from tools.calc.portfolio_opt import PortfolioQPOptimizer
 
@@ -100,6 +101,18 @@ class BacktestSandbox:
             "qualified_tickers": [r["ticker"] for r in results if r["passed"]]
         }
 
+    @staticmethod
+    def _download_close_df(all_symbols: List[str], period: str = "1y") -> pd.DataFrame:
+        """Download close prices and guarantee a DataFrame even for 1-ticker downloads."""
+        raw = yf.download(all_symbols, period=period, progress=False)
+        if raw is None or raw.empty:
+            return pd.DataFrame()
+        close_data = raw["Close"] if "Close" in raw else raw
+        if isinstance(close_data, pd.Series):
+            sym_name = all_symbols[0] if all_symbols else "ASSET"
+            close_data = close_data.to_frame(name=sym_name)
+        return close_data
+
     def run_portfolio_backtest(
         self,
         tickers: List[str],
@@ -111,7 +124,7 @@ class BacktestSandbox:
         Computes Sharpe ratio, Max Drawdown, Annualized Volatility, and Alpha.
         """
         all_symbols = list(set(tickers + [benchmark]))
-        data = yf.download(all_symbols, period=period, progress=False)["Close"]
+        data = self._download_close_df(all_symbols, period=period)
 
         if data.empty or benchmark not in data.columns:
             raise ValueError(f"Could not retrieve historical price series for {all_symbols}")
@@ -182,7 +195,7 @@ class BacktestSandbox:
         Supports strategy="min_variance" (Global Minimum Variance) or strategy="mean_variance".
         """
         all_symbols = list(set(tickers + [benchmark]))
-        data = yf.download(all_symbols, period=period, progress=False)["Close"]
+        data = self._download_close_df(all_symbols, period=period)
 
         if data.empty or benchmark not in data.columns:
             raise ValueError(f"Could not retrieve historical price series for {all_symbols}")
@@ -311,7 +324,7 @@ class BacktestSandbox:
         Normalizes weights to ensure sum = 1.0.
         """
         all_symbols = list(set(tickers + [benchmark]))
-        data = yf.download(all_symbols, period=period, progress=False)["Close"]
+        data = self._download_close_df(all_symbols, period=period)
 
         if data.empty or benchmark not in data.columns:
             raise ValueError(f"Could not retrieve historical price series for {all_symbols}")
@@ -426,7 +439,7 @@ class BacktestSandbox:
         # Download historical data from Yahoo Finance or generate synthetic fallback
         all_syms = list(set(tickers + [benchmark]))
         try:
-            raw_data = yf.download(all_syms, period="2y", progress=False)["Close"]
+            raw_data = self._download_close_df(all_syms, period="2y")
             if raw_data.empty or (len(raw_data) < (train_window + test_window)):
                 prices_df = tester.generate_synthetic_data(tickers=all_syms, days=360)
             else:
