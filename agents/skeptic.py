@@ -424,7 +424,7 @@ class SkepticAgent:
                     output=cell_fv,
                     raw_value=cell_fv,
                     source="tools.calc.dcf.dcf",
-                    notes=f"Sensitivity fair value: Growth {g_val*100.1:.1f}%, WACC {w_val*100.1:.1f}% ({currency})"
+                    notes=f"Sensitivity fair value: Growth {g_val*100.0:.1f}%, WACC {w_val*100.0:.1f}% ({currency})"
                 )
                 grid_results[(round(g_val, 4), round(w_val, 4))] = (cell_fv, l_cell)
 
@@ -737,12 +737,24 @@ class SkepticAgent:
             for e_item in empirical_counter_evidence:
                 skeptic_report += f"- Unverified context: [UNVERIFIED: model memory] {e_item}\n"
 
-        # Optional NVIDIA NIM Accelerated Adversarial Deep Dive
+        # Optional NVIDIA NIM Accelerated Adversarial Deep Dive + ChromaDB Risk RAG
         nvidia_critique_text = None
         nvidia_ledger_id = None
         if enable_nvidia:
             try:
                 from tools.nvidia_client import NvidiaNimClient
+                from tools.rag_synthesis import fetch_rag_grounding, format_verifiable_ai_lines
+                risk_rag = fetch_rag_grounding(
+                    ticker=ticker,
+                    query=f"{ticker} risk factors customer concentration supply chain litigation debt margins",
+                    top_k=3,
+                )
+                rag_risk_block = risk_rag.get("context_block") or ""
+                base_thesis = raw_report_text or f"Investment thesis for {ticker} assuming {stated_growth_rate*100:.1f}% growth and {wacc*100:.1f}% WACC."
+                enriched_thesis = (
+                    f"{base_thesis}\n\nPrimary Filing Risk Excerpts (ChromaDB):\n{rag_risk_block}"
+                    if rag_risk_block else base_thesis
+                )
                 nim_client = NvidiaNimClient()
                 critique_res = nim_client.generate_adversarial_critique(
                     ticker=ticker,
@@ -753,11 +765,17 @@ class SkepticAgent:
                         "net_debt": f"{curr_sym}{net_debt:,.0f}",
                         "implied_growth_pct": implied_cagr,
                     },
-                    thesis_text=raw_report_text or f"Investment thesis for {ticker} assuming {stated_growth_rate*100:.1f}% growth and {wacc*100:.1f}% WACC.",
+                    thesis_text=enriched_thesis,
                     ledger=self.ledger,
                 )
-                nvidia_critique_text = critique_res.get("content")
+                raw_nim_txt = critique_res.get("content")
                 nvidia_ledger_id = critique_res.get("ledger_id")
+                src_label = (
+                    f"Risk Context: ChromaDB {', '.join(risk_rag.get('sources', [])[:2])}"
+                    if risk_rag.get("sources") else ""
+                )
+                verifiable_lines = format_verifiable_ai_lines(raw_nim_txt or "", source_note=src_label, max_bullets=5)
+                nvidia_critique_text = "\n".join(verifiable_lines) if verifiable_lines else raw_nim_txt
             except Exception:
                 pass
 

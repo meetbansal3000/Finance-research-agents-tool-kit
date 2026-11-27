@@ -13,9 +13,8 @@ The toolkit features a next-generation **Meridian Redesign Workstation** enginee
   2. **Financials & SEC Ledger**: Multi-year GAAP balance sheet, cash flows, operating margins, and SHA-256 cryptographic verification hashes.
   3. **Trading Desk & Fill Model**: Realistic paper execution with cubic slippage, borrow cost, exchange fees, partial fills, and live metrics (Sharpe, Max DD, Hit Rate).
   4. **Quantitative Risk & Portfolio**: NVIDIA cuOpt QP quadratic portfolio optimization, efficient frontier, and parametric VaR/CVaR.
-- **Dual Access**:
-  - **Standalone Interactive Web Terminal**: Open `index.html` or `web/index.html` in any browser or deploy on GitHub Pages.
-  - **Streamlit Enterprise Server**: Run `streamlit run dashboard.py` to access all interactive modules with real-time data backends. powered by **OpenBB Platform**, **yFinance**, **Federal Reserve (FRED)**, **SEC EDGAR**, **Calculation Toolkit**, **Verifier & Provenance Ledger**, and **Model Context Protocol (MCP)** servers.
+- **Live Web Workstation**:
+  - **Streamlit Enterprise Server**: Run `streamlit run dashboard.py` locally or deploy directly on **Streamlit Cloud** to access all 12 interactive modules powered by real-time market feeds (`yfinance` / multi-source fallback), **SEC EDGAR**, **ChromaDB RAG**, **NVIDIA NIM**, **Calculation Toolkit**, and **Verifier & Provenance Ledger**.
 
 ---
 

@@ -10,11 +10,13 @@ Institutional Streamlit Web Terminal Module for Meridian Multi-Asset Master Orch
 6. Cross-Asset Risk Officer (Parametric VaR, CVaR, Crisis Stress Matrix, Master Red Flags Registry)
 """
 
+import math
 import json
 import datetime
 from typing import Dict, Any, List, Optional
 import streamlit as st
 import numpy as np
+import pandas as pd
 import plotly.graph_objects as go
 import plotly.express as px
 
@@ -1753,7 +1755,6 @@ def render_meridian_multi_asset_desk():
             comm_key = f"comm_review_opt_{sb_live['symbol']}"
             if run_comm_btn:
                 with st.spinner("Convening Multi-Agent Investment Committee & synthesizing adversarial audit..."):
-                    orchestrator = MeridianMultiAssetOrchestrator()
                     comm_res = orchestrator.evaluate_strategy_deal_committee(
                         symbol=sb_live["symbol"],
                         strategy_name=sb_strat,
@@ -1853,7 +1854,7 @@ def render_meridian_multi_asset_desk():
                     quantity=float(sb_trade_qty),
                     price=float(sb_debit)
                 )
-                st.caption(f"Required Outlay: **${sb_tot_cost:,.2f} USD** | Venue: <b style='color:#38BDF8;'>{active_venue_sb}</b> | Est TCA Friction: **${tca_sb['total_friction_usd']:,.2f} USD**")
+                st.caption(f"Required Outlay: **\\${sb_tot_cost:,.2f} USD** | Venue: **{active_venue_sb}** | Est TCA Friction: **\\${tca_sb['total_friction_usd']:,.2f} USD**")
                 if st.button("🟢 EXECUTE SIMULATION STRATEGY AT MARKET ($)", type="primary", use_container_width=True, key=f"sb_exec_btn_{sb_live['symbol']}"):
                     c_notes = ""
                     if comm_key in st.session_state:
@@ -2217,7 +2218,6 @@ def render_meridian_multi_asset_desk():
             eq_comm_key = f"comm_review_eq_{eq_live['symbol']}"
             if run_eq_comm_btn:
                 with st.spinner("Convening Multi-Agent Investment Committee & synthesizing adversarial audit..."):
-                    orchestrator = MeridianMultiAssetOrchestrator()
                     eq_comm_res = orchestrator.evaluate_strategy_deal_committee(
                         symbol=eq_live["symbol"],
                         strategy_name=f"Equity Shares ({eq_live['symbol']})",
@@ -2312,7 +2312,7 @@ def render_meridian_multi_asset_desk():
                     quantity=float(eq_qty),
                     price=float(eq_sp)
                 )
-                st.caption(f"Required Outlay: **${eq_outlay:,.2f} USD** | Venue: <b style='color:#38BDF8;'>{active_venue_eq}</b> | Est TCA Friction: **${tca_eq['total_friction_usd']:,.2f} USD**")
+                st.caption(f"Required Outlay: **\\${eq_outlay:,.2f} USD** | Venue: **{active_venue_eq}** | Est TCA Friction: **\\${tca_eq['total_friction_usd']:,.2f} USD**")
                 if st.button("🟢 EXECUTE SHARES ORDER ($)", type="primary", use_container_width=True, key=f"btn_eq_exec_{eq_live['symbol']}"):
                     eq_c_notes = ""
                     if eq_comm_key in st.session_state:
@@ -2459,7 +2459,18 @@ def render_meridian_multi_asset_desk():
                 key="fc_comm"
             )
             symbol_map = {"WTI Crude Oil (CL)": "CL", "Brent Crude (BZ)": "BZ", "Gold (GC)": "GC", "Silver (SI)": "SI", "Copper (HG)": "HG", "Natural Gas (NG)": "NG"}
+            yf_fut_map = {"CL": "CL=F", "BZ": "BZ=F", "GC": "GC=F", "SI": "SI=F", "HG": "HG=F", "NG": "NG=F"}
             sym = symbol_map[comm_choice]
+            yf_fut_sym = yf_fut_map[sym]
+
+            if st.button(f"⚡ Sync Live {sym} Price ({yf_fut_sym})", key=f"sync_fut_{sym}", use_container_width=True):
+                try:
+                    q_f = MultiAssetDataEngine().get_futures_quotes([yf_fut_sym])
+                    if q_f and q_f[0].get("price", 0) > 0:
+                        st.session_state["fc_px"] = float(q_f[0]["price"])
+                        st.toast(f"Synced live {yf_fut_sym}: ${float(q_f[0]['price']):,.2f}", icon="🌾")
+                except Exception as e:
+                    st.warning(f"Live futures quote unavailable: {e}")
 
             prompt_px = st.number_input("Front Month Price ($)", min_value=0.1, value=75.40, step=0.5, key="fc_px")
             curve_bias = st.radio("Term Structure Posture", ["Contango (Headwind)", "Backwardation (Tailwind)"], horizontal=True, key="fc_bias")
@@ -2575,7 +2586,7 @@ def render_meridian_multi_asset_desk():
                 quantity=float(fut_trade_qty),
                 price=float(prompt_px)
             )
-            st.caption(f"Required Initial Margin: **${req_margin:,.2f} USD** | Venue: <b style='color:#38BDF8;'>{active_venue_fut}</b> | Est TCA Friction: **${tca_fut['total_friction_usd']:,.2f} USD**")
+            st.caption(f"Required Initial Margin: **\\${req_margin:,.2f} USD** | Venue: **{active_venue_fut}** | Est TCA Friction: **\\${tca_fut['total_friction_usd']:,.2f} USD**")
             if st.button("🟢 EXECUTE FUTURES ORDER ($)", type="primary", use_container_width=True, key=f"btn_fut_exec_{sym}"):
                 f_ok, f_msg, f_pos = pe_fut.execute_trade(
                     symbol=f"{sym}=F",
@@ -2630,6 +2641,19 @@ def render_meridian_multi_asset_desk():
         col_fi1, col_fi2 = st.columns([1.1, 1.9])
         with col_fi1:
             st.markdown("#### 🏛️ US Treasury Yield Curve Points")
+            if st.button("⚡ Sync Live US Treasury Curve", key="btn_sync_yc", use_container_width=True):
+                try:
+                    yc_live = MultiAssetDataEngine().get_treasury_yield_curve()
+                    pts = yc_live.get("yields", {})
+                    if pts:
+                        st.session_state["fi_3m"] = float(pts.get("3M", 4.85))
+                        st.session_state["fi_2y"] = float(pts.get("2Y", 4.05))
+                        st.session_state["fi_5y"] = float(pts.get("5Y", 3.90))
+                        st.session_state["fi_10y"] = float(pts.get("10Y", 4.20))
+                        st.session_state["fi_30y"] = float(pts.get("30Y", 4.50))
+                        st.toast("Synced live US Treasury curve!", icon="📈")
+                except Exception as e:
+                    st.warning(f"Yield curve sync unavailable: {e}")
             y3m = st.number_input("3-Month Bill Yield (%)", value=4.85, step=0.05, key="fi_3m")
             y2 = st.number_input("2-Year Note Yield (%)", value=4.05, step=0.05, key="fi_2y")
             y5 = st.number_input("5-Year Note Yield (%)", value=3.90, step=0.05, key="fi_5y")
@@ -2747,6 +2771,19 @@ def render_meridian_multi_asset_desk():
         with col_cr1:
             st.markdown("#### 🪙 Perpetual Swap Microstructure")
             cr_sym = st.selectbox("Asset Contract", ["BTC-PERP", "ETH-PERP", "SOL-PERP"], key="cr_sym")
+            if st.button(f"⚡ Sync Live {cr_sym} Spot & Funding", key=f"sync_cr_{cr_sym}", use_container_width=True):
+                try:
+                    base_c = cr_sym.split("-")[0] + "-USD"
+                    cq = MultiAssetDataEngine().get_crypto_quotes([base_c])
+                    if cq and cq[0].get("price", 0) > 0:
+                        sp_v = float(cq[0]["price"])
+                        st.session_state["cr_sp"] = sp_v
+                        st.session_state["cr_mk"] = round(sp_v * 1.0012, 2)
+                        if cq[0].get("est_annual_funding_pct") is not None:
+                            st.session_state["cr_f8"] = round(float(cq[0]["est_annual_funding_pct"]) / 1095.0, 4)
+                        st.toast(f"Synced live {base_c}: ${sp_v:,.2f}", icon="⚡")
+                except Exception as e:
+                    st.warning(f"Crypto sync unavailable: {e}")
             cr_spot = st.number_input("Spot Index ($)", min_value=1.0, value=65000.0, step=500.0, key="cr_sp")
             cr_mark = st.number_input("Perp Mark Price ($)", min_value=1.0, value=65080.0, step=500.0, key="cr_mk")
             cr_f8 = st.number_input("Current 8h Funding Rate (%)", value=0.012, step=0.005, format="%.4f", key="cr_f8")
@@ -2848,7 +2885,7 @@ def render_meridian_multi_asset_desk():
                 quantity=float(cr_qty),
                 price=float(cr_spot)
             )
-            st.caption(f"Required Margin ({cr_lev:.0f}x): **${req_cr_margin:,.2f} USD** | Venue: <b style='color:#38BDF8;'>{active_venue_cr}</b> | Est TCA Friction: **${tca_cr['total_friction_usd']:,.2f} USD**")
+            st.caption(f"Required Margin ({cr_lev:.0f}x): **\\${req_cr_margin:,.2f} USD** | Venue: **{active_venue_cr}** | Est TCA Friction: **\\${tca_cr['total_friction_usd']:,.2f} USD**")
             if st.button("🟢 EXECUTE PERPETUAL SWAP ($)", type="primary", use_container_width=True, key=f"btn_cr_exec_{cr_sym}"):
                 c_ok, c_msg, c_pos = pe_cr.execute_trade(
                     symbol=cr_sym.replace("-PERP", "-USD"),
@@ -2925,19 +2962,45 @@ def render_meridian_multi_asset_desk():
         fig_corr.update_layout(template="plotly_dark", height=350, margin=dict(l=20, r=20, t=40, b=20))
         st.plotly_chart(fig_corr, use_container_width=True)
 
-        # Historical Black-Swan Crisis Stress Matrix
+        # Historical Black-Swan Crisis Stress Matrix (Dynamic from Open Positions or $10M Baseline)
         st.divider()
         st.markdown("#### 🌪️ Historical Crisis Stress Testing Simulator")
-        st.caption("Simulates portfolio-wide performance across benchmark historical financial market liquidity crises.")
+        use_live_port_stress = st.checkbox("Use Live Paper Trading Holdings for Stress Test (when open positions exist)", value=True, key="risk_use_live_port")
 
-        default_stress_alloc = {
-            "equities": 4_000_000.0,
-            "fixed_income": 3_000_000.0,
-            "commodities": 1_500_000.0,
-            "crypto": 1_000_000.0,
-            "options_overlay": 500_000.0
-        }
-        stress_eval = orchestrator.risk_officer.stress_test_portfolio(default_stress_alloc)
+        live_stress_alloc: Dict[str, float] = {}
+        if use_live_port_stress:
+            pe_risk = get_paper_trading_engine().load_portfolio()
+            for p_item in pe_risk.get("positions", []):
+                ac = str(p_item.get("asset_class", "equities")).strip().lower().replace(" ", "_")
+                if "option" in ac:
+                    ac = "options_overlay"
+                elif "fut" in ac or "comm" in ac:
+                    ac = "commodities"
+                elif "crypt" in ac:
+                    ac = "crypto"
+                elif "bond" in ac or "fix" in ac:
+                    ac = "fixed_income"
+                else:
+                    ac = "equities"
+                val_usd = abs(float(p_item.get("market_value", p_item.get("entry_value", 0.0)) or 0.0))
+                if val_usd > 0:
+                    live_stress_alloc[ac] = live_stress_alloc.get(ac, 0.0) + val_usd
+
+        if live_stress_alloc:
+            stress_alloc = live_stress_alloc
+            stress_label = f"Live Portfolio (${sum(live_stress_alloc.values()):,.0f} Gross Exposure)"
+        else:
+            stress_alloc = {
+                "equities": 4_000_000.0,
+                "fixed_income": 3_000_000.0,
+                "commodities": 1_500_000.0,
+                "crypto": 1_000_000.0,
+                "options_overlay": 500_000.0
+            }
+            stress_label = "$10M Reference Baseline"
+
+        st.caption(f"Simulates portfolio-wide performance across benchmark historical liquidity crises — **Active Basis:** {stress_label}.")
+        stress_eval = orchestrator.risk_officer.stress_test_portfolio(stress_alloc)
         scenarios = stress_eval["stress_results"]["scenarios"]
 
         s_names = [s["scenario_name"] for s in scenarios]
@@ -2953,7 +3016,7 @@ def render_meridian_multi_asset_desk():
             textposition="inside"
         ))
         fig_stress.update_layout(
-            title="Projected Portfolio Drawdown under Historical Black-Swan Events ($10M Baseline)",
+            title=f"Projected Portfolio Drawdown under Historical Black-Swan Events ({stress_label})",
             xaxis_title="Historical Crisis Scenario",
             yaxis_title="Projected Total Portfolio Drawdown (%)",
             template="plotly_dark",
@@ -3253,32 +3316,29 @@ def render_meridian_multi_asset_desk():
                                 if st.button(f"⚡ Dispatch {opp['ticker']} to SMART Router", key=f"disp_{opp['ticker']}_{idx}", use_container_width=True):
                                     with st.spinner(f"Routing {opp['ticker']} through Multi-Exchange Smart Router..."):
                                         try:
-                                            # Route order via router
+                                            # Route order via MultiExchangeRouter (correct method: route_and_execute)
                                             router = st.session_state["multi_exchange_router"]
-                                            route_res = router.route_order(
-                                                ticker=opp["ticker"],
-                                                asset_class="Options" if "OPTIONS" in opp["strategy_type"] else "Equities",
-                                                side="BUY" if "BUY" in opp["action"] else "SELL",
-                                                quantity=10.0 if "OPTIONS" in opp["strategy_type"] else 100.0,
+                                            algo_asset_cls = "Options" if "OPTIONS" in opp["strategy_type"] else "Equities"
+                                            algo_side = "BUY" if "BUY" in opp["action"] else "SELL"
+                                            algo_qty = 10.0 if "OPTIONS" in opp["strategy_type"] else 100.0
+                                            ok_rt, msg_rt, rec_rt = router.route_and_execute(
+                                                symbol=opp["ticker"],
+                                                asset_class=algo_asset_cls,
+                                                side=algo_side,
+                                                quantity=algo_qty,
                                                 price=opp["spot_price"],
-                                                preferred_venue="SMART"
+                                                limit_price=None,
                                             )
-                                            # Dispatch Webhook Alert
-                                            dispatcher = get_alert_dispatcher()
-                                            dispatcher.dispatch_alert(
-                                                alert_type="ALGO_STRATEGY_DISPATCH",
-                                                title=f"⚡ Algo Trade Dispatched: {opp['ticker']} {opp['action']}",
-                                                message=f"Autonomous scanner identified positive expectancy (+${opp['expected_pnl_usd']:,.2f}) with Cornish-Fisher POP {opp['pop_cf_pct']:.1f}%. Routed via {route_res.get('selected_venue', 'SMART')}.",
-                                                severity="SUCCESS",
-                                                metadata={
-                                                    "ticker": opp["ticker"],
-                                                    "strategy": opp["strategy_type"],
-                                                    "pop_cf_pct": opp["pop_cf_pct"],
-                                                    "expected_pnl": opp["expected_pnl_usd"],
-                                                    "venue": route_res.get("selected_venue", "SMART"),
-                                                    "receipt_hmac": route_res.get("execution_receipt", {}).get("receipt_hmac_sha256", "N/A")
-                                                }
-                                            )
-                                            st.success(f"✅ Routed to {route_res.get('selected_venue', 'SMART')}! Status: {route_res.get('routing_status')} | Receipt: {route_res.get('execution_receipt', {}).get('receipt_hmac_sha256', 'N/A')[:16]}... Webhook alert broadcasted!")
+                                            if ok_rt:
+                                                dispatcher = get_alert_dispatcher()
+                                                dispatcher.dispatch_order_fill(
+                                                    order_record=rec_rt,
+                                                    tca=rec_rt.get("tca", {})
+                                                )
+                                                venue_used = rec_rt.get("venue", "SMART")
+                                                hmac_sig = str(rec_rt.get("hmac_signature", "N/A"))
+                                                st.success(f"✅ Routed to {venue_used}! Status: {rec_rt.get('status', 'FILLED')} | Receipt: {hmac_sig[:16]}... Alert logged!")
+                                            else:
+                                                st.error(f"Routing rejected: {msg_rt}")
                                         except Exception as e:
                                             st.error(f"Routing error: {str(e)}")

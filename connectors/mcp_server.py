@@ -500,12 +500,12 @@ def handle_analyze_options_strategy(
     legs: List[Dict[str, Any]]
 ) -> Dict[str, Any]:
     bs = BlackScholesEngine()
-    result = bs.calculate_multi_leg_strategy(
-        strategy_name=f"Custom Strategy ({symbol})",
+    result = bs.analyze_strategy_legs(
         spot=spot,
         legs=legs,
-        r=0.045
+        risk_free_rate=0.045
     )
+    result["strategy_name"] = f"Custom Strategy ({symbol})"
     return result
 
 

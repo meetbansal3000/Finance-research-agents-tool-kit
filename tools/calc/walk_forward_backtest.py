@@ -898,14 +898,32 @@ class AlgoOpportunityScanner:
         self,
         ticker: str,
         prices: Optional[List[float]] = None,
-        lookback_days: int = 90
+        lookback_days: int = 90,
+        allow_synthetic: bool = False
     ) -> Dict[str, Any]:
         """
         Performs econometric moment screening and strategy formulation on a single asset.
+        Fetches live yfinance history first when prices is omitted, falling back to
+        deterministic simulation only if live quotes are unavailable or allow_synthetic=True.
         """
         clean_ticker = ticker.strip().upper()
+        data_source = "CALLER_SERIES"
         if prices is None or len(prices) < 20:
-            # Generate deterministic synthetic data for scan demonstration
+            if not allow_synthetic:
+                try:
+                    import yfinance as yf
+                    hist = yf.Ticker(clean_ticker).history(period="6mo")
+                    if hist is not None and not hist.empty and "Close" in hist.columns:
+                        closes = [float(x) for x in hist["Close"].dropna().tolist()][-lookback_days:]
+                        if len(closes) >= 20:
+                            prices = closes
+                            data_source = "LIVE_YFINANCE"
+                except Exception:
+                    pass
+
+        if prices is None or len(prices) < 20:
+            # Generate deterministic synthetic fallback only when offline/test mode requires it
+            data_source = "SYNTHETIC_FALLBACK"
             rng = np.random.default_rng(abs(hash(clean_ticker)) % 1000)
             p0 = 150.0 + (abs(hash(clean_ticker)) % 300)
             drift = 0.0005
@@ -993,6 +1011,7 @@ class AlgoOpportunityScanner:
 
         return {
             "ticker": clean_ticker,
+            "data_source": data_source,
             "spot_price": round(spot_price, 2),
             "annualized_vol_pct": round(ann_vol * 100.0, 2),
             "skewness": round(skewness, 3),

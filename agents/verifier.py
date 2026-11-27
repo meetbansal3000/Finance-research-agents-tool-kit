@@ -270,8 +270,14 @@ class ReportVerifier:
                 }
                 if fn_name in calc_tools:
                     calc_fn = calc_tools[fn_name]
+                    call_inputs = dict(inputs)
+                    if fn_name == "free_cash_flow":
+                        if "ocf" in call_inputs and "operating_cash_flow" not in call_inputs:
+                            call_inputs["operating_cash_flow"] = call_inputs.pop("ocf")
+                        if "capex" in call_inputs and "capital_expenditures" not in call_inputs:
+                            call_inputs["capital_expenditures"] = call_inputs.pop("capex")
                     try:
-                        res = calc_fn(**inputs)
+                        res = calc_fn(**call_inputs)
                     except TypeError as te:
                         return (False, None, f"Inputs not compatible with calc tool signature: {te}")
                     except Exception as e:
@@ -280,7 +286,13 @@ class ReportVerifier:
                     if isinstance(recomputed_val, dict):
                         # Compare target scalar metric against recorded value
                         target_field = inputs.get("metric") or inputs.get("target") or "fair_value_per_share"
-                        scalar_val = recomputed_val.get(target_field) or recomputed_val.get("implied_cagr_pct") or recomputed_val.get("implied_cagr") or list(recomputed_val.values())[0]
+                        scalar_val = (
+                            recomputed_val.get(target_field)
+                            or recomputed_val.get("implied_growth_rate_pct")
+                            or recomputed_val.get("implied_cagr_pct")
+                            or recomputed_val.get("implied_cagr")
+                            or list(recomputed_val.values())[0]
+                        )
                         if isinstance(scalar_val, (int, float)) and expected_val is not None:
                             try:
                                 matches = abs(float(scalar_val) - float(expected_val)) < 1e-4
@@ -310,7 +322,7 @@ class ReportVerifier:
                     return (True, price, "Live Market Quote")
                 return (False, None, "Missing ticker symbol in quote inputs")
 
-            elif tool == "tools.filing.extract_metric":
+            elif tool in ("tools.filing.extract_metric", "filing.fetch_msft_audited_financials"):
                 metric_name = inputs.get("metric")
                 ticker_sym = inputs.get("ticker", "")
                 period_req = inputs.get("period", "")
@@ -330,10 +342,10 @@ class ReportVerifier:
                         refetched = res_data["metrics"][metric_name].get("val_raw")
                         source_label = "SEC 10-K Re-parse (AAPL)"
                 elif "MSFT" in ticker_sym:
-                    res_data = fp.fetch_msft_fy26_financials()
+                    res_data = fp.fetch_msft_fy26_audited_financials()
                     if metric_name in res_data.get("metrics", {}):
                         refetched = res_data["metrics"][metric_name].get("val_raw")
-                        source_label = "SEC 10-Q Re-parse (MSFT)"
+                        source_label = "SEC 10-K Re-parse (MSFT)"
                 else:
                     # Dynamic re-parse for any US 10-K or 20-F filer
                     from tools.sec_cik import resolve_cik
@@ -357,18 +369,15 @@ class ReportVerifier:
                         return (passes, refetched, f"{source_label} ({refetched:,.0f} vs expected {float(expected_val):,.0f})")
                     return (True, refetched, source_label)
 
-            elif tool.startswith("note_extractor."):
+            elif tool.startswith("note_extractor.") or tool == "filing.note_disclosure":
                 from agents.note_extractor import NoteExtractorAgent
                 extractor = NoteExtractorAgent()
-                ticker_sym = inputs.get("ticker", "")
+                ticker_sym = inputs.get("ticker") or entry.get("ticker", "")
                 doc_path = inputs.get("doc_path")
-                if "concentration" in tool:
-                    res = extractor.extract_customer_concentration(ticker=ticker_sym, doc_path=doc_path)
-                    top_c = res.get("top_customer_pct", 0.0)
-                    return (True, top_c, "Note Extractor Re-evaluation")
-                elif "segment" in tool:
-                    res = extractor.extract_segment_notes(ticker=ticker_sym, doc_path=doc_path)
-                    return (True, res, "Note Extractor Re-evaluation")
+                if doc_path or ticker_sym:
+                    res = extractor.extract_notes_disclosure(ticker=ticker_sym, note_file_path=doc_path)
+                    top_c = res.get("metrics", {}).get("MaxCustomerConcentrationPct", 0.0)
+                    return (res.get("status") == "SUCCESS", top_c, "Note Extractor Re-evaluation")
 
             elif tool == "data_layer.get_fundamentals":
                 from tools.data_layer import get_data_layer

@@ -205,6 +205,23 @@ class DiskCache:
                     self.last_error = f"DiskCache.clear error: {e}"
         return count
 
+    def clear_prefix(self, key_prefix: str) -> int:
+        """Selectively clear cached entries whose stored 'key' starts with key_prefix."""
+        count = 0
+        for f in os.listdir(self.cache_dir):
+            if not f.endswith(".json"):
+                continue
+            fpath = os.path.join(self.cache_dir, f)
+            try:
+                with open(fpath, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                if str(data.get("key", "")).startswith(key_prefix):
+                    os.remove(fpath)
+                    count += 1
+            except Exception:
+                pass
+        return count
+
 
 # -----------------------------------------------------------------------------
 # Rate Limiting & Quota Management System
@@ -429,18 +446,18 @@ class DataLayer:
     # -------------------------------------------------------------------------
     # 1. Market Quote with Cascading Fallback & Rate Limiting
     # -------------------------------------------------------------------------
-    def get_quote(self, ticker: str, ledger: Optional[ProvenanceLedger] = None) -> Dict[str, Any]:
+    def get_quote(self, ticker: str, ledger: Optional[ProvenanceLedger] = None, force_refresh: bool = False) -> Dict[str, Any]:
         """
         Fetch market quote with cascading fallback and token bucket rate pacing:
-        1. Local Disk Cache
-        2. yfinance (Primary - fast_info accelerated)
+        1. Local Disk Cache (skipped when force_refresh=True)
+        2. yfinance (Primary - fast_info / 5d close / info accelerated)
         3. Finnhub (Backup 1)
         4. FMP (Backup 2)
         5. Alpha Vantage (Backup 3 - quota guarded to 25/day)
         """
         ticker = ticker.strip().upper()
         cache_key = f"quote_{ticker}"
-        cached = self.cache.get(cache_key)
+        cached = None if force_refresh else self.cache.get(cache_key)
         if cached:
             l_id = None
             if ledger:
@@ -551,7 +568,7 @@ class DataLayer:
         try:
             fast = t.fast_info
             p = fast.last_price
-            if p is not None and float(p) > 0:
+            if p is not None and not math.isnan(float(p)) and float(p) > 0:
                 shares = float(fast.shares or 0.0)
                 curr = getattr(fast, "currency", "USD") or "USD"
                 mkt_cap = float(fast.market_cap or (p * shares if shares > 0 else 0.0))
@@ -564,6 +581,24 @@ class DataLayer:
                     "source": "yfinance",
                     "timestamp": datetime.datetime.now().isoformat()
                 }
+        except Exception:
+            pass
+
+        # Fallback to latest 5-day close from yfinance history before heavy .info call
+        try:
+            hist = t.history(period="5d")
+            if hist is not None and not hist.empty and "Close" in hist.columns:
+                last_c = float(hist["Close"].dropna().iloc[-1])
+                if last_c > 0:
+                    return {
+                        "ticker": ticker,
+                        "price": last_c,
+                        "currency": "USD",
+                        "shares_outstanding": 0.0,
+                        "market_cap": 0.0,
+                        "source": "yfinance (5d close)",
+                        "timestamp": datetime.datetime.now().isoformat()
+                    }
         except Exception:
             pass
 

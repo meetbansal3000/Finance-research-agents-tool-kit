@@ -724,7 +724,7 @@ class CrossAssetRiskEngine:
         assets = list(asset_weights.keys())
         n = len(assets)
         w = np.array([asset_weights[a] for a in assets])
-        vols = np.array([asset_volatilities_annual[a] for a in assets])
+        vols = np.array([asset_volatilities_annual.get(a, asset_volatilities_annual.get(a.lower().replace(" ", "_"), 0.22)) for a in assets])
 
         # Normalize weights to 1.0 if not already
         if abs(np.sum(w) - 1.0) > 1e-4:
@@ -795,7 +795,14 @@ class CrossAssetRiskEngine:
             breakdown = {}
 
             for asset_class, val in allocations_usd.items():
-                shock_pct = s_data.get(asset_class, 0.0)
+                norm_k = str(asset_class).strip().lower().replace("-", "_").replace(" ", "_")
+                shock_pct = s_data.get(asset_class)
+                if shock_pct is None:
+                    shock_pct = s_data.get(norm_k)
+                if shock_pct is None and norm_k in ("options_overlay", "options"):
+                    shock_pct = s_data.get("options_vol", 0.0)
+                if shock_pct is None:
+                    shock_pct = 0.0
                 asset_pnl = val * (shock_pct / 100.0)
                 dollar_pnl += asset_pnl
                 breakdown[asset_class] = {

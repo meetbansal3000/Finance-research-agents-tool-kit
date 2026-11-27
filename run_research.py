@@ -41,6 +41,8 @@ def run_pipeline(
     perform_refetch: bool = True,
     strict_audit: bool = False,
     enable_nvidia: bool = False,
+    enable_rag: bool = True,
+    enable_ai: Optional[bool] = None,
     progress_callback: Optional[Any] = None,
     **kwargs
 ) -> Dict[str, Any]:
@@ -48,7 +50,7 @@ def run_pipeline(
     Execute full autonomous research pipeline for a given ticker and workflow.
     """
     def _notify(msg: str):
-        print(msg)
+        print(msg, flush=True)
         if progress_callback:
             try:
                 progress_callback(msg)
@@ -83,10 +85,16 @@ def run_pipeline(
     # -------------------------------------------------------------------------
     # STAGE 1: Analyst Agent
     # -------------------------------------------------------------------------
-    _notify(f"[Stage 1/4] 👨‍💼 Analyst Agent: Executing Workflow {workflow_number}...")
+    use_ai = enable_nvidia if enable_ai is None else bool(enable_ai)
+    _notify(f"[Stage 1/4] 👨‍💼 Analyst Agent: Executing Workflow {workflow_number} (AI={use_ai}, RAG={enable_rag})...")
     analyst_ledger = ProvenanceLedger(run_id=f"{ticker}_analyst_{date_str}")
     analyst = AnalystAgent(ledger=analyst_ledger)
-    analyst_res = analyst.run_workflow(ticker=ticker, workflow_number=workflow_number)
+    analyst_res = analyst.run_workflow(
+        ticker=ticker,
+        workflow_number=workflow_number,
+        enable_ai=use_ai,
+        enable_rag=enable_rag,
+    )
 
     analyst_report_path = os.path.join(target_dir, "analyst_report.md")
     analyst_sidecar_path = os.path.join(target_dir, "analyst_report.provenance.json")
@@ -94,7 +102,10 @@ def run_pipeline(
     with open(analyst_report_path, "w", encoding="utf-8") as f:
         f.write(analyst_res["markdown_report"])
     analyst_res["ledger"].save_sidecar(analyst_sidecar_path)
-    _notify(f"  ✓ Analyst report written to {os.path.basename(analyst_report_path)} ({len(analyst_res['ledger'].entries)} ledger entries)")
+    _notify(
+        f"  ✓ Analyst report written to {os.path.basename(analyst_report_path)} "
+        f"({len(analyst_res['ledger'].entries)} ledger entries | KB chunks: {analyst_res.get('kb_chunks_used', 0)} | Synthesis: {analyst_res.get('ai_model', 'deterministic')})"
+    )
 
     # -------------------------------------------------------------------------
     # STAGE 2: Verifier Agent & Single-Round Error Correction
@@ -135,13 +146,15 @@ def run_pipeline(
         audit_res = verifier.audit()
         summary = audit_res["summary"]
         _notify(f"  ✓ Post-Correction Audit Result: {summary['status']} ({summary['total_confirmed']} Confirmed)")
-        if summary.get("total_wrong", 0) > 0 or (strict_audit and (summary.get("total_unverifiable", 0) > 0 or summary.get("status") in ("FAIL", "FLAGGED"))):
+        non_mem_unv = max(0, summary.get("total_unverifiable", 0) - summary.get("tagged_memory_claims", 0))
+        if summary.get("total_wrong", 0) > 0 or (strict_audit and (non_mem_unv > 0 or summary.get("status") in ("FAIL", "FLAGGED"))):
             raise RuntimeError(
-                f"Institutional Hard Stop: Report audit status is {summary.get('status')} with {summary.get('total_wrong', 0)} uncorrected erroneous figure(s) and {summary.get('total_unverifiable', 0)} unverifiable items. Pipeline halted under default-deny policy."
+                f"Institutional Hard Stop: Report audit status is {summary.get('status')} with {summary.get('total_wrong', 0)} uncorrected erroneous figure(s) and {non_mem_unv} untagged unverifiable items. Pipeline halted under default-deny policy."
             )
-    elif strict_audit and (summary.get("status") == "FAIL" or summary.get("total_unverifiable", 0) > 0 or summary.get("status") == "FLAGGED"):
+    elif strict_audit and (summary.get("status") in ("FAIL", "FLAGGED") or (summary.get("total_unverifiable", 0) - summary.get("tagged_memory_claims", 0)) > 0):
+        non_mem_unv = max(0, summary.get("total_unverifiable", 0) - summary.get("tagged_memory_claims", 0))
         raise RuntimeError(
-            f"Institutional Hard Stop: Initial report audit failed with status {summary.get('status')} containing {summary.get('total_unverifiable', 0)} unverifiable items. Pipeline halted under default-deny policy."
+            f"Institutional Hard Stop: Initial report audit failed with status {summary.get('status')} containing {non_mem_unv} untagged unverifiable items. Pipeline halted under default-deny policy."
         )
     elif summary.get("total_wrong", 0) > 0:
         raise RuntimeError(
@@ -222,7 +235,11 @@ def run_pipeline(
         "audit_summary": audit_res["summary"],
         "skeptic_audit_summary": sk_audit["summary"],
         "skeptic_verdict": skeptic_res["verdict"],
-        "correction_performed": correction_performed
+        "correction_performed": correction_performed,
+        "kb_chunks_used": analyst_res.get("kb_chunks_used", 0),
+        "rag_sources": analyst_res.get("rag_sources", []),
+        "ai_model": analyst_res.get("ai_model", "deterministic-template"),
+        "ai_generated": analyst_res.get("ai_generated", False),
     }
 
 def _build_final_synthesized_report(
@@ -324,7 +341,9 @@ def main():
     parser.add_argument("workflow", type=int, nargs="?", default=1, help="Playbook workflow number (default: 1)")
     parser.add_argument("--no-refetch", action="store_true", help="Disable live network re-fetch in Verifier")
     parser.add_argument("--output-dir", type=str, default=None, help="Custom output directory")
-    parser.add_argument("--enable-nvidia", action="store_true", help="Enable NVIDIA NIM hardware accelerated adversarial stress-testing")
+    parser.add_argument("--enable-nvidia", action="store_true", help="Enable NVIDIA NIM AI synthesis & adversarial stress-testing")
+    parser.add_argument("--no-rag", action="store_true", help="Disable ChromaDB RAG excerpt retrieval")
+    parser.add_argument("--strict", action="store_true", help="Enforce strict provenance audit hard-stop")
 
     args = parser.parse_args()
     run_pipeline(
@@ -332,7 +351,9 @@ def main():
         workflow_number=args.workflow,
         output_dir=args.output_dir,
         perform_refetch=not args.no_refetch,
-        enable_nvidia=args.enable_nvidia
+        strict_audit=args.strict,
+        enable_nvidia=args.enable_nvidia,
+        enable_rag=not args.no_rag,
     )
 
 if __name__ == "__main__":

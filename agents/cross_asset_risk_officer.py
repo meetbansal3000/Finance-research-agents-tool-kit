@@ -26,6 +26,24 @@ class CrossAssetRiskOfficer:
         self.ledger = ledger or ProvenanceLedger(run_id=f"risk_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}")
         self.agent_role = "Cross-Asset Risk Officer"
 
+    @staticmethod
+    def _normalize_asset_key(key: str) -> str:
+        """Normalize user/MCP asset-class labels to canonical lowercase keys."""
+        norm = str(key).strip().lower().replace("-", "_").replace(" ", "_")
+        aliases = {
+            "equity": "equities",
+            "stock": "equities",
+            "stocks": "equities",
+            "bonds": "fixed_income",
+            "treasury": "fixed_income",
+            "rates": "fixed_income",
+            "futures": "commodities",
+            "commodity": "commodities",
+            "options": "options_overlay",
+            "options_vol": "options_overlay",
+        }
+        return aliases.get(norm, norm)
+
     def evaluate_portfolio_var(
         self,
         portfolio_value_usd: float,
@@ -37,18 +55,29 @@ class CrossAssetRiskOfficer:
         """
         Compute institutional Parametric Value-at-Risk (VaR) and Conditional VaR (CVaR).
         """
+        # Normalize allocation keys so capitalized/MCP labels never raise KeyError
+        norm_allocs: Dict[str, float] = {}
+        for k, v in allocations_usd.items():
+            nk = self._normalize_asset_key(k)
+            norm_allocs[nk] = norm_allocs.get(nk, 0.0) + float(v)
+
         # Default baseline volatilities if not supplied
-        vols = annual_volatilities or {
-            "equities": 0.18,
-            "fixed_income": 0.07,
-            "commodities": 0.24,
-            "crypto": 0.65,
-            "options_overlay": 0.35
+        vols = {
+            self._normalize_asset_key(k): float(v)
+            for k, v in (annual_volatilities or {
+                "equities": 0.18,
+                "fixed_income": 0.07,
+                "commodities": 0.24,
+                "crypto": 0.65,
+                "options_overlay": 0.35
+            }).items()
         }
+        for k in norm_allocs:
+            vols.setdefault(k, 0.22)
 
         # Normalize weights
-        tot = sum(allocations_usd.values())
-        weights = {k: v / tot for k, v in allocations_usd.items()} if tot > 0 else {}
+        tot = sum(norm_allocs.values())
+        weights = {k: v / tot for k, v in norm_allocs.items()} if tot > 0 else {}
 
         # Default cross-asset correlation matrix if not supplied
         default_corr = {
