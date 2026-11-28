@@ -52,19 +52,20 @@ from tools.backtest import BacktestSandbox
 
 
 @st.cache_data(ttl=60, show_spinner=False)
-def resolve_and_fetch_live_asset(query_str: str) -> Dict[str, Any]:
+def resolve_and_fetch_live_asset(query_str: str, expiration_override: str = "") -> Dict[str, Any]:
     """
     Intelligently resolves informal company names (e.g. 'micron', 'apple', 'nvidia', 'tesla')
     or direct tickers ('MU', 'AAPL', 'NVDA') to official symbols, company metadata,
-    and real-time market prices, ATM strikes, and implied volatilities.
+    and real-time market prices, volume, ATM strikes, option chains, and implied volatilities.
     """
     clean_q = (query_str or "").strip()
     if not clean_q:
         return {
             "query": "", "symbol": "MU", "name": "Micron Technology, Inc.",
             "exchange": "NASDAQ", "type": "EQUITY", "price": 100.0, "change_pct": 0.0,
-            "currency": "USD", "atm_strike": 100.0, "atm_iv_pct": 35.0, "dte": 30,
-            "expirations": [], "selected_expiry": "", "pcr_oi": 1.0, "resolved": False
+            "volume": 0, "avg_volume": 0, "currency": "USD", "atm_strike": 100.0,
+            "atm_iv_pct": 35.0, "dte": 30, "expirations": [], "selected_expiry": "",
+            "pcr_oi": 1.0, "calls": [], "puts": [], "atm_contract": "", "resolved": False
         }
 
     # 1. Primary symbol resolution via ticker search engine
@@ -90,9 +91,11 @@ def resolve_and_fetch_live_asset(query_str: str) -> Dict[str, Any]:
     except Exception:
         pass
 
-    # 3. Real-time market price lookup
+    # 3. Real-time market price & open-market volume lookup
     price = 0.0
     change_pct = 0.0
+    volume = 0
+    avg_volume = 0
     currency = "USD"
     try:
         dl = get_data_layer()
@@ -100,13 +103,15 @@ def resolve_and_fetch_live_asset(query_str: str) -> Dict[str, Any]:
         if q and q.get("price") is not None and float(q["price"]) > 0:
             price = float(q["price"])
             currency = q.get("currency", "USD")
+            volume = int(q.get("volume", 0) or 0)
+            avg_volume = int(q.get("avg_volume", 0) or 0)
     except Exception:
         pass
 
-    if price <= 0.0:
-        try:
-            t = yf.Ticker(sym)
-            fi = getattr(t, "fast_info", None)
+    try:
+        t = yf.Ticker(sym)
+        fi = getattr(t, "fast_info", None)
+        if price <= 0.0:
             p_val = getattr(fi, "last_price", None) or getattr(fi, "previous_close", None)
             if p_val and float(p_val) > 0:
                 price = float(p_val)
@@ -114,7 +119,31 @@ def resolve_and_fetch_live_asset(query_str: str) -> Dict[str, Any]:
                 if prev and prev > 0:
                     change_pct = ((price - prev) / prev) * 100.0
                 currency = getattr(fi, "currency", "USD") or "USD"
-        except Exception:
+        if volume <= 0:
+            v_val = getattr(fi, "last_volume", None)
+            if v_val and float(v_val) > 0:
+                volume = int(v_val)
+        if avg_volume <= 0:
+            av_val = getattr(fi, "ten_day_average_volume", None) or getattr(fi, "three_month_average_volume", None)
+            if av_val and float(av_val) > 0:
+                avg_volume = int(av_val)
+        if price <= 0.0 or volume <= 0:
+            hist_m = t.history(period="1mo")
+            if not hist_m.empty:
+                if price <= 0.0 and "Close" in hist_m:
+                    closes = hist_m["Close"].dropna()
+                    if not closes.empty:
+                        price = float(closes.iloc[-1])
+                        if len(closes) >= 2 and float(closes.iloc[-2]) > 0:
+                            change_pct = ((price - float(closes.iloc[-2])) / float(closes.iloc[-2])) * 100.0
+                if volume <= 0 and "Volume" in hist_m:
+                    vols = hist_m["Volume"].dropna()
+                    if not vols.empty:
+                        volume = int(vols.iloc[-1])
+                        if avg_volume <= 0:
+                            avg_volume = int(vols.tail(20).mean())
+    except Exception:
+        if price <= 0.0:
             price = 100.0
 
     # 4. Live Options Chain & Implied Volatility
@@ -124,15 +153,20 @@ def resolve_and_fetch_live_asset(query_str: str) -> Dict[str, Any]:
     expirations: List[str] = []
     pcr_oi = 1.0
     selected_expiry = ""
+    calls_list: List[Dict[str, Any]] = []
+    puts_list: List[Dict[str, Any]] = []
+    atm_contract = ""
 
     try:
         m_engine = MultiAssetDataEngine()
-        opt = m_engine.get_options_chain(sym)
+        opt = m_engine.get_options_chain(sym, expiration=(expiration_override or None))
         if opt:
             atm_strike = float(opt.get("atm_strike", price))
             expirations = opt.get("available_expirations", [])
             selected_expiry = opt.get("selected_expiration", "")
             pcr_oi = float(opt.get("put_call_ratio_oi", 1.0))
+            calls_list = opt.get("calls", []) or []
+            puts_list = opt.get("puts", []) or []
             if selected_expiry:
                 try:
                     exp_date = datetime.date.fromisoformat(selected_expiry)
@@ -140,13 +174,24 @@ def resolve_and_fetch_live_asset(query_str: str) -> Dict[str, Any]:
                 except Exception:
                     dte = 30
 
-            # Find ATM contract IV
-            atm_calls = [c for c in opt.get("calls", []) if abs(c["strike"] - atm_strike) < 0.01]
-            if atm_calls and atm_calls[0].get("iv_pct", 0.0) > 0:
+            # Find ATM contract symbol & non-zero IV
+            atm_calls = [c for c in calls_list if abs(c["strike"] - atm_strike) < 0.01]
+            if atm_calls:
+                atm_contract = str(atm_calls[0].get("contract_symbol", ""))
+            elif puts_list:
+                atm_puts = [p for p in puts_list if abs(p["strike"] - atm_strike) < 0.01]
+                if atm_puts:
+                    atm_contract = str(atm_puts[0].get("contract_symbol", ""))
+
+            opt_iv = float(opt.get("atm_iv_pct", 0.0) or 0.0)
+            if opt_iv > 0:
+                atm_iv_pct = opt_iv
+            elif atm_calls and atm_calls[0].get("iv_pct", 0.0) > 0:
                 atm_iv_pct = float(atm_calls[0]["iv_pct"])
-            elif opt.get("calls"):
-                closest = min(opt["calls"], key=lambda c: abs(c["strike"] - atm_strike))
-                if closest.get("iv_pct", 0.0) > 0:
+            elif calls_list:
+                non_zero_calls = [c for c in calls_list if c.get("iv_pct", 0.0) > 0]
+                if non_zero_calls:
+                    closest = min(non_zero_calls, key=lambda c: abs(c["strike"] - atm_strike))
                     atm_iv_pct = float(closest["iv_pct"])
     except Exception:
         pass
@@ -159,6 +204,8 @@ def resolve_and_fetch_live_asset(query_str: str) -> Dict[str, Any]:
         "type": asset_type,
         "price": round(price, 2) if price > 0 else 100.0,
         "change_pct": round(change_pct, 2),
+        "volume": int(volume),
+        "avg_volume": int(avg_volume),
         "currency": currency,
         "atm_strike": round(atm_strike, 2) if atm_strike > 0 else round(price, 2),
         "atm_iv_pct": round(atm_iv_pct, 1) if atm_iv_pct > 0 else 35.0,
@@ -166,6 +213,9 @@ def resolve_and_fetch_live_asset(query_str: str) -> Dict[str, Any]:
         "expirations": expirations,
         "selected_expiry": selected_expiry,
         "pcr_oi": round(pcr_oi, 2),
+        "calls": calls_list,
+        "puts": puts_list,
+        "atm_contract": atm_contract,
         "resolved": True
     }
 
@@ -878,16 +928,81 @@ def render_meridian_multi_asset_desk():
                     st.session_state["active_ticker"] = q_sym
                     st.rerun()
 
-            # Resolve live market data
-            live_asset = resolve_and_fetch_live_asset(opt_query)
-            st.session_state["opt_query_val"] = live_asset["symbol"]
+            if opt_sync:
+                resolve_and_fetch_live_asset.clear()
+                clean_sync_sym = (lookup_primary_ticker((opt_query or "").strip()) or (opt_query or "").strip()).upper()
+                for prefix in ("opt_sp_", "opt_sk_", "opt_dt_", "opt_vl_"):
+                    st.session_state.pop(f"{prefix}{clean_sync_sym}", None)
+                st.session_state.pop("opt_last_chain_sig", None)
+                st.toast(f"Refreshed live options chain & quote for {clean_sync_sym}", icon="🔄")
+                st.rerun()
+
+            # Resolve live market data (respecting user-selected expiration if set)
+            pre_sym = (lookup_primary_ticker((opt_query or "").strip()) or (opt_query or "").strip()).upper()
+            chosen_exp_override = st.session_state.get(f"opt_exp_sel_{pre_sym}", "")
+            live_asset = resolve_and_fetch_live_asset(opt_query, expiration_override=str(chosen_exp_override or ""))
+            sym_opt = live_asset["symbol"]
+            st.session_state["opt_query_val"] = sym_opt
+
+            # Expiration Date selector from live exchange options
+            exp_list = live_asset.get("expirations") or []
+            if exp_list:
+                default_exp = live_asset.get("selected_expiry") or exp_list[0]
+                exp_idx = exp_list.index(default_exp) if default_exp in exp_list else 0
+                sel_exp = st.selectbox(
+                    "📅 Expiration Date",
+                    exp_list,
+                    index=exp_idx,
+                    key=f"opt_exp_sel_{sym_opt}"
+                )
+                if sel_exp != live_asset.get("selected_expiry"):
+                    live_asset = resolve_and_fetch_live_asset(sym_opt, expiration_override=sel_exp)
+            else:
+                st.caption("ℹ️ No listed exchange options expirations found; using synthetic Black-Scholes curve.")
+
+            # Contract Picker from live Calls / Puts chain
+            opt_type = st.radio("Option Type", ["Call", "Put"], horizontal=True, key="opt_tp")
+            chain_side_rows = live_asset.get("calls", []) if opt_type == "Call" else live_asset.get("puts", [])
+            selected_contract_row: Dict[str, Any] = {}
+            if chain_side_rows:
+                # Filter to ~20 strikes around ATM for clean dropdown selection
+                near_rows = sorted(chain_side_rows, key=lambda r: abs(r["strike"] - live_asset["atm_strike"]))[:20]
+                near_rows = sorted(near_rows, key=lambda r: r["strike"])
+                row_labels = [
+                    f"${r['strike']:,.2f} {opt_type} | Bid ${r['bid']:.2f} / Ask ${r['ask']:.2f} | Mid ${r['mid']:.2f} | IV {r['iv_pct']:.1f}% | OI {r['open_interest']:,} [{r['contract_symbol']}]"
+                    for r in near_rows
+                ]
+                atm_label_idx = min(range(len(near_rows)), key=lambda i: abs(near_rows[i]["strike"] - live_asset["atm_strike"]))
+                picked_idx = st.selectbox(
+                    "🎯 Select Live Exchange Contract",
+                    range(len(near_rows)),
+                    index=atm_label_idx,
+                    format_func=lambda idx: row_labels[idx],
+                    key=f"opt_ctr_pick_{sym_opt}_{live_asset.get('selected_expiry', '')}_{opt_type}"
+                )
+                selected_contract_row = near_rows[picked_idx]
+
+            active_contract_sym = str(selected_contract_row.get("contract_symbol") or live_asset.get("atm_contract") or "")
+            target_strike_val = float(selected_contract_row.get("strike") or live_asset["atm_strike"])
+            target_iv_val = float(selected_contract_row.get("iv_pct") or 0.0)
+            if target_iv_val <= 0.0:
+                target_iv_val = float(live_asset["atm_iv_pct"])
+
+            # Sync input widgets whenever ticker, expiration, or contract selection changes
+            chain_sig = f"{sym_opt}|{live_asset.get('selected_expiry','')}|{opt_type}|{target_strike_val:.2f}|{active_contract_sym}"
+            if st.session_state.get("opt_last_chain_sig") != chain_sig:
+                st.session_state[f"opt_sp_{sym_opt}"] = float(live_asset["price"])
+                st.session_state[f"opt_sk_{sym_opt}"] = float(target_strike_val)
+                st.session_state[f"opt_dt_{sym_opt}"] = max(1, int(live_asset["dte"]))
+                st.session_state[f"opt_vl_{sym_opt}"] = max(1.0, min(300.0, float(target_iv_val)))
+                st.session_state["opt_last_chain_sig"] = chain_sig
 
             # Live Market Banner
             st.markdown(f"""
             <div style="background:rgba(16,185,129,0.12); border:1px solid #10B981; border-radius:6px; padding:10px 14px; margin-bottom:12px;">
                 <div style="display:flex; justify-content:space-between; align-items:center;">
                     <span style="font-weight:800; color:#F8FAFC; font-size:0.90rem;">
-                        🟢 {live_asset['name']} ({live_asset['exchange']}: {live_asset['symbol']})
+                        🟢 {live_asset['name']} ({live_asset['exchange']}: {sym_opt})
                     </span>
                     <span style="font-family:monospace; font-weight:800; color:#10B981; font-size:1.02rem;">
                         ${live_asset['price']:,.2f} USD
@@ -905,34 +1020,33 @@ def render_meridian_multi_asset_desk():
                 value=float(live_asset["price"]),
                 step=1.0,
                 format="%.2f",
-                key=f"opt_sp_{live_asset['symbol']}"
+                key=f"opt_sp_{sym_opt}"
             )
             opt_strike = st.number_input(
                 "Strike Price ($)",
                 min_value=0.1,
-                value=float(live_asset["atm_strike"]),
+                value=float(target_strike_val),
                 step=1.0,
                 format="%.2f",
-                key=f"opt_sk_{live_asset['symbol']}"
+                key=f"opt_sk_{sym_opt}"
             )
             opt_dte = st.number_input(
                 "Days to Expiration (DTE)",
                 min_value=1,
                 value=int(live_asset["dte"]),
                 step=1,
-                key=f"opt_dt_{live_asset['symbol']}"
+                key=f"opt_dt_{sym_opt}"
             )
             opt_vol_pct = st.number_input(
                 "Implied Volatility (%)",
                 min_value=1.0,
                 max_value=300.0,
-                value=float(live_asset["atm_iv_pct"]),
+                value=float(target_iv_val),
                 step=0.5,
                 format="%.1f",
-                key=f"opt_vl_{live_asset['symbol']}"
+                key=f"opt_vl_{sym_opt}"
             )
             opt_r_pct = st.number_input("Risk-Free Rate (%)", min_value=0.0, max_value=20.0, value=4.5, step=0.1, key="opt_rf")
-            opt_type = st.radio("Option Type", ["Call", "Put"], horizontal=True, key="opt_tp")
 
             expiry_years = opt_dte / 365.0
             vol_decimal = opt_vol_pct / 100.0
@@ -1072,7 +1186,19 @@ def render_meridian_multi_asset_desk():
             # -----------------------------------------------------------------
             st.divider()
             st.markdown("#### ⚡ Live Deal Execution Desk ($1,000,000 Simulation Capital)")
-            st.caption("Place real-market paper orders executed against live quotes and debited directly from your $1,000,000 portfolio cash.")
+            st.caption("Place real-market paper orders executed against live quotes and debited directly from your portfolio cash.")
+            if chain_side_rows:
+                with st.expander(f"📋 Live {sym_opt} Option Chain ({live_asset.get('selected_expiry') or 'Nearest Expiry'}) — Calls & Puts", expanded=False):
+                    ch_c1, ch_c2 = st.columns(2)
+                    chain_cols = ["strike", "contract_symbol", "bid", "ask", "mid", "last_price", "volume", "open_interest", "iv_pct"]
+                    with ch_c1:
+                        st.markdown("**📈 Calls**")
+                        if live_asset.get("calls"):
+                            st.dataframe(pd.DataFrame(live_asset["calls"])[chain_cols].head(25), use_container_width=True, hide_index=True)
+                    with ch_c2:
+                        st.markdown("**📉 Puts**")
+                        if live_asset.get("puts"):
+                            st.dataframe(pd.DataFrame(live_asset["puts"])[chain_cols].head(25), use_container_width=True, hide_index=True)
 
             pe = get_paper_trading_engine()
             p_state = pe.load_portfolio()
@@ -1085,18 +1211,19 @@ def render_meridian_multi_asset_desk():
                     [
                         f"Single Option ({opt_type} @ ${opt_strike:,.2f})",
                         f"Multi-Leg Strategy ({strat_choice})",
-                        f"Underlying Equity ({live_asset['symbol']} Shares)"
+                        f"Underlying Equity ({sym_opt} Shares)"
                     ],
-                    key=f"opt_deal_struct_{live_asset['symbol']}"
+                    key=f"opt_deal_struct_{sym_opt}"
                 )
             with c_ex2:
-                deal_action = st.radio("Order Side", ["BUY (Long)", "SELL (Short)"], horizontal=True, key=f"opt_deal_side_{live_asset['symbol']}")
-                deal_qty = st.number_input("Order Quantity", min_value=1, max_value=1000, value=1, step=1, key=f"opt_deal_qty_{live_asset['symbol']}")
+                deal_action = st.radio("Order Side", ["BUY (Long)", "SELL (Short)"], horizontal=True, key=f"opt_deal_side_{sym_opt}")
+                deal_qty = st.number_input("Order Quantity", min_value=1, max_value=1000, value=1, step=1, key=f"opt_deal_qty_{sym_opt}")
 
             with c_ex3:
                 clean_side = "BUY" if "BUY" in deal_action else "SELL"
+                live_opt_mid = float(selected_contract_row.get("mid") or selected_contract_row.get("last_price") or 0.0) if selected_contract_row else 0.0
                 if "Single Option" in deal_structure:
-                    unit_px = g["price"]
+                    unit_px = live_opt_mid if (abs(opt_strike - target_strike_val) < 0.01 and live_opt_mid > 0) else max(0.01, float(g["price"]))
                     total_deal_cost = deal_qty * unit_px * 100.0
                     deal_asset_class = "Options"
                     deal_strat_name = f"Long {opt_type}" if clean_side == "BUY" else f"Short {opt_type}"
@@ -1123,10 +1250,16 @@ def render_meridian_multi_asset_desk():
                     price=float(unit_px)
                 )
 
+                opt_vol_val = int(live_asset.get("volume", 0) or 0)
+                opt_avg_vol = int(live_asset.get("avg_volume", 0) or 0)
+                opt_vol_k = opt_vol_val / 1000.0
+                opt_vol_disp = f"{opt_vol_k/1000.0:.2f}M" if opt_vol_k >= 1000.0 else (f"{opt_vol_k:.1f}K" if opt_vol_k >= 1.0 else (f"{opt_vol_val:,}" if opt_vol_val > 0 else "N/A"))
+                opt_ctr_disp = f" · Contract: <b>{active_contract_sym}</b>" if ("Single Option" in deal_structure and active_contract_sym) else f" · Open-Mkt Vol: <b>{opt_vol_disp}</b>"
+
                 st.markdown(f"""
                 <div style="background:#0F172A; border:1px solid #1E293B; border-radius:6px; padding:10px 14px; margin-bottom:8px;">
                     <div style="display:flex; justify-content:space-between; align-items:center;">
-                        <span style="font-size:0.75rem; color:#94A3B8; text-transform:uppercase;">Outlay · Venue: <b style="color:#38BDF8;">{active_venue}</b></span>
+                        <span style="font-size:0.75rem; color:#94A3B8; text-transform:uppercase;">Outlay · Venue: <b style="color:#38BDF8;">{active_venue}</b>{opt_ctr_disp}</span>
                         <span style="font-size:1.1rem; font-weight:800; color:#F8FAFC;">${total_deal_cost:,.2f} USD</span>
                     </div>
                     <div style="display:flex; justify-content:space-between; align-items:center; font-size:0.75rem; color:#38BDF8; margin-top:2px;">
@@ -1136,9 +1269,17 @@ def render_meridian_multi_asset_desk():
                 </div>
                 """, unsafe_allow_html=True)
 
-                if st.button("🟢 EXECUTE REAL DEAL AT MARKET ($)", type="primary", use_container_width=True, key=f"btn_exec_deal_{live_asset['symbol']}"):
+                if st.button("🟢 EXECUTE REAL DEAL AT MARKET ($)", type="primary", use_container_width=True, key=f"btn_exec_deal_{sym_opt}"):
+                    opt_meta_payload = {
+                        "underlying": sym_opt,
+                        "expiration": live_asset.get("selected_expiry") or "",
+                        "strike": float(opt_strike),
+                        "option_type": opt_type.lower(),
+                        "volatility": float(vol_decimal),
+                        "risk_free_rate": float(r_decimal),
+                    } if "Single Option" in deal_structure else None
                     exec_ok, exec_msg, exec_pos = pe.execute_trade(
-                        symbol=live_asset["symbol"],
+                        symbol=sym_opt,
                         asset_class=deal_asset_class,
                         side=clean_side,
                         quantity=float(deal_qty),
@@ -1147,7 +1288,9 @@ def render_meridian_multi_asset_desk():
                         multiplier=deal_mult,
                         routing_venue=active_venue,
                         execution_mode=active_mode,
-                        notes=f"Executed via Options Greek Desk for {live_asset['name']}"
+                        notes=f"Executed via Options Greek Desk for {live_asset['name']}" + (f" [{active_contract_sym}]" if active_contract_sym and deal_asset_class == "Options" else ""),
+                        contract_symbol=(active_contract_sym if ("Single Option" in deal_structure and active_contract_sym) else None),
+                        option_meta=opt_meta_payload,
                     )
                     if exec_ok:
                         st.success(exec_msg)
@@ -2312,7 +2455,19 @@ def render_meridian_multi_asset_desk():
                     quantity=float(eq_qty),
                     price=float(eq_sp)
                 )
-                st.caption(f"Required Outlay: **\\${eq_outlay:,.2f} USD** | Venue: **{active_venue_eq}** | Est TCA Friction: **\\${tca_eq['total_friction_usd']:,.2f} USD**")
+                eq_vol = int(live_eq.get("volume", 0) or 0)
+                eq_avg_vol = int(live_eq.get("avg_volume", 0) or 0)
+                eq_rvol = (eq_vol / eq_avg_vol) if eq_avg_vol > 0 else 0.0
+                def _fmt_vol_short(v_int: int) -> str:
+                    if v_int <= 0:
+                        return "N/A"
+                    vk = v_int / 1000.0
+                    if vk >= 1000.0:
+                        return f"{vk / 1000.0:.2f}M"
+                    if vk >= 1.0:
+                        return f"{vk:.1f}K"
+                    return f"{v_int:,}"
+                st.caption(f"Required Outlay: **\\${eq_outlay:,.2f} USD** | Venue: **{active_venue_eq}** | Est TCA Friction: **\\${tca_eq['total_friction_usd']:,.2f} USD** | Open-Mkt Vol: **{_fmt_vol_short(eq_vol)}** (Avg: {_fmt_vol_short(eq_avg_vol)}, RVOL: {eq_rvol:.2f}x)")
                 if st.button("🟢 EXECUTE SHARES ORDER ($)", type="primary", use_container_width=True, key=f"btn_eq_exec_{eq_live['symbol']}"):
                     eq_c_notes = ""
                     if eq_comm_key in st.session_state:
@@ -2452,27 +2607,61 @@ def render_meridian_multi_asset_desk():
 
         col_fc1, col_fc2 = st.columns([1.1, 1.9])
         with col_fc1:
-            st.markdown("#### 📦 Commodity & Curve Input")
+            st.markdown("#### 📦 Contract & Curve Input")
             comm_choice = st.selectbox(
-                "Commodity Asset Class",
-                ["WTI Crude Oil (CL)", "Brent Crude (BZ)", "Gold (GC)", "Silver (SI)", "Copper (HG)", "Natural Gas (NG)"],
+                "Futures Contract",
+                [
+                    "WTI Crude Oil (CL)",
+                    "Brent Crude (BZ)",
+                    "Gold (GC)",
+                    "Silver (SI)",
+                    "Copper (HG)",
+                    "Natural Gas (NG)",
+                    "E-Mini S&P 500 (ES)",
+                    "Nasdaq-100 (NQ)",
+                    "US 30Y Treasury (ZB)",
+                ],
                 key="fc_comm"
             )
-            symbol_map = {"WTI Crude Oil (CL)": "CL", "Brent Crude (BZ)": "BZ", "Gold (GC)": "GC", "Silver (SI)": "SI", "Copper (HG)": "HG", "Natural Gas (NG)": "NG"}
-            yf_fut_map = {"CL": "CL=F", "BZ": "BZ=F", "GC": "GC=F", "SI": "SI=F", "HG": "HG=F", "NG": "NG=F"}
+            symbol_map = {
+                "WTI Crude Oil (CL)": "CL",
+                "Brent Crude (BZ)": "BZ",
+                "Gold (GC)": "GC",
+                "Silver (SI)": "SI",
+                "Copper (HG)": "HG",
+                "Natural Gas (NG)": "NG",
+                "E-Mini S&P 500 (ES)": "ES",
+                "Nasdaq-100 (NQ)": "NQ",
+                "US 30Y Treasury (ZB)": "ZB",
+            }
+            yf_fut_map = {
+                "CL": "CL=F", "BZ": "BZ=F", "GC": "GC=F", "SI": "SI=F",
+                "HG": "HG=F", "NG": "NG=F", "ES": "ES=F", "NQ": "NQ=F", "ZB": "ZB=F",
+            }
             sym = symbol_map[comm_choice]
             yf_fut_sym = yf_fut_map[sym]
 
-            if st.button(f"⚡ Sync Live {sym} Price ({yf_fut_sym})", key=f"sync_fut_{sym}", use_container_width=True):
+            sync_fut_clicked = st.button(f"⚡ Sync Live {sym} Price ({yf_fut_sym})", key=f"sync_fut_{sym}", use_container_width=True)
+            if sync_fut_clicked or st.session_state.get("fc_last_comm") != comm_choice:
                 try:
-                    q_f = MultiAssetDataEngine().get_futures_quotes([yf_fut_sym])
-                    if q_f and q_f[0].get("price", 0) > 0:
-                        st.session_state["fc_px"] = float(q_f[0]["price"])
-                        st.toast(f"Synced live {yf_fut_sym}: ${float(q_f[0]['price']):,.2f}", icon="🌾")
+                    q_f = MultiAssetDataEngine().get_futures_quotes([yf_fut_sym], force_refresh=bool(sync_fut_clicked))
+                    if q_f:
+                        q_item = q_f[0]
+                        live_fut_px = float(q_item.get("last_price") or q_item.get("price") or 0.0)
+                        if live_fut_px > 0:
+                            st.session_state["fc_px"] = round(live_fut_px, 2)
+                        st.session_state["fc_mult"] = float(q_item.get("multiplier") or 1000.0)
+                        st.session_state["fc_im"] = float(q_item.get("initial_margin") or 6500.0)
+                        st.session_state["fc_mm"] = float(q_item.get("maintenance_margin") or 5000.0)
+                        st.session_state["fc_last_comm"] = comm_choice
+                        if sync_fut_clicked:
+                            st.toast(f"Synced live {yf_fut_sym}: ${live_fut_px:,.2f}", icon="🌾")
+                            st.rerun()
                 except Exception as e:
-                    st.warning(f"Live futures quote unavailable: {e}")
+                    if sync_fut_clicked:
+                        st.warning(f"Live futures quote unavailable: {e}")
 
-            prompt_px = st.number_input("Front Month Price ($)", min_value=0.1, value=75.40, step=0.5, key="fc_px")
+            prompt_px = st.number_input("Front Month Price ($)", min_value=0.1, value=float(st.session_state.get("fc_px", 75.40)), step=0.5, key="fc_px")
             curve_bias = st.radio("Term Structure Posture", ["Contango (Headwind)", "Backwardation (Tailwind)"], horizontal=True, key="fc_bias")
 
             # Generate synthetic curve based on choice
@@ -2533,15 +2722,27 @@ def render_meridian_multi_asset_desk():
         st.markdown("#### ⚡ Exchange Initial / Maintenance Margin Stress Tester")
         col_mg1, col_mg2, col_mg3, col_mg4, col_mg5 = st.columns(5)
         with col_mg1:
-            multiplier = st.number_input("Multiplier", value=1000.0, step=100.0, key="fc_mult")
+            multiplier = st.number_input("Multiplier", value=float(st.session_state.get("fc_mult", 1000.0)), step=100.0, key="fc_mult")
         with col_mg2:
             n_contracts = st.number_input("Contracts", min_value=1, value=15, step=1, key="fc_cnt")
         with col_mg3:
-            init_margin = st.number_input("Initial Margin / Ctr ($)", value=6500.0, step=500.0, key="fc_im")
+            init_margin = st.number_input("Initial Margin / Ctr ($)", value=float(st.session_state.get("fc_im", 6500.0)), step=500.0, key="fc_im")
         with col_mg4:
-            maint_margin = st.number_input("Maint. Margin / Ctr ($)", value=5000.0, step=500.0, key="fc_mm")
+            maint_margin = st.number_input("Maint. Margin / Ctr ($)", value=float(st.session_state.get("fc_mm", 5000.0)), step=500.0, key="fc_mm")
         with col_mg5:
             acct_eq = st.number_input("Account Equity ($)", value=150000.0, step=10000.0, key="fc_eq")
+
+        with st.expander("📊 Live Futures Exchange Quotes & Margin Reference", expanded=True):
+            try:
+                fut_watch = MultiAssetDataEngine().get_futures_quotes(["ES=F", "NQ=F", "CL=F", "BZ=F", "GC=F", "SI=F", "HG=F", "NG=F", "ZB=F"])
+                if fut_watch:
+                    st.dataframe(
+                        pd.DataFrame(fut_watch)[["symbol", "name", "exchange", "last_price", "change_pct", "multiplier", "notional_value", "initial_margin", "maintenance_margin", "leverage_ratio"]],
+                        use_container_width=True,
+                        hide_index=True
+                    )
+            except Exception as _fe:
+                st.caption(f"Live futures reference table unavailable: {_fe}")
 
         margin_res = orchestrator.futures_desk.assess_margin_and_leverage(
             symbol=sym,

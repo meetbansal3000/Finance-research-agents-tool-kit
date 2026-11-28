@@ -1138,18 +1138,91 @@ def get_cached_fast_quotes(tickers_tuple):
                     src_name = "yfinance (prev close)"
             if p_val is not None and float(p_val) > 0:
                 chg = float(getattr(fi, "regular_market_change_percent", None) or 0.0) if fi else 0.0
+                vol_val = 0
+                avg_vol_val = 0
+                try:
+                    raw_v = getattr(fi, "last_volume", None) if fi else None
+                    if raw_v is not None and not np.isnan(raw_v) and float(raw_v) > 0:
+                        vol_val = int(float(raw_v))
+                    raw_avg = (
+                        getattr(fi, "ten_day_average_volume", None)
+                        or getattr(fi, "three_month_average_volume", None)
+                        if fi else None
+                    )
+                    if raw_avg is not None and not np.isnan(raw_avg) and float(raw_avg) > 0:
+                        avg_vol_val = int(float(raw_avg))
+                    if vol_val <= 0 or avg_vol_val <= 0:
+                        vh = t_obj.history(period="1mo")
+                        if vh is not None and not vh.empty and "Volume" in vh.columns:
+                            v_ser = vh["Volume"].dropna()
+                            if vol_val <= 0 and not v_ser.empty:
+                                vol_val = int(float(v_ser.iloc[-1]))
+                            if avg_vol_val <= 0 and not v_ser.empty:
+                                avg_vol_val = int(float(v_ser.tail(20).mean()))
+                except Exception:
+                    pass
+                rvol_val = round(vol_val / avg_vol_val, 2) if (vol_val > 0 and avg_vol_val > 0) else None
+                dollar_vol = round(float(p_val) * vol_val, 2) if vol_val > 0 else 0.0
                 out[t] = {
                     "price": float(p_val),
                     "change": chg,
+                    "volume": vol_val,
+                    "avg_volume": avg_vol_val,
+                    "rvol": rvol_val,
+                    "dollar_volume": dollar_vol,
                     "available": True,
                     "source": src_name,
                     "fetched_at": fetched_ts,
                 }
             else:
-                out[t] = {"price": None, "change": 0.0, "available": False, "source": "unavailable", "fetched_at": fetched_ts}
+                out[t] = {"price": None, "change": 0.0, "volume": 0, "avg_volume": 0, "rvol": None, "dollar_volume": 0.0, "available": False, "source": "unavailable", "fetched_at": fetched_ts}
         except Exception:
-            out[t] = {"price": None, "change": 0.0, "available": False, "source": "unavailable", "fetched_at": fetched_ts}
+            out[t] = {"price": None, "change": 0.0, "volume": 0, "avg_volume": 0, "rvol": None, "dollar_volume": 0.0, "available": False, "source": "unavailable", "fetched_at": fetched_ts}
     return out
+
+
+def _fmt_volume_compact(vol: float) -> str:
+    """Format share trading volume cleanly (e.g. 185.76M, 420.5K)."""
+    v = float(vol or 0.0)
+    if v >= 1e9:
+        return f"{v / 1e9:.2f}B"
+    if v >= 1e6:
+        return f"{v / 1e6:.2f}M"
+    if v >= 1e3:
+        return f"{v / 1e3:.1f}K"
+    return f"{int(v):,}"
+
+
+def _render_stock_liquidity_strip(symbol: str, order_shares: float = 0.0) -> None:
+    """Display live spot price, open-market trading volume, avg volume, and order liquidity impact."""
+    sym = (symbol or "").strip().upper()
+    if not sym:
+        return
+    q = get_cached_fast_quotes((sym,)).get(sym, {})
+    px = float(q.get("price") or 0.0)
+    vol = int(q.get("volume") or 0)
+    avg_vol = int(q.get("avg_volume") or 0)
+    rvol = q.get("rvol")
+    dollar_vol = float(q.get("dollar_volume") or 0.0)
+
+    px_txt = f"${px:,.2f}" if px > 0 else "N/A"
+    vol_txt = f"{vol:,} ({_fmt_volume_compact(vol)})" if vol > 0 else "Unavailable"
+    avg_txt = _fmt_volume_compact(avg_vol) if avg_vol > 0 else "N/A"
+    rvol_txt = f"{rvol:.2f}x" if rvol is not None else "N/A"
+    impact_txt = f"{(float(order_shares) / vol) * 100.0:.4f}%" if (vol > 0 and order_shares > 0) else "—"
+    dvol_txt = f"${dollar_vol / 1e9:.2f}B" if dollar_vol >= 1e9 else (f"${dollar_vol / 1e6:.1f}M" if dollar_vol > 0 else "N/A")
+
+    st.markdown(
+        f"""
+        <div style="background:rgba(15,23,42,0.78); border:1px solid rgba(56,189,248,0.28); border-radius:8px; padding:8px 12px; margin:6px 0 10px 0; display:flex; justify-content:space-between; flex-wrap:wrap; gap:10px; font-size:0.78rem;">
+            <span>📈 <b>{sym} Live:</b> <code style="color:#10B981;">{px_txt}</code></span>
+            <span>📊 <b>Open-Market Volume:</b> <code style="color:#38BDF8;">{vol_txt}</code></span>
+            <span>📉 <b>10D Avg Vol:</b> <code>{avg_txt}</code> · <b>RVOL:</b> <code>{rvol_txt}</code></span>
+            <span>💵 <b>Turnover:</b> <code>{dvol_txt}</code> · <b>Order/Vol:</b> <code>{impact_txt}</code></span>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 def _refresh_live_market_caches() -> None:
@@ -1442,6 +1515,7 @@ if "pending_page" in st.session_state:
 # Terminal Navigation Hierarchy (Exact replica of media_1792025956452_a11213e0.png)
 NAV_CHOICES = [
     "Executive Summary",
+    "My Portfolio & Positions",
     "Coverage & Screening",
     "Market Terminal & Charts",
     "Intrinsic Valuation (DCF)",
@@ -1849,9 +1923,13 @@ if "Executive Summary" in nav_choice:
     p_port = pe_engine.load_portfolio()
     cash_val = float(p_port.get("cash_balance", 100000.0) or 100000.0)
     eq_val = float(p_port.get("total_equity", 100000.0) or 100000.0)
+    tot_invested_val = float(p_port.get("total_invested", 0.0) or 0.0)
+    unreal_val = float(p_port.get("total_unrealized_pnl", 0.0) or 0.0)
+    net_ret_usd = float(p_port.get("net_return_dollar", 0.0) or 0.0)
     pnl_pct = float(p_port.get("portfolio_return_pct", 0.0) or 0.0)
     pnl_sign = "+" if pnl_pct >= 0 else ""
     pnl_color = "#10B981" if pnl_pct >= 0 else "#EF4444"
+    net_sign = "+" if net_ret_usd >= 0 else ""
 
     with st.container(border=True):
         col_t1, col_t2 = st.columns([2.5, 3.5])
@@ -1859,26 +1937,36 @@ if "Executive Summary" in nav_choice:
             st.markdown(f'''
             <div style="display:flex; align-items:center; gap:8px; margin-bottom:6px;">
                 <span style="width:8px; height:8px; border-radius:50%; background:#10B981; box-shadow:0 0 8px #10B981;"></span>
-                <span style="font-weight:700; font-size:0.95rem; color:#FFFFFF;">Trading Desk & Execution Engine</span>
+                <span style="font-weight:700; font-size:0.95rem; color:#FFFFFF;">Trading Desk & Portfolio Summary</span>
             </div>
-            <div style="display:flex; gap:16px; margin-top:8px;">
+            <div style="display:flex; gap:14px; flex-wrap:wrap; margin-top:8px;">
                 <div>
-                    <span style="font-size:0.70rem; color:rgba(255,255,255,0.5); text-transform:uppercase; display:block;">Buying Power</span>
-                    <span style="font-family:var(--font-mono); font-size:1.15rem; font-weight:700; color:#FFFFFF;">${cash_val:,.2f}</span>
+                    <span style="font-size:0.68rem; color:rgba(255,255,255,0.5); text-transform:uppercase; display:block;">Total Equity</span>
+                    <span style="font-family:var(--font-mono); font-size:1.10rem; font-weight:700; color:#FFFFFF;">${eq_val:,.2f}</span>
                 </div>
                 <div>
-                    <span style="font-size:0.70rem; color:rgba(255,255,255,0.5); text-transform:uppercase; display:block;">Total Equity</span>
-                    <span style="font-family:var(--font-mono); font-size:1.15rem; font-weight:700; color:#FFFFFF;">${eq_val:,.2f}</span>
+                    <span style="font-size:0.68rem; color:rgba(255,255,255,0.5); text-transform:uppercase; display:block;">Total Invested</span>
+                    <span style="font-family:var(--font-mono); font-size:1.10rem; font-weight:700; color:#38BDF8;">${tot_invested_val:,.2f}</span>
                 </div>
                 <div>
-                    <span style="font-size:0.70rem; color:rgba(255,255,255,0.5); text-transform:uppercase; display:block;">Total P&L</span>
-                    <span style="font-family:var(--font-mono); font-size:1.15rem; font-weight:700; color:{pnl_color};">{pnl_sign}{pnl_pct:.2f}%</span>
+                    <span style="font-size:0.68rem; color:rgba(255,255,255,0.5); text-transform:uppercase; display:block;">Buying Power</span>
+                    <span style="font-family:var(--font-mono); font-size:1.10rem; font-weight:700; color:#E2E8F0;">${cash_val:,.2f}</span>
+                </div>
+                <div>
+                    <span style="font-size:0.68rem; color:rgba(255,255,255,0.5); text-transform:uppercase; display:block;">Return / Loss</span>
+                    <span style="font-family:var(--font-mono); font-size:1.10rem; font-weight:700; color:{pnl_color};">{net_sign}${net_ret_usd:,.2f} ({pnl_sign}{pnl_pct:.2f}%)</span>
                 </div>
             </div>
             ''', unsafe_allow_html=True)
-            if st.button("🌐 Launch Full Multi-Asset Trading Desk ↗", key="btn_goto_desk_full", use_container_width=True):
-                st.session_state["pending_page"] = "Meridian Multi-Asset Desk"
-                st.rerun()
+            nav_b1, nav_b2 = st.columns(2)
+            with nav_b1:
+                if st.button("💼 View My Portfolio & Positions", key="btn_goto_my_portfolio", use_container_width=True):
+                    st.session_state["pending_page"] = "My Portfolio & Positions"
+                    st.rerun()
+            with nav_b2:
+                if st.button("🌐 Multi-Asset Trading Desk ↗", key="btn_goto_desk_full", use_container_width=True):
+                    st.session_state["pending_page"] = "Meridian Multi-Asset Desk"
+                    st.rerun()
 
         with col_t2:
             st.markdown("<span style='font-size:0.75rem; font-weight:600; color:rgba(255,255,255,0.6); text-transform:uppercase;'>Instant Market Execution (Live Paper Engine)</span>", unsafe_allow_html=True)
@@ -1943,6 +2031,7 @@ if "Executive Summary" in nav_choice:
                             st.rerun()
                         else:
                             st.error(f"Execution rejected: {msg}")
+            _render_stock_liquidity_strip(exec_target_sym, float(exec_qty))
 
     # =========================================================================
     # INSTITUTIONAL WORKFLOW CARDS (macOS Chrome + Frosted Glass)
@@ -2022,6 +2111,206 @@ if "Executive Summary" in nav_choice:
                 ''', unsafe_allow_html=True)
             else:
                 st.info("Watchlist is currently empty.")
+
+
+# --- MODULE 1B: MY PORTFOLIO & POSITIONS ---
+elif "My Portfolio & Positions" in nav_choice:
+    col_head, col_info = st.columns([4.2, 1.3])
+    with col_head:
+        st.markdown('<div class="header-style">💼 My Portfolio & Active Positions Book</div>', unsafe_allow_html=True)
+        st.markdown('<div class="meridian-intro">Real-time holdings tracker across Equities, Options, Futures & Crypto — monitoring Total Invested capital, Live Market Value, Unrealized & Realized Return/Loss, and open-market trading volume.</div>', unsafe_allow_html=True)
+    with col_info:
+        render_tab_info_guide(
+            title="My Portfolio & Positions",
+            purpose="Unified institutional portfolio blotter tracking invested capital, live mark-to-market return/loss, and closed trade performance.",
+            capabilities=[
+                "Total Invested cost basis vs current live Market Value",
+                "Unrealized P&L ($ and %) and Realized Closed P&L ($)",
+                "Per-position Open-Market Trading Volume and 1-click Close Deal",
+                "Quick stock order execution with live volume liquidity preview"
+            ],
+            use_case="Inspect open risk exposure, monitor live return/loss across asset classes, and execute or close positions cleanly.",
+            methodology="Unified state synchronized from `PaperTradingEngine` (`journal/paper_portfolio.json`) with live mark-to-market pricing."
+        )
+
+    pe_pf = get_paper_trading_engine()
+    top_act1, top_act2 = st.columns([4.5, 1.5])
+    with top_act2:
+        if st.button("🔄 Refresh Live MTM Prices", key="btn_pf_refresh_mtm", type="primary", use_container_width=True):
+            _refresh_live_market_caches()
+            pe_pf.mark_to_market()
+            st.toast("✅ Portfolio marked to latest live market prices!", icon="🟢")
+            st.rerun()
+
+    pf_state = pe_pf.load_portfolio()
+    pf_curr = pf_state.get("currency_symbol", "$")
+    pf_open = pf_state.get("positions", [])
+    pf_closed = pf_state.get("closed_trades", [])
+
+    pf_equity = float(pf_state.get("total_equity", 100000.0) or 100000.0)
+    pf_cash = float(pf_state.get("cash_balance", 100000.0) or 100000.0)
+    pf_invested = float(pf_state.get("total_invested", 0.0) or 0.0)
+    pf_open_val = float(pf_state.get("total_open_value", 0.0) or 0.0)
+    pf_unreal = float(pf_state.get("total_unrealized_pnl", 0.0) or 0.0)
+    pf_unreal_pct = (pf_unreal / pf_invested * 100.0) if pf_invested > 0 else 0.0
+    pf_real = float(pf_state.get("total_realized_pnl", 0.0) or 0.0)
+    pf_net_ret = float(pf_state.get("net_return_dollar", pf_equity - float(pf_state.get("initial_cash", 100000.0))) or 0.0)
+    pf_ret_pct = float(pf_state.get("portfolio_return_pct", 0.0) or 0.0)
+
+    k1, k2, k3, k4, k5, k6 = st.columns(6)
+    k1.metric("Total Portfolio Equity", f"{pf_curr}{pf_equity:,.2f}", f"{pf_net_ret:+,.2f} net")
+    k2.metric("Total Invested", f"{pf_curr}{pf_invested:,.2f}", f"{len(pf_open)} open deal(s)")
+    k3.metric("Holdings Value", f"{pf_curr}{pf_open_val:,.2f}", "Live MTM")
+    k4.metric("Unrealized Return / Loss", f"{pf_unreal:+,.2f}", f"{pf_unreal_pct:+.2f}%")
+    k5.metric("Realized P&L (Closed)", f"{pf_real:+,.2f}", f"{len(pf_closed)} closed trade(s)")
+    k6.metric("Available Cash", f"{pf_curr}{pf_cash:,.2f}", f"Total Return: {pf_ret_pct:+.2f}%")
+
+    # Quick Order Execution with Live Open-Market Volume
+    with st.expander("⚡ Buy / Sell Stock Order (with Live Open-Market Trading Volume)", expanded=len(pf_open) == 0):
+        qo1, qo2, qo3, qo4 = st.columns([1.4, 1.0, 1.0, 2.0])
+        with qo1:
+            pf_order_sym = st.text_input("Stock Ticker", value=st.session_state.get("active_ticker", "NVDA"), key="pf_quick_sym").strip().upper()
+        with qo2:
+            pf_order_side = st.selectbox("Side", ["BUY", "SELL"], key="pf_quick_side")
+        with qo3:
+            pf_order_qty = st.number_input("Shares", min_value=1.0, max_value=50000.0, value=10.0, step=1.0, key="pf_quick_qty")
+        with qo4:
+            pf_order_thesis = st.text_input("Investment Thesis", value=f"Portfolio {pf_order_side.lower()} allocation in {pf_order_sym}", key="pf_quick_thesis")
+
+        _render_stock_liquidity_strip(pf_order_sym, pf_order_qty)
+        if st.button(f"🟢 Execute {pf_order_side} {int(pf_order_qty)} {pf_order_sym}", key="btn_pf_exec_stock", type="primary"):
+            q_exec = get_cached_fast_quotes((pf_order_sym,)).get(pf_order_sym, {})
+            exec_px = float(q_exec.get("price") or 0.0)
+            if exec_px <= 0:
+                st.error(f"Order blocked: live market quote unavailable for {pf_order_sym}.")
+            else:
+                ok_pf, msg_pf, _ = pe_pf.execute_trade(
+                    symbol=pf_order_sym,
+                    side=pf_order_side,
+                    quantity=float(pf_order_qty),
+                    price=exec_px,
+                    asset_class="Equities",
+                    strategy_type="Portfolio Direct Execution",
+                    average_daily_volume=float(q_exec.get("avg_volume") or 0.0) or None,
+                    thesis=pf_order_thesis or f"Portfolio {pf_order_side} in {pf_order_sym}",
+                    invalidation_condition="Price falls 15% below entry.",
+                    review_date=(datetime.datetime.now() + datetime.timedelta(days=30)).strftime("%Y-%m-%d"),
+                )
+                if ok_pf:
+                    st.toast(f"✅ Executed {pf_order_side} {pf_order_qty:g} {pf_order_sym} @ {pf_curr}{exec_px:,.2f}", icon="🟢")
+                    st.rerun()
+                else:
+                    st.error(msg_pf)
+
+    st.markdown("### 📋 Open Positions Book")
+    if not pf_open:
+        st.info("Your portfolio has no open positions yet (100% Cash). Place an order above, on Executive Summary, or on the Meridian Multi-Asset Desk.")
+    else:
+        open_eq_syms = tuple(sorted({str(p.get("symbol", "")).upper() for p in pf_open if p.get("asset_class") != "Options"}))
+        pf_quotes_map = get_cached_fast_quotes(open_eq_syms) if open_eq_syms else {}
+        pos_table_rows = []
+        for pos in pf_open:
+            p_id = pos["position_id"]
+            p_sym = pos["symbol"]
+            p_asset = pos.get("asset_class", "Equities")
+            p_side = pos.get("side", "BUY")
+            p_qty = float(pos.get("quantity", 0.0) or 0.0)
+            p_entry = float(pos.get("entry_price", 0.0) or 0.0)
+            q_meta = pf_quotes_map.get(str(p_sym).upper(), {})
+            live_p = float(pos.get("current_price", p_entry) or p_entry)
+            if p_asset != "Options" and q_meta.get("available") and float(q_meta.get("price") or 0.0) > 0:
+                live_p = float(q_meta["price"])
+            p_cost = float(pos.get("cost_basis", 0.0) or 0.0)
+            p_val = float(pos.get("market_value", p_cost) or p_cost)
+            p_pnl = float(pos.get("unrealized_pnl", 0.0) or 0.0)
+            p_pnl_pct = float(pos.get("unrealized_pnl_pct", 0.0) or 0.0)
+            p_vol = int(q_meta.get("volume") or 0)
+
+            pos_table_rows.append({
+                "ID": p_id,
+                "Symbol": pos.get("contract_symbol") or p_sym,
+                "Asset Class": p_asset,
+                "Side": p_side,
+                "Qty": p_qty,
+                "Entry": f"{pf_curr}{p_entry:,.2f}",
+                "Live Price": f"{pf_curr}{live_p:,.2f}",
+                "Open-Mkt Vol": _fmt_volume_compact(p_vol) if (p_vol > 0 and p_asset == "Equities") else "—",
+                "Total Invested": f"{pf_curr}{p_cost:,.2f}",
+                "Market Value": f"{pf_curr}{p_val:,.2f}",
+                "Return / Loss ($)": f"{p_pnl:+,.2f}",
+                "Return (%)": f"{p_pnl_pct:+.2f}%",
+                "_raw_cost": p_cost,
+                "_raw_val": p_val,
+                "_raw_pnl": p_pnl,
+            })
+
+        st.dataframe(
+            pd.DataFrame(pos_table_rows).drop(columns=["_raw_cost", "_raw_val", "_raw_pnl"]),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        # Quick 1-click Close Deal row controls
+        st.markdown("##### 🎯 Manage & Close Open Deals")
+        for pos in pf_open:
+            p_id = pos["position_id"]
+            p_sym = pos.get("contract_symbol") or pos["symbol"]
+            p_pnl = float(pos.get("unrealized_pnl", 0.0) or 0.0)
+            p_pnl_pct = float(pos.get("unrealized_pnl_pct", 0.0) or 0.0)
+            p_cost = float(pos.get("cost_basis", 0.0) or 0.0)
+            p_val = float(pos.get("market_value", p_cost) or p_cost)
+            pnl_clr = "#10B981" if p_pnl >= 0 else "#EF4444"
+            r_c1, r_c2, r_c3 = st.columns([3.5, 2.0, 1.0])
+            with r_c1:
+                st.markdown(f"**{p_sym}** (`{p_id}` · {pos.get('asset_class', 'Equities')} · {pos.get('side', 'BUY')} {pos.get('quantity', 0):g}) — Invested: **{pf_curr}{p_cost:,.2f}** → Value: **{pf_curr}{p_val:,.2f}**")
+            with r_c2:
+                st.markdown(f"<span style='color:{pnl_clr}; font-weight:700;'>P&L: {p_pnl:+,.2f} ({p_pnl_pct:+.2f}%)</span>", unsafe_allow_html=True)
+            with r_c3:
+                if st.button("🔴 Close Deal", key=f"pf_close_{p_id}", use_container_width=True):
+                    c_ok, c_msg, _ = pe_pf.close_position(p_id)
+                    if c_ok:
+                        st.toast(c_msg, icon="🟢")
+                        st.rerun()
+                    else:
+                        st.error(c_msg)
+
+        # Portfolio Allocation & P&L Charts
+        ch_c1, ch_c2 = st.columns(2)
+        with ch_c1:
+            alloc_labels = ["Cash Balance"] + [r["Symbol"] for r in pos_table_rows]
+            alloc_vals = [max(0.0, pf_cash)] + [max(0.0, r["_raw_val"]) for r in pos_table_rows]
+            fig_alloc = go.Figure(data=[go.Pie(labels=alloc_labels, values=alloc_vals, hole=0.45)])
+            fig_alloc.update_layout(title="Portfolio Capital Allocation", template="plotly_dark", height=320, margin=dict(l=20, r=20, t=40, b=20))
+            st.plotly_chart(fig_alloc, use_container_width=True)
+        with ch_c2:
+            bar_syms = [r["Symbol"] for r in pos_table_rows]
+            bar_pnls = [r["_raw_pnl"] for r in pos_table_rows]
+            bar_clrs = ["#10B981" if v >= 0 else "#EF4444" for v in bar_pnls]
+            fig_pnl_bar = go.Figure(data=[go.Bar(x=bar_syms, y=bar_pnls, marker_color=bar_clrs)])
+            fig_pnl_bar.update_layout(title="Unrealized Return & Loss by Position ($)", yaxis_title="Unrealized P&L ($)", template="plotly_dark", height=320, margin=dict(l=20, r=20, t=40, b=20))
+            st.plotly_chart(fig_pnl_bar, use_container_width=True)
+
+    st.divider()
+    with st.expander(f"📜 Closed Trades & Realized Profit/Loss History ({len(pf_closed)} Trades)", expanded=len(pf_closed) > 0 and len(pf_open) == 0):
+        if not pf_closed:
+            st.caption("No closed trades recorded yet.")
+        else:
+            closed_rows = [
+                {
+                    "Symbol": ct.get("contract_symbol") or ct.get("symbol", ""),
+                    "Asset Class": ct.get("asset_class", ""),
+                    "Side": ct.get("side", ""),
+                    "Qty": ct.get("quantity", 0),
+                    "Entry": f"{pf_curr}{float(ct.get('entry_price', 0.0)):,.2f}",
+                    "Exit": f"{pf_curr}{float(ct.get('exit_price', 0.0)):,.2f}",
+                    "Invested": f"{pf_curr}{float(ct.get('cost_basis', 0.0)):,.2f}",
+                    "Realized P&L ($)": f"{float(ct.get('realized_pnl', 0.0)):+,.2f}",
+                    "Return (%)": f"{float(ct.get('realized_pnl_pct', 0.0)):+.2f}%",
+                    "Closed At": str(ct.get("closed_at", ""))[:19],
+                }
+                for ct in reversed(pf_closed)
+            ]
+            st.dataframe(pd.DataFrame(closed_rows), use_container_width=True, hide_index=True)
 
 
 # --- MODULE 2: COVERAGE & SCREENING ---
@@ -3705,64 +3994,69 @@ elif "Financial Copilot" in nav_choice:
         pe_copilot = get_paper_trading_engine()
         p_subtab1, p_subtab2 = st.tabs(["Active Holdings (Paper Engine)", "Allocation Calculator"])
         with p_subtab1:
-            with st.form(key="add_position_form", clear_on_submit=True):
-                c_pos1, c_pos2, c_pos3, c_pos4 = st.columns(4)
-                with c_pos1:
-                    new_sym = st.text_input("Ticker", value=st.session_state.get("active_ticker", "AAPL")).strip().upper()
-                with c_pos2:
-                    new_shares = st.number_input("Shares", min_value=1.0, value=10.0, step=1.0)
-                with c_pos3:
-                    new_thesis = st.text_input("Thesis", value="Copilot tactical accumulation")
-                with c_pos4:
-                    st.write("")
-                    st.write("")
-                    pos_submit = st.form_submit_button("➕ Execute Paper Buy", use_container_width=True)
-                if pos_submit:
-                    q_live = get_cached_fast_quotes((new_sym,)).get(new_sym, {})
-                    px_exec = float(q_live.get("price") or 0.0)
-                    if px_exec <= 0:
-                        st.error(f"Order blocked: live quote unavailable for {new_sym}.")
+            c_pos1, c_pos2, c_pos3, c_pos4 = st.columns([1.2, 0.9, 2.0, 1.1])
+            with c_pos1:
+                new_sym = st.text_input("Ticker", value=st.session_state.get("active_ticker", "AAPL"), key="copilot_buy_sym").strip().upper()
+            with c_pos2:
+                new_shares = st.number_input("Shares", min_value=1.0, value=10.0, step=1.0, key="copilot_buy_shares")
+            with c_pos3:
+                new_thesis = st.text_input("Thesis", value="Copilot tactical accumulation", key="copilot_buy_thesis")
+            with c_pos4:
+                st.write("")
+                st.write("")
+                pos_submit = st.button("➕ Execute Paper Buy", key="btn_copilot_paper_buy", type="primary", use_container_width=True)
+            _render_stock_liquidity_strip(new_sym, new_shares)
+
+            if pos_submit:
+                q_live = get_cached_fast_quotes((new_sym,)).get(new_sym, {})
+                px_exec = float(q_live.get("price") or 0.0)
+                if px_exec <= 0:
+                    st.error(f"Order blocked: live quote unavailable for {new_sym}.")
+                else:
+                    ok_cp, msg_cp, _ = pe_copilot.execute_trade(
+                        symbol=new_sym,
+                        side="BUY",
+                        quantity=float(new_shares),
+                        price=px_exec,
+                        asset_class="Equities",
+                        strategy_type="Copilot Desk Execution",
+                        average_daily_volume=float(q_live.get("avg_volume") or 0.0) or None,
+                        thesis=new_thesis or f"Copilot long allocation in {new_sym}",
+                        invalidation_condition="Price falls 15% below entry.",
+                        review_date=(datetime.datetime.now() + datetime.timedelta(days=30)).strftime("%Y-%m-%d"),
+                    )
+                    if ok_cp:
+                        st.success(f"Executed BUY {new_shares} {new_sym} @ ${px_exec:,.2f}!")
+                        st.rerun()
                     else:
-                        ok_cp, msg_cp, _ = pe_copilot.execute_trade(
-                            symbol=new_sym,
-                            side="BUY",
-                            quantity=float(new_shares),
-                            price=px_exec,
-                            asset_class="Equities",
-                            strategy_type="Copilot Desk Execution",
-                            thesis=new_thesis or f"Copilot long allocation in {new_sym}",
-                            invalidation_condition="Price falls 15% below entry.",
-                            review_date=(datetime.datetime.now() + datetime.timedelta(days=30)).strftime("%Y-%m-%d"),
-                        )
-                        if ok_cp:
-                            st.success(f"Executed BUY {new_shares} {new_sym} @ ${px_exec:,.2f}!")
-                            st.rerun()
-                        else:
-                            st.error(msg_cp)
+                        st.error(msg_cp)
 
             live_port = pe_copilot.load_portfolio()
             holdings_rows = []
             for pos in live_port.get("positions", []):
-                cb = float(pos.get("avg_entry_price", 0.0) or 0.0)
+                cb = float(pos.get("entry_price") or pos.get("avg_entry_price") or 0.0)
                 cp = float(pos.get("current_price", cb) or cb)
                 sh = float(pos.get("quantity", 0.0) or 0.0)
+                inv_c = float(pos.get("cost_basis", sh * cb) or (sh * cb))
                 m_val = float(pos.get("market_value", sh * cp) or (sh * cp))
                 u_pnl = float(pos.get("unrealized_pnl", 0.0) or 0.0)
                 u_pct = float(pos.get("unrealized_pnl_pct", 0.0) or 0.0)
                 holdings_rows.append({
-                    "Symbol": pos.get("symbol", ""), "Asset Class": pos.get("asset_class", "Equities"),
+                    "Symbol": pos.get("contract_symbol") or pos.get("symbol", ""), "Asset Class": pos.get("asset_class", "Equities"),
                     "Qty": sh, "Entry": f"${cb:,.2f}", "Current": f"${cp:,.2f}",
-                    "Market Value": f"${m_val:,.2f}", "Unrealized P&L": f"${u_pnl:+,.2f}",
-                    "P&L %": f"{u_pct:+.2f}%"
+                    "Invested": f"${inv_c:,.2f}", "Market Value": f"${m_val:,.2f}",
+                    "Unrealized P&L": f"${u_pnl:+,.2f}", "P&L %": f"{u_pct:+.2f}%"
                 })
             if holdings_rows:
-                st.dataframe(pd.DataFrame(holdings_rows), use_container_width=True)
+                st.dataframe(pd.DataFrame(holdings_rows), use_container_width=True, hide_index=True)
             else:
                 st.info("No open holdings in PaperTradingEngine yet.")
-            col_pt1, col_pt2, col_pt3 = st.columns(3)
+            col_pt1, col_pt2, col_pt3, col_pt4, col_pt5 = st.columns(5)
             col_pt1.metric("Total Paper Equity", f"${float(live_port.get('total_equity', 100000.0)):,.2f}")
-            col_pt2.metric("Available Cash", f"${float(live_port.get('cash_balance', 100000.0)):,.2f}")
-            col_pt3.metric("Total Return", f"{float(live_port.get('portfolio_return_pct', 0.0)):+.2f}%")
+            col_pt2.metric("Total Invested", f"${float(live_port.get('total_invested', 0.0)):,.2f}")
+            col_pt3.metric("Unrealized P&L", f"${float(live_port.get('total_unrealized_pnl', 0.0)):+,.2f}")
+            col_pt4.metric("Realized P&L", f"${float(live_port.get('total_realized_pnl', 0.0)):+,.2f}")
+            col_pt5.metric("Available Cash", f"${float(live_port.get('cash_balance', 100000.0)):,.2f}", f"Return: {float(live_port.get('portfolio_return_pct', 0.0)):+.2f}%")
 
         with p_subtab2:
             st.markdown("##### ⚖️ Optimal Basket Allocation Solver")
