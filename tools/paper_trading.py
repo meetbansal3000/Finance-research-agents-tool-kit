@@ -101,6 +101,30 @@ class PaperTradingEngine:
             with open(self.portfolio_file, "w", encoding="utf-8") as f:
                 json.dump(initial_state, f, indent=2)
 
+    def _sync_portfolio_totals(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """Recompute derived total_invested, open value, realized/unrealized P&L, and net return fields."""
+        positions = data.get("positions", [])
+        closed_trades = data.get("closed_trades", [])
+        cash = float(data.get("cash_balance", self.initial_capital) or 0.0)
+        initial_cash = float(data.get("initial_cash", self.initial_capital) or self.initial_capital)
+
+        total_invested = round(sum(float(p.get("cost_basis", 0.0) or 0.0) for p in positions), 2)
+        total_open_val = round(sum(float(p.get("market_value", p.get("cost_basis", 0.0)) or 0.0) for p in positions), 2)
+        total_unreal = round(sum(float(p.get("unrealized_pnl", 0.0) or 0.0) for p in positions), 2)
+        total_real = round(sum(float(ct.get("realized_pnl", 0.0) or 0.0) for ct in closed_trades), 2)
+        total_eq = round(cash + total_open_val, 2)
+        net_ret_usd = round(total_eq - initial_cash, 2)
+        ret_pct = round((net_ret_usd / initial_cash) * 100.0, 2) if initial_cash > 0 else 0.0
+
+        data["total_invested"] = total_invested
+        data["total_open_value"] = total_open_val
+        data["total_unrealized_pnl"] = total_unreal
+        data["total_realized_pnl"] = total_real
+        data["total_equity"] = total_eq
+        data["net_return_dollar"] = net_ret_usd
+        data["portfolio_return_pct"] = ret_pct
+        return data
+
     def load_portfolio(self) -> Dict[str, Any]:
         """Load portfolio state from disk."""
         self._ensure_portfolio_file()
@@ -111,7 +135,7 @@ class PaperTradingEngine:
                 data["currency"] = self.currency
             if "currency_symbol" not in data:
                 data["currency_symbol"] = get_currency_symbol(data["currency"])
-            return data
+            return self._sync_portfolio_totals(data)
         except Exception:
             # Fallback reinitialization if file is corrupted
             return self.reset_portfolio()
@@ -149,7 +173,9 @@ class PaperTradingEngine:
         invalidation_condition: Optional[str] = None,
         review_date: Optional[Union[str, datetime.date, datetime.datetime]] = None,
         max_position_size_pct: Optional[float] = None,
-        enforce_journal_gate: Optional[bool] = None
+        enforce_journal_gate: Optional[bool] = None,
+        contract_symbol: Optional[str] = None,
+        option_meta: Optional[Dict[str, Any]] = None,
     ) -> Tuple[bool, str, Dict[str, Any]]:
         """
         Execute an order mirroring real live market conditions:
@@ -392,6 +418,8 @@ class PaperTradingEngine:
             "tca": tca,
             "opened_at": timestamp,
             "legs": legs or [],
+            "contract_symbol": contract_symbol or "",
+            "option_meta": option_meta or {},
             "notes": notes,
             "ledger_id": ledger_id,
             "thesis": thesis_val,
@@ -439,6 +467,103 @@ class PaperTradingEngine:
 
         return True, msg, position
 
+    def _resolve_position_live_price(self, pos: Dict[str, Any], provided_quotes: Optional[Dict[str, float]] = None) -> float:
+        """
+        Resolve live mark-to-market price for a single position without contaminating
+        option premiums with underlying equity spot prices.
+        """
+        quotes_map = provided_quotes or {}
+        pos_id = pos.get("position_id", "")
+        contract_sym = str(pos.get("contract_symbol") or "").strip()
+        sym = str(pos.get("symbol") or "").strip().upper()
+        entry_px = float(pos.get("entry_price", 0.0) or 0.0)
+        fallback_px = float(pos.get("current_price", entry_px) or entry_px)
+        asset_class = str(pos.get("asset_class") or "Equities")
+
+        if pos_id and pos_id in quotes_map:
+            return float(quotes_map[pos_id])
+        if contract_sym and contract_sym in quotes_map:
+            return float(quotes_map[contract_sym])
+
+        if asset_class == "Options":
+            opt_meta = pos.get("option_meta") or {}
+            underlying = str(opt_meta.get("underlying") or sym).strip().upper()
+            expiry = str(opt_meta.get("expiration") or "").strip()
+            opt_type = str(opt_meta.get("option_type") or "").strip().lower()
+            strike = opt_meta.get("strike")
+
+            if underlying and expiry and strike is not None and opt_type in ("call", "put"):
+                try:
+                    t_opt = yf.Ticker(underlying)
+                    chain = t_opt.option_chain(expiry)
+                    df = chain.calls if opt_type == "call" else chain.puts
+                    if df is not None and not df.empty:
+                        if contract_sym and "contractSymbol" in df.columns:
+                            m = df[df["contractSymbol"].astype(str) == contract_sym]
+                        else:
+                            m = df[(df["strike"].astype(float) - float(strike)).abs() < 0.01]
+                        if not m.empty:
+                            row = m.iloc[0]
+                            bid = float(row.get("bid", 0.0) or 0.0)
+                            ask = float(row.get("ask", 0.0) or 0.0)
+                            last_p = float(row.get("lastPrice", 0.0) or 0.0)
+                            mid = (bid + ask) / 2.0 if (bid > 0 and ask > 0) else last_p
+                            if mid > 0:
+                                return float(mid)
+                except Exception:
+                    pass
+
+                try:
+                    from tools.calc.derivatives_math import BlackScholesEngine
+                    t_u = yf.Ticker(underlying)
+                    fi_u = getattr(t_u, "fast_info", None)
+                    spot_u = float(getattr(fi_u, "last_price", None) or getattr(fi_u, "previous_close", None) or 0.0)
+                    if spot_u > 0:
+                        exp_dt = datetime.date.fromisoformat(expiry)
+                        rem_days = max(1, (exp_dt - datetime.date.today()).days)
+                        vol_u = float(opt_meta.get("volatility") or 0.35)
+                        rf_u = float(opt_meta.get("risk_free_rate") or 0.045)
+                        bsm_px = BlackScholesEngine.price_option(
+                            spot=spot_u,
+                            strike=float(strike),
+                            time_to_expiry_years=rem_days / 365.0,
+                            volatility=vol_u,
+                            risk_free_rate=rf_u,
+                            option_type=opt_type,
+                        )
+                        if bsm_px > 0:
+                            return float(bsm_px)
+                except Exception:
+                    pass
+
+            return fallback_px
+
+        if sym in quotes_map:
+            return float(quotes_map[sym])
+
+        lookup_sym = sym
+        if asset_class == "Futures" and "=" not in lookup_sym:
+            lookup_sym = f"{lookup_sym}=F"
+
+        try:
+            t = yf.Ticker(lookup_sym)
+            fi = getattr(t, "fast_info", None)
+            p_val = None
+            if fi:
+                p_val = getattr(fi, "last_price", None) or getattr(fi, "regularMarketPrice", None)
+            if not p_val or float(p_val) <= 0:
+                hist = t.history(period="5d")
+                if hist is not None and not hist.empty and "Close" in hist.columns:
+                    p_val = float(hist["Close"].dropna().iloc[-1])
+            if (not p_val or float(p_val) <= 0) and fi:
+                p_val = getattr(fi, "previous_close", None)
+            if p_val and float(p_val) > 0:
+                return float(p_val)
+        except Exception:
+            pass
+
+        return fallback_px
+
     def close_position(
         self,
         position_id: str,
@@ -473,15 +598,9 @@ class PaperTradingEngine:
         side = pos["side"]
         asset_class = pos["asset_class"]
 
-        # If exit_price is not provided, fetch current live quote
+        # If exit_price is not provided, fetch current live quote using asset-safe resolver
         if exit_price is None or exit_price <= 0:
-            try:
-                t = yf.Ticker(sym)
-                fi = getattr(t, "fast_info", None)
-                px_val = getattr(fi, "last_price", None) or getattr(fi, "previous_close", None)
-                px = float(px_val) if px_val else entry_px
-            except Exception:
-                px = entry_px
+            px = self._resolve_position_live_price(pos)
         else:
             px = float(exit_price)
 
@@ -593,7 +712,6 @@ class PaperTradingEngine:
         total_open_value = 0.0
 
         for pos in positions:
-            sym = pos["symbol"]
             qty = pos["quantity"]
             entry_px = pos["entry_price"]
             mult = pos["multiplier"]
@@ -601,19 +719,7 @@ class PaperTradingEngine:
             side = pos["side"]
             asset_class = pos["asset_class"]
 
-            # Lookup current market price
-            if sym in provided_quotes:
-                curr_px = float(provided_quotes[sym])
-            else:
-                try:
-                    t = yf.Ticker(sym)
-                    fi = getattr(t, "fast_info", None)
-                    p_val = getattr(fi, "last_price", None) or getattr(fi, "previous_close", None)
-                    curr_px = float(p_val) if p_val else entry_px
-                except Exception:
-                    curr_px = entry_px
-
-            curr_px = round(curr_px, 2)
+            curr_px = round(self._resolve_position_live_price(pos, provided_quotes), 2)
             pos["current_price"] = curr_px
 
             # Value & Unrealized PnL calculation
@@ -648,16 +754,8 @@ class PaperTradingEngine:
             total_unrealized += unrealized
             total_open_value += mkt_val
 
-        cash = float(data.get("cash_balance", INITIAL_PORTFOLIO_CASH))
-        total_equity = round(cash + total_open_value, 2)
-        initial_cash = float(data.get("initial_cash", INITIAL_PORTFOLIO_CASH))
-        tot_return_pct = round(((total_equity - initial_cash) / initial_cash) * 100.0, 2)
-
         data["positions"] = positions
-        data["total_unrealized_pnl"] = round(total_unrealized, 2)
-        data["total_equity"] = total_equity
-        data["total_open_value"] = round(total_open_value, 2)
-        data["portfolio_return_pct"] = tot_return_pct
+        self._sync_portfolio_totals(data)
 
         self.save_portfolio(data)
         return data
@@ -896,10 +994,12 @@ class PaperTradingEngine:
             "last_updated": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "positions": [],
             "closed_trades": [],
+            "total_invested": 0.0,
             "total_realized_pnl": 0.0,
             "total_unrealized_pnl": 0.0,
             "total_open_value": 0.0,
             "total_equity": init_c,
+            "net_return_dollar": 0.0,
             "portfolio_return_pct": 0.0
         }
         with open(self.portfolio_file, "w", encoding="utf-8") as f:

@@ -271,7 +271,8 @@ class MultiAssetDataEngine:
     def get_options_chain(
         self,
         ticker: str,
-        expiration: Optional[str] = None
+        expiration: Optional[str] = None,
+        force_refresh: bool = False
     ) -> Dict[str, Any]:
         """
         Fetches live multi-expiration option chain for a given equity/index ticker.
@@ -287,9 +288,10 @@ class MultiAssetDataEngine:
         """
         sym = ticker.strip().upper()
         cache_key = f"options_{sym}_{expiration or 'default'}"
-        cached = self._get_cached(cache_key)
-        if cached:
-            return cached
+        if not force_refresh:
+            cached = self._get_cached(cache_key)
+            if cached:
+                return cached
 
         t = yf.Ticker(sym)
         expirations = list(getattr(t, "options", []))
@@ -298,9 +300,17 @@ class MultiAssetDataEngine:
 
         chosen_exp = expiration if (expiration and expiration in expirations) else expirations[0]
 
-        # Underlying spot price
+        # Underlying spot price with 5d history fallback
         fi = getattr(t, "fast_info", None)
-        spot_price = float(getattr(fi, "last_price", None) or getattr(fi, "previous_close", None) or 100.0)
+        spot_raw = getattr(fi, "last_price", None) or getattr(fi, "previous_close", None)
+        if not spot_raw or float(spot_raw) <= 0:
+            try:
+                hist_px = t.history(period="5d")["Close"].dropna()
+                if not hist_px.empty:
+                    spot_raw = float(hist_px.iloc[-1])
+            except Exception:
+                pass
+        spot_price = float(spot_raw or 100.0)
 
         # Retrieve raw options table
         opt = t.option_chain(chosen_exp)
@@ -342,9 +352,31 @@ class MultiAssetDataEngine:
         cleaned_calls = _clean_contract_rows(raw_calls, "Call")
         cleaned_puts = _clean_contract_rows(raw_puts, "Put")
 
-        # Find closest ATM strike
+        # Find closest ATM strike and non-zero IV with historical vol fallback
         all_strikes = [c["strike"] for c in cleaned_calls]
         atm_strike = min(all_strikes, key=lambda k: abs(k - spot_price)) if all_strikes else spot_price
+
+        atm_iv_pct = 0.0
+        for row in cleaned_calls + cleaned_puts:
+            if abs(row["strike"] - atm_strike) < 0.01 and row.get("iv_pct", 0.0) > 0:
+                atm_iv_pct = float(row["iv_pct"])
+                break
+        if atm_iv_pct <= 0.0:
+            non_zero = [r for r in (cleaned_calls + cleaned_puts) if r.get("iv_pct", 0.0) > 0]
+            if non_zero:
+                closest_nz = min(non_zero, key=lambda r: abs(r["strike"] - atm_strike))
+                atm_iv_pct = float(closest_nz["iv_pct"])
+        if atm_iv_pct <= 0.0:
+            try:
+                hist_iv = t.history(period="1mo")["Close"].dropna().pct_change().dropna()
+                if len(hist_iv) >= 5:
+                    rv = float(hist_iv.std() * (252 ** 0.5) * 100.0)
+                    if rv > 1.0:
+                        atm_iv_pct = round(rv, 2)
+            except Exception:
+                pass
+        if atm_iv_pct <= 0.0:
+            atm_iv_pct = 35.0
 
         # Put/Call ratios
         tot_call_oi = sum(c["open_interest"] for c in cleaned_calls)
@@ -361,6 +393,7 @@ class MultiAssetDataEngine:
             "available_expirations": expirations,
             "selected_expiration": chosen_exp,
             "atm_strike": round(atm_strike, 2),
+            "atm_iv_pct": round(atm_iv_pct, 2),
             "put_call_ratio_oi": pcr_oi,
             "put_call_ratio_vol": pcr_vol,
             "total_call_open_interest": tot_call_oi,
@@ -378,7 +411,11 @@ class MultiAssetDataEngine:
     # -------------------------------------------------------------------------
     # 2. FUTURES CONTRACTS & MARGIN REQUIREMENTS
     # -------------------------------------------------------------------------
-    def get_futures_quotes(self, symbols: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    def get_futures_quotes(
+        self,
+        symbols: Optional[List[str]] = None,
+        force_refresh: bool = False
+    ) -> List[Dict[str, Any]]:
         """
         Fetches live market quotes for major futures contracts.
         Calculates:
@@ -389,9 +426,10 @@ class MultiAssetDataEngine:
         """
         target_syms = symbols or ["ES=F", "NQ=F", "YM=F", "RTY=F", "CL=F", "GC=F", "SI=F", "ZB=F"]
         cache_key = f"futures_{'_'.join(target_syms)}"
-        cached = self._get_cached(cache_key)
-        if cached:
-            return cached
+        if not force_refresh:
+            cached = self._get_cached(cache_key)
+            if cached:
+                return cached
 
         results = []
         for sym in target_syms:
@@ -409,8 +447,16 @@ class MultiAssetDataEngine:
             try:
                 t = yf.Ticker(sym)
                 fi = getattr(t, "fast_info", None)
-                p = round(float(getattr(fi, "last_price", None) or getattr(fi, "previous_close", None) or 100.0), 2)
-                prev_close = round(float(getattr(fi, "previous_close", None) or p), 2)
+                raw_last = getattr(fi, "last_price", None)
+                raw_prev = getattr(fi, "previous_close", None)
+                if not raw_last or float(raw_last) <= 0:
+                    hist_f = t.history(period="5d")["Close"].dropna()
+                    if not hist_f.empty:
+                        raw_last = float(hist_f.iloc[-1])
+                        if (not raw_prev or float(raw_prev) <= 0) and len(hist_f) >= 2:
+                            raw_prev = float(hist_f.iloc[-2])
+                p = round(float(raw_last or raw_prev or 100.0), 2)
+                prev_close = round(float(raw_prev or p), 2)
                 chg = round(p - prev_close, 2)
                 chg_pct = round((chg / prev_close) * 100.0, 2) if prev_close > 0 else 0.0
             except Exception:
@@ -430,6 +476,7 @@ class MultiAssetDataEngine:
                 "category": spec["category"],
                 "exchange": spec.get("exchange", "CME"),
                 "last_price": round(p, 2),
+                "price": round(p, 2),
                 "change": round(chg, 2),
                 "change_pct": round(chg_pct, 2),
                 "multiplier": mult,
