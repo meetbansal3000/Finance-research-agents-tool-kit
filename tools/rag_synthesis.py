@@ -199,6 +199,28 @@ def _try_gemini_synthesis(prompt: str) -> Optional[str]:
         return None
 
 
+def _try_vercel_gateway_synthesis(prompt: str) -> tuple[Optional[str], Optional[str]]:
+    """Attempt qualitative synthesis via Vercel AI Gateway free ($0) models if configured."""
+    try:
+        from tools.vercel_gateway import VercelAiGatewayClient
+        vg = VercelAiGatewayClient(timeout=18.0)
+        if not vg.is_configured():
+            return None, None
+        res = vg.chat_completion(
+            messages=[
+                {"role": "system", "content": "You are a disciplined buy-side equity research analyst. Never invent numbers; write qualitative synthesis strictly grounded in provided context."},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.2,
+            max_tokens=600,
+        )
+        if res.get("ok") and res.get("content"):
+            return str(res["content"]).strip(), f"vercel:{res['model']}"
+    except Exception:
+        pass
+    return None, None
+
+
 def synthesize_qualitative_analysis(
     ticker: str,
     company_name: str,
@@ -291,12 +313,18 @@ def synthesize_qualitative_analysis(
         except Exception:
             pass
 
-        # Backup: Google Gemini if NIM unavailable and GEMINI_API_KEY configured
+        # Backup: Google Gemini or Vercel AI Gateway free models
         if not llm_raw_text:
             gem_txt = _try_gemini_synthesis(prompt)
             if gem_txt:
                 llm_raw_text = gem_txt
                 model_used = "gemini-2.5-flash"
+                ai_generated = True
+        if not llm_raw_text:
+            vg_txt, vg_model = _try_vercel_gateway_synthesis(prompt)
+            if vg_txt:
+                llm_raw_text = vg_txt
+                model_used = vg_model or "vercel-free"
                 ai_generated = True
 
     bullets = format_verifiable_ai_lines(llm_raw_text or "", source_note=src_note, max_bullets=4)

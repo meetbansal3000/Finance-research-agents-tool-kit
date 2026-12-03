@@ -1293,8 +1293,11 @@ def render_meridian_multi_asset_desk():
                         option_meta=opt_meta_payload,
                     )
                     if exec_ok:
-                        st.success(exec_msg)
-                        st.balloons()
+                        if str(exec_msg).startswith("🕒"):
+                            st.info(exec_msg)
+                        else:
+                            st.success(exec_msg)
+                            st.balloons()
                         st.rerun()
                     else:
                         st.error(exec_msg)
@@ -2017,8 +2020,11 @@ def render_meridian_multi_asset_desk():
                         notes=f"{c_notes}Simulated POP: {pm['probability_of_profit_pct']:.1f}%, EV: ${pm['expected_value_usd']:,.2f}"
                     )
                     if s_ok:
-                        st.success(s_msg)
-                        st.balloons()
+                        if str(s_msg).startswith("🕒"):
+                            st.info(s_msg)
+                        else:
+                            st.success(s_msg)
+                            st.balloons()
                         st.rerun()
                     else:
                         st.error(s_msg)
@@ -2482,13 +2488,18 @@ def render_meridian_multi_asset_desk():
                         price=float(eq_sp),
                         strategy_type="Equity Position",
                         multiplier=1.0,
+                        stop_loss_price=float(eq_sl) if float(eq_sl or 0.0) > 0 else None,
+                        take_profit_price=float(eq_tp) if float(eq_tp or 0.0) > 0 else None,
                         routing_venue=active_venue_eq,
                         execution_mode=active_mode_eq,
                         notes=f"{eq_c_notes}Target: ${eq_tp:.2f}, SL: ${eq_sl:.2f}"
                     )
                     if eq_ok:
-                        st.success(eq_msg)
-                        st.balloons()
+                        if str(eq_msg).startswith("🕒"):
+                            st.info(eq_msg)
+                        else:
+                            st.success(eq_msg)
+                            st.balloons()
                         st.rerun()
                     else:
                         st.error(eq_msg)
@@ -2798,13 +2809,17 @@ def render_meridian_multi_asset_desk():
                     strategy_type=f"Futures {clean_f_side}",
                     multiplier=float(multiplier),
                     margin_per_unit=float(init_margin),
+                    maintenance_margin_per_unit=float(maint_margin),
                     routing_venue=active_venue_fut,
                     execution_mode=active_mode_fut,
                     notes=f"{comm_choice} @ ${prompt_px:,.2f}"
                 )
                 if f_ok:
-                    st.success(f_msg)
-                    st.balloons()
+                    if str(f_msg).startswith("🕒"):
+                        st.info(f_msg)
+                    else:
+                        st.success(f_msg)
+                        st.balloons()
                     st.rerun()
                 else:
                     st.error(f_msg)

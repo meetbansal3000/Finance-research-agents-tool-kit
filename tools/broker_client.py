@@ -199,11 +199,13 @@ class AlpacaBrokerClient(BaseBrokerClient):
         if not is_paper:
             raise ValueError("Live trading is strictly prohibited. AlpacaBrokerClient only permits paper trading (is_paper=True).")
 
-        self.api_key = api_key or os.getenv("APCA_API_KEY_ID", "")
-        self.secret_key = secret_key or os.getenv("APCA_API_SECRET_KEY", "")
+        self.api_key = api_key if api_key is not None else os.getenv("APCA_API_KEY_ID", "")
+        self.secret_key = secret_key if secret_key is not None else os.getenv("APCA_API_SECRET_KEY", "")
         self.is_paper = True
 
-        raw_base = base_url or os.getenv("APCA_API_BASE_URL", "")
+        raw_base = (base_url or os.getenv("APCA_API_BASE_URL", "")).strip().rstrip("/")
+        if raw_base.lower().endswith("/v2"):
+            raw_base = raw_base[:-3]
         target_url = raw_base if raw_base else self.PAPER_URL
         self._validate_not_live_url(target_url)
         self._base_url = target_url
@@ -224,8 +226,11 @@ class AlpacaBrokerClient(BaseBrokerClient):
 
     @base_url.setter
     def base_url(self, url: str) -> None:
-        self._validate_not_live_url(url)
-        self._base_url = url
+        clean = (url or "").strip().rstrip("/")
+        if clean.lower().endswith("/v2"):
+            clean = clean[:-3]
+        self._validate_not_live_url(clean)
+        self._base_url = clean
 
     @property
     def is_configured(self) -> bool:
@@ -317,9 +322,14 @@ class AlpacaBrokerClient(BaseBrokerClient):
         order_type: str = "market",
         price: Optional[float] = None,
         asset_class: str = "Equities",
-        time_in_force: str = "day"
+        time_in_force: str = "day",
+        order_class: Optional[str] = None,
+        take_profit_price: Optional[float] = None,
+        stop_loss_price: Optional[float] = None,
+        stop_price: Optional[float] = None,
+        trail_percent: Optional[float] = None,
     ) -> Tuple[bool, str, Dict[str, Any]]:
-        """Submit an order to Alpaca Markets with TCA transaction cost modeling."""
+        """Submit an order to Alpaca Markets (supports market, limit, trailing_stop, and bracket orders)."""
         sym = (symbol or "").strip().upper()
         clean_side = side.lower()
         qty = abs(float(quantity))
@@ -374,7 +384,15 @@ class AlpacaBrokerClient(BaseBrokerClient):
             "time_in_force": tif
         }
         if o_type in ("limit", "stop_limit") and price:
-            payload["limit_price"] = str(round(price, 2))
+            payload["limit_price"] = str(round(float(price), 2))
+        if o_type in ("stop", "stop_limit") and stop_price:
+            payload["stop_price"] = str(round(float(stop_price), 2))
+        if o_type == "trailing_stop" and trail_percent:
+            payload["trail_percent"] = str(round(float(trail_percent), 2))
+        if order_class == "bracket" and take_profit_price and stop_loss_price:
+            payload["order_class"] = "bracket"
+            payload["take_profit"] = {"limit_price": str(round(float(take_profit_price), 2))}
+            payload["stop_loss"] = {"stop_price": str(round(float(stop_loss_price), 2))}
 
         json_data = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(url, data=json_data, headers=self._headers(), method="POST")
@@ -412,6 +430,89 @@ class AlpacaBrokerClient(BaseBrokerClient):
                 return True, f"Order {order_id} cancelled successfully."
         except Exception as e:
             return False, f"Failed to cancel order: {str(e)}"
+
+    def get_clock(self) -> Dict[str, Any]:
+        """Fetch live Alpaca US market clock (is_open, next_open, next_close)."""
+        if not self.is_configured:
+            return {"is_open": False, "configured": False}
+        url = f"{self.base_url}/v2/clock"
+        req = urllib.request.Request(url, headers=self._headers(), method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception as e:
+            return {"is_open": False, "error": str(e)}
+
+    def get_orders(self, status: str = "open", limit: int = 50) -> List[Dict[str, Any]]:
+        """Fetch Alpaca orders by status (open, closed, all)."""
+        if not self.is_configured:
+            return []
+        url = f"{self.base_url}/v2/orders?status={status}&limit={int(limit)}"
+        req = urllib.request.Request(url, headers=self._headers(), method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            return []
+
+    def close_position(self, symbol: str) -> Tuple[bool, str, Dict[str, Any]]:
+        """Close an open Alpaca position immediately at market (cancels any open legs first if needed)."""
+        sym = (symbol or "").strip().upper()
+        if not self.is_configured:
+            return True, f"Simulated close for {sym}.", {"symbol": sym, "status": "closed"}
+        url = f"{self.base_url}/v2/positions/{sym}?cancel_orders=true"
+        req = urllib.request.Request(url, headers=self._headers(), method="DELETE")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                self.ledger.record(
+                    tool="AlpacaBrokerClient.close_position",
+                    inputs={"symbol": sym},
+                    output=data,
+                    source="Alpaca Live Order Gateway",
+                    ticker=sym,
+                    notes=f"Closed Alpaca position {sym}",
+                )
+                return True, f"✅ Closed Alpaca position {sym} (Order {data.get('id', '')})", data
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8")
+            return False, f"❌ Alpaca Close HTTP {e.code}: {err_body}", {"error": err_body}
+        except Exception as e:
+            return False, f"❌ Alpaca Close Error: {str(e)}", {"error": str(e)}
+
+    def get_latest_snapshots(self, symbols: List[str], feed: str = "iex") -> Dict[str, float]:
+        """
+        Batch-fetch latest trade/quote spot prices from Alpaca Data API v2 (~250ms for 15+ symbols).
+        """
+        clean = sorted({str(s).strip().upper() for s in symbols if str(s).strip() and "=" not in str(s)})
+        if not clean or not self.is_configured:
+            return {}
+        sym_param = ",".join(clean)
+        url = f"https://data.alpaca.markets/v2/stocks/snapshots?symbols={sym_param}&feed={feed}"
+        req = urllib.request.Request(url, headers=self._headers(), method="GET")
+        out: Dict[str, float] = {}
+        try:
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                snaps = json.loads(resp.read().decode("utf-8")) or {}
+            for sym, snap in snaps.items():
+                if not isinstance(snap, dict):
+                    continue
+                lt = snap.get("latestTrade") or {}
+                lq = snap.get("latestQuote") or {}
+                db = snap.get("dailyBar") or {}
+                pb = snap.get("prevDailyBar") or {}
+                px = float(lt.get("p") or 0.0)
+                if px <= 0:
+                    bid = float(lq.get("bp") or 0.0)
+                    ask = float(lq.get("ap") or 0.0)
+                    px = (bid + ask) / 2.0 if (bid > 0 and ask > 0) else 0.0
+                if px <= 0:
+                    px = float(db.get("c") or pb.get("c") or 0.0)
+                if px > 0:
+                    out[sym.upper()] = px
+        except Exception:
+            pass
+        return out
 
 
 class InteractiveBrokersClient(BaseBrokerClient):

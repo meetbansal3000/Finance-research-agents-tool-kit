@@ -1,0 +1,196 @@
+"""
+scripts/fast_risk_daemon.py
+Standalone Decoupled Fast Risk Daemon for the Meridian Paper Portfolio.
+
+Runs outside Streamlit so stop-losses, trailing profit locks, take-profits,
+and approved cash deployments react in <1 second regardless of whether a
+browser tab is open or your phone screen is locked.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import os
+import signal
+import sys
+import time
+from typing import Any, Dict, Optional
+
+PROJECT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if PROJECT_DIR not in sys.path:
+    sys.path.insert(0, PROJECT_DIR)
+
+from tools.alpaca_stream import get_alpaca_stream
+from tools.auto_portfolio_manager import (
+    DEFAULT_DAEMON_STATUS_PATH,
+    AutoPortfolioManager,
+    save_fast_daemon_status,
+)
+from tools.paper_trading import PaperTradingEngine
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv(os.path.join(PROJECT_DIR, ".env"), override=False)
+except Exception:
+    pass
+
+STOP_FLAG_PATH = os.path.join(PROJECT_DIR, "journal", "fast_daemon.stop")
+
+
+def run_daemon_iteration(
+    mgr: AutoPortfolioManager,
+    last_slow_ts: float,
+    ticks_count: int,
+    started_at: str,
+    status_path: str = DEFAULT_DAEMON_STATUS_PATH,
+    force_slow: bool = False,
+) -> Dict[str, Any]:
+    """Execute one fast-tick (and periodic slow-scan) iteration and update heartbeat status."""
+    cfg = mgr.get_config()
+    now_mono = time.monotonic()
+    slow_due = force_slow or (now_mono - last_slow_ts) >= max(15.0, float(cfg.slow_scan_seconds))
+
+    if slow_due:
+        res = mgr.run_slow_scan(
+            execute_trades=bool(cfg.enabled),
+            force_after_hours=bool(cfg.allow_after_hours_paper),
+        )
+        new_slow_ts = time.monotonic()
+        mode = "SLOW_SCAN"
+    else:
+        res = mgr.run_fast_tick(
+            execute_trades=bool(cfg.enabled),
+            force_after_hours=bool(cfg.allow_after_hours_paper),
+        )
+        new_slow_ts = last_slow_ts
+        mode = "FAST_TICK"
+
+    ticks_count += 1
+    stream = get_alpaca_stream()
+    try:
+        pf_syms = [
+            str(p.get("symbol") or "").strip().upper()
+            for p in mgr.engine.load_portfolio().get("positions", [])
+            if p.get("asset_class") != "Options" and p.get("symbol")
+        ]
+        if stream.is_configured and pf_syms:
+            stream.update_subscriptions(pf_syms)
+    except Exception:
+        pass
+
+    status = {
+        "running": True,
+        "pid": os.getpid(),
+        "started_at": started_at,
+        "last_tick_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "timestamp_et": res.get("timestamp_et"),
+        "mode": mode,
+        "auto_pilot_enabled": bool(cfg.enabled),
+        "market_open": bool(res.get("market_open", False)),
+        "execution_enabled": bool(res.get("execution_enabled", False)),
+        "alpaca_stream_connected": bool(stream.is_connected),
+        "fast_tick_seconds": int(cfg.fast_tick_seconds),
+        "slow_scan_seconds": int(cfg.slow_scan_seconds),
+        "last_latency_ms": float(res.get("latency_ms", 0.0) or 0.0),
+        "ticks": ticks_count,
+        "total_equity": float(res.get("total_equity", 0.0) or 0.0),
+        "cash_balance": float(res.get("cash_balance", 0.0) or 0.0),
+        "unrealized_pnl": float(res.get("unrealized_pnl", 0.0) or 0.0),
+        "realized_pnl": float(res.get("realized_pnl", 0.0) or 0.0),
+        "open_positions": int(res.get("open_positions", 0) or 0),
+        "last_actions": list(res.get("actions_taken") or []),
+    }
+    save_fast_daemon_status(status, status_path=status_path)
+    return {
+        "status": status,
+        "last_slow_ts": new_slow_ts,
+        "ticks": ticks_count,
+        "result": res,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Meridian Fast Risk Daemon")
+    parser.add_argument("--once", action="store_true", help="Run one slow+fast pass and exit")
+    parser.add_argument("--tick-seconds", type=int, default=0, help="Override fast tick interval seconds")
+    args = parser.parse_args()
+
+    # Clear stale stop flag on startup
+    if os.path.isfile(STOP_FLAG_PATH):
+        try:
+            os.remove(STOP_FLAG_PATH)
+        except Exception:
+            pass
+
+    pe = PaperTradingEngine(
+        initial_capital=1_000_000.0,
+        currency="USD",
+        max_position_size_pct=0.20,
+        enforce_journal_gate=True,
+    )
+    mgr = AutoPortfolioManager(engine=pe)
+    stream = get_alpaca_stream()
+    if stream.is_configured and not args.once:
+        init_syms = [
+            str(p.get("symbol") or "").strip().upper()
+            for p in pe.load_portfolio().get("positions", [])
+            if p.get("asset_class") != "Options" and p.get("symbol")
+        ]
+        stream.start(init_syms or ["NVDA", "MU", "AAPL", "SPY"])
+    started_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    last_slow_ts = 0.0
+    ticks = 0
+    stop_requested = False
+
+    def _handle_sig(_signum, _frame):
+        nonlocal stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGINT, _handle_sig)
+    signal.signal(signal.SIGTERM, _handle_sig)
+
+    try:
+        while not stop_requested:
+            if os.path.isfile(STOP_FLAG_PATH):
+                try:
+                    os.remove(STOP_FLAG_PATH)
+                except Exception:
+                    pass
+                break
+
+            step = run_daemon_iteration(
+                mgr=mgr,
+                last_slow_ts=last_slow_ts,
+                ticks_count=ticks,
+                started_at=started_at,
+                force_slow=(ticks == 0),
+            )
+            last_slow_ts = step["last_slow_ts"]
+            ticks = step["ticks"]
+
+            if args.once:
+                break
+
+            cfg = mgr.get_config()
+            sleep_s = max(1, int(args.tick_seconds or cfg.fast_tick_seconds or 2))
+            for _ in range(sleep_s * 5):
+                if stop_requested or os.path.isfile(STOP_FLAG_PATH):
+                    break
+                time.sleep(0.2)
+    finally:
+        try:
+            stream.stop()
+        except Exception:
+            pass
+        save_fast_daemon_status({
+            "running": False,
+            "pid": None,
+            "started_at": started_at,
+            "stopped_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "ticks": ticks,
+        })
+
+
+if __name__ == "__main__":
+    main()
