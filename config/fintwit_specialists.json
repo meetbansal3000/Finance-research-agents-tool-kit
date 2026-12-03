@@ -1,0 +1,33 @@
+{
+  "description": "Curated list of vetted public finance, macro, market-wire, and tech/semiconductor X (Twitter) specialist handles for Dual-Lens sentiment ingestion.",
+  "handles": [
+    {"handle": "NickTimiraos", "category": "macro", "focus": "Federal Reserve & monetary policy"},
+    {"handle": "elerianm", "category": "macro", "focus": "Global macro & rates"},
+    {"handle": "LizAnnSonders", "category": "macro", "focus": "US equity strategy & breadth"},
+    {"handle": "MacroAlf", "category": "macro", "focus": "Cross-asset liquidity & rates"},
+    {"handle": "biancoresearch", "category": "macro", "focus": "Bond yields & macro regimes"},
+    {"handle": "LynAldenContact", "category": "macro", "focus": "Fiscal liquidity & equities"},
+    {"handle": "DiMartinoBooth", "category": "macro", "focus": "Labor & credit cycles"},
+    {"handle": "charliebilello", "category": "equities", "focus": "Market valuations & historical returns"},
+    {"handle": "bespokeinvest", "category": "equities", "focus": "Sector flows & earnings breadth"},
+    {"handle": "hmeisler", "category": "equities", "focus": "Technical market breadth"},
+    {"handle": "Ritholtz", "category": "equities", "focus": "Market structure & behavior"},
+    {"handle": "michaelbatnick", "category": "equities", "focus": "Equities & fund flows"},
+    {"handle": "awealthofcs", "category": "equities", "focus": "Long-term valuations & cycles"},
+    {"handle": "ReformedBroker", "category": "equities", "focus": "Institutional sentiment & tape"},
+    {"handle": "morganhousel", "category": "equities", "focus": "Capital allocation & risk"},
+    {"handle": "dylan522p", "category": "tech_ai", "focus": "Semiconductors & AI supply chain"},
+    {"handle": "semi_analysis", "category": "tech_ai", "focus": "Datacenter GPUs & fab economics"},
+    {"handle": "jaminball", "category": "tech_ai", "focus": "Cloud & SaaS multiples"},
+    {"handle": "benthompson", "category": "tech_ai", "focus": "Big Tech strategy & platform moats"},
+    {"handle": "modestproposal1", "category": "tech_ai", "focus": "TMT fundamentals & capex"},
+    {"handle": "chamath", "category": "tech_ai", "focus": "Venture & AI capex cycles"},
+    {"handle": "DeItaone", "category": "market_wire", "focus": "Breaking institutional headlines"},
+    {"handle": "KobeissiLetter", "category": "market_wire", "focus": "Macro & equities market alerts"},
+    {"handle": "StockMKTNewz", "category": "market_wire", "focus": "Earnings & corporate news wire"},
+    {"handle": "unusual_whales", "category": "market_wire", "focus": "Options flow & retail positioning"},
+    {"handle": "CarlQuintanilla", "category": "market_wire", "focus": "Market open & earnings wire"},
+    {"handle": "Post_Market", "category": "equities", "focus": "Fundamental stock deep-dives"},
+    {"handle": "zerohedge", "category": "market_wire", "focus": "Rates, commodities & volatility wire"}
+  ]
+}

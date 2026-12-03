@@ -45,6 +45,8 @@ from tools.ticker_search import (
     DEFAULT_WATCHLIST
 )
 from tools.paper_trading import get_paper_trading_engine
+from tools.fill_model import RealisticFillModel
+from tools.broker_client import ExecutionCostModel
 
 from tools.tradingview import (
     format_tradingview_symbol,
@@ -96,6 +98,7 @@ def _bootstrap_secrets_into_env() -> None:
     secret_keys = (
         "NVIDIA_API_KEY",
         "NVIDIA_API_KEYS",
+        "NVIDIA_PARSE_API_KEY",
         "NVAPI_KEY",
         "NVIDIA_BASE_URL",
         "NVIDIA_MODEL",
@@ -107,6 +110,20 @@ def _bootstrap_secrets_into_env() -> None:
         "FINNHUB_API_KEY",
         "FMP_API_KEY",
         "ALPHA_VANTAGE_API_KEY",
+        "X_AUTH_TOKEN",
+        "X_CT0",
+        "MARKETAUX_API_KEY",
+        "SUPABASE_URL",
+        "SUPABASE_SERVICE_ROLE_KEY",
+        "SUPABASE_KEY",
+        "AI_GATEWAY_API_KEY",
+        "VERCEL_AI_GATEWAY_BASE_URL",
+        "VERCEL_FREE_MODEL",
+        "DEEP_RESEARCHER_SERVER_URL",
+        "CHARTQA_DATA_DIR",
+        "APCA_API_KEY_ID",
+        "APCA_API_SECRET_KEY",
+        "APCA_API_BASE_URL",
     )
     try:
         for k in secret_keys:
@@ -1101,12 +1118,48 @@ def get_dcf_company_profile(ticker: str):
     return profile
 
 
-@st.cache_data(ttl=60, show_spinner=False)
+@st.cache_data(ttl=20, show_spinner=False)
 def get_cached_fast_quotes(tickers_tuple):
-    """Fetch fast spot quotes once per 60s TTL window instead of relying on stale snapshots."""
-    out = {}
+    """Fetch fast spot quotes concurrently (20s TTL) for low-latency live monitoring."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    clean_tickers = [str(t).strip().upper() for t in (tickers_tuple or ()) if str(t).strip()]
+    if not clean_tickers:
+        return {}
+
     fetched_ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    for t in tickers_tuple:
+    out = {}
+
+    # Fast single-HTTP batch via Alpaca Data v2 when configured (~250ms for all US equities)
+    alpaca_spots = {}
+    try:
+        from tools.broker_client import AlpacaBrokerClient
+        _ap_q = AlpacaBrokerClient(is_paper=True)
+        eq_cands = [t for t in clean_tickers if "=" not in t and "-" not in t and "." not in t]
+        if _ap_q.is_configured and eq_cands:
+            alpaca_spots = _ap_q.get_latest_snapshots(eq_cands)
+    except Exception:
+        alpaca_spots = {}
+
+    for t, px in alpaca_spots.items():
+        if px and float(px) > 0:
+            out[t] = {
+                "price": float(px),
+                "change": 0.0,
+                "volume": 0,
+                "avg_volume": 0,
+                "rvol": None,
+                "dollar_volume": 0.0,
+                "available": True,
+                "source": "Alpaca IEX",
+                "fetched_at": fetched_ts,
+            }
+
+    remaining_tickers = [t for t in clean_tickers if t not in out]
+    if not remaining_tickers:
+        return out
+
+    def _fetch_one(t: str):
         try:
             t_obj = yf.Ticker(t)
             fi = getattr(t_obj, "fast_info", None)
@@ -1125,7 +1178,7 @@ def get_cached_fast_quotes(tickers_tuple):
                     src_name = "yfinance (close)"
             if p_val is None:
                 try:
-                    dl_q = DataLayer(cache_ttl_quotes=60).get_quote(t)
+                    dl_q = DataLayer(cache_ttl_quotes=20).get_quote(t)
                     if dl_q and float(dl_q.get("price") or 0.0) > 0:
                         p_val = float(dl_q["price"])
                         src_name = dl_q.get("source", "DataLayer")
@@ -1163,7 +1216,7 @@ def get_cached_fast_quotes(tickers_tuple):
                     pass
                 rvol_val = round(vol_val / avg_vol_val, 2) if (vol_val > 0 and avg_vol_val > 0) else None
                 dollar_vol = round(float(p_val) * vol_val, 2) if vol_val > 0 else 0.0
-                out[t] = {
+                return t, {
                     "price": float(p_val),
                     "change": chg,
                     "volume": vol_val,
@@ -1174,10 +1227,28 @@ def get_cached_fast_quotes(tickers_tuple):
                     "source": src_name,
                     "fetched_at": fetched_ts,
                 }
-            else:
-                out[t] = {"price": None, "change": 0.0, "volume": 0, "avg_volume": 0, "rvol": None, "dollar_volume": 0.0, "available": False, "source": "unavailable", "fetched_at": fetched_ts}
         except Exception:
-            out[t] = {"price": None, "change": 0.0, "volume": 0, "avg_volume": 0, "rvol": None, "dollar_volume": 0.0, "available": False, "source": "unavailable", "fetched_at": fetched_ts}
+            pass
+        return t, {
+            "price": None,
+            "change": 0.0,
+            "volume": 0,
+            "avg_volume": 0,
+            "rvol": None,
+            "dollar_volume": 0.0,
+            "available": False,
+            "source": "unavailable",
+            "fetched_at": fetched_ts,
+        }
+
+    with ThreadPoolExecutor(max_workers=min(10, max(1, len(remaining_tickers)))) as pool:
+        futures = [pool.submit(_fetch_one, t) for t in remaining_tickers]
+        for fut in as_completed(futures):
+            try:
+                sym, payload = fut.result()
+                out[sym] = payload
+            except Exception:
+                pass
     return out
 
 
@@ -1520,6 +1591,9 @@ NAV_CHOICES = [
     "Market Terminal & Charts",
     "Intrinsic Valuation (DCF)",
     "Autonomous Research Studio",
+    "Sentiment & Conviction Agent",
+    "Watchlist Screener",
+    "Backtesting & Attribution",
     "Financial Copilot",
     "Meridian Multi-Asset Desk",
     "Portfolio Construction Lab",
@@ -1530,7 +1604,8 @@ NAV_CHOICES = [
 ]
 
 if "active_page" not in st.session_state:
-    st.session_state["active_page"] = NAV_CHOICES[0]
+    _qp_page = st.query_params.get("page") if hasattr(st, "query_params") else None
+    st.session_state["active_page"] = _qp_page if _qp_page in NAV_CHOICES else NAV_CHOICES[0]
 
 if st.session_state["active_page"] not in NAV_CHOICES:
     cur = st.session_state["active_page"]
@@ -1549,6 +1624,8 @@ nav_choice = st.sidebar.radio(
     key="active_page",
     label_visibility="collapsed"
 )
+if hasattr(st, "query_params") and st.query_params.get("page") != nav_choice:
+    st.query_params["page"] = nav_choice
 
 
 st.sidebar.divider()
@@ -1720,16 +1797,18 @@ asyncio.run(run_query("Analyze NVDA DCF fair value and fuel inflation sensitivit
     with dev_tab_dl:
         st.markdown("##### 💾 Instant Data Download")
         try:
-            wl_tickers = tuple(st.session_state.get("watchlist", DEFAULT_WATCHLIST))
-            df_export = get_shortlist_metrics_for_universe(wl_tickers)
-            csv_data = df_export.to_csv(index=False).encode("utf-8")
-            st.download_button(
-                label="📥 Download Active Watchlist (CSV)",
-                data=csv_data,
-                file_name=f"meridian_watchlist_metrics_{datetime.date.today().isoformat()}.csv",
-                mime="text/csv",
-                use_container_width=True
-            )
+            if st.button("⚡ Build Watchlist Metrics CSV", key="btn_build_wl_csv", use_container_width=True):
+                wl_tickers = tuple(st.session_state.get("watchlist", DEFAULT_WATCHLIST))
+                df_export = get_shortlist_metrics_for_universe(wl_tickers)
+                st.session_state["dev_export_csv_bytes"] = df_export.to_csv(index=False).encode("utf-8")
+            if st.session_state.get("dev_export_csv_bytes"):
+                st.download_button(
+                    label="📥 Download Active Watchlist (CSV)",
+                    data=st.session_state["dev_export_csv_bytes"],
+                    file_name=f"meridian_watchlist_metrics_{datetime.date.today().isoformat()}.csv",
+                    mime="text/csv",
+                    use_container_width=True
+                )
             json_data = json.dumps(st.session_state.get("watchlist", DEFAULT_WATCHLIST), indent=2)
             st.download_button(
                 label="📥 Download Watchlist Config (JSON)",
@@ -1751,6 +1830,15 @@ python agents/antigravity_agent.py
 
 # Query audited ticker search & metrics
 python -c "from tools.ticker_search import compute_ticker_scorecard_metrics; print(compute_ticker_scorecard_metrics('NVDA'))" """, language="bash")
+
+st.sidebar.divider()
+try:
+    from data.storage import get_storage as _get_sb_storage
+    _sb_backend = _get_sb_storage().backend_name
+    _sb_icon = "🟢" if "Supabase" in _sb_backend else "💾"
+    st.sidebar.caption(f"{_sb_icon} Storage: **{_sb_backend}**")
+except Exception:
+    st.sidebar.caption("💾 Storage: **Local SQLite**")
 
 
 # =============================================================================
@@ -2001,7 +2089,7 @@ if "Executive Summary" in nav_choice:
                             review_date=(datetime.datetime.now() + datetime.timedelta(days=30)).strftime("%Y-%m-%d")
                         )
                         if ok:
-                            st.toast(f"✅ BOUGHT {exec_qty} {exec_target_sym} @ ${spot_px:,.2f}!", icon="🟢")
+                            st.toast(msg, icon="🕒" if str(msg).startswith("🕒") else "🟢")
                             st.rerun()
                         else:
                             st.error(f"Execution rejected: {msg}")
@@ -2027,7 +2115,7 @@ if "Executive Summary" in nav_choice:
                             review_date=(datetime.datetime.now() + datetime.timedelta(days=30)).strftime("%Y-%m-%d")
                         )
                         if ok:
-                            st.toast(f"✅ SOLD {exec_qty} {exec_target_sym} @ ${spot_px:,.2f}!", icon="🔴")
+                            st.toast(msg, icon="🕒" if str(msg).startswith("🕒") else "🔴")
                             st.rerun()
                         else:
                             st.error(f"Execution rejected: {msg}")
@@ -2134,21 +2222,37 @@ elif "My Portfolio & Positions" in nav_choice:
         )
 
     pe_pf = get_paper_trading_engine()
+    sess_info = RealisticFillModel.compute_us_market_session_info()
     top_act1, top_act2 = st.columns([4.5, 1.5])
+    with top_act1:
+        if sess_info.get("is_open"):
+            st.success(
+                f"🟢 **US Equity/Options Market OPEN** (`{sess_info.get('et_time_str')}`) · "
+                "Real Brokerage Simulation Active (Live Bid/Ask Slippage + Commissions/SEC Fees + Brackets + Short Borrow + Corp Actions)"
+            )
+        else:
+            st.info(
+                f"🕒 **US Equity/Options Market CLOSED** (`{sess_info.get('et_time_str')}` · Next Open: `{sess_info.get('next_open_et')}`) · "
+                "Equity/Options orders queue as `PENDING_OPEN`; Crypto (`-USD`) trades 24/7."
+            )
     with top_act2:
         if st.button("🔄 Refresh Live MTM Prices", key="btn_pf_refresh_mtm", type="primary", use_container_width=True):
             _refresh_live_market_caches()
             pe_pf.mark_to_market()
-            st.toast("✅ Portfolio marked to latest live market prices!", icon="🟢")
+            st.toast("✅ Portfolio marked to latest live market prices & brokerage lifecycle reconciled!", icon="🟢")
             st.rerun()
 
     pf_state = pe_pf.load_portfolio()
     pf_curr = pf_state.get("currency_symbol", "$")
     pf_open = pf_state.get("positions", [])
     pf_closed = pf_state.get("closed_trades", [])
+    pf_open_orders = pf_state.get("open_orders", [])
+    pf_events = pf_state.get("brokerage_events", [])
 
     pf_equity = float(pf_state.get("total_equity", 100000.0) or 100000.0)
     pf_cash = float(pf_state.get("cash_balance", 100000.0) or 100000.0)
+    pf_reserved = float(pf_state.get("reserved_cash", 0.0) or 0.0)
+    pf_bp = float(pf_state.get("buying_power", max(0.0, pf_cash - pf_reserved)) or 0.0)
     pf_invested = float(pf_state.get("total_invested", 0.0) or 0.0)
     pf_open_val = float(pf_state.get("total_open_value", 0.0) or 0.0)
     pf_unreal = float(pf_state.get("total_unrealized_pnl", 0.0) or 0.0)
@@ -2156,161 +2260,559 @@ elif "My Portfolio & Positions" in nav_choice:
     pf_real = float(pf_state.get("total_realized_pnl", 0.0) or 0.0)
     pf_net_ret = float(pf_state.get("net_return_dollar", pf_equity - float(pf_state.get("initial_cash", 100000.0))) or 0.0)
     pf_ret_pct = float(pf_state.get("portfolio_return_pct", 0.0) or 0.0)
+    pf_tca_paid = float(pf_state.get("total_tca_paid_usd", 0.0) or 0.0)
+    pf_borrow_paid = float(pf_state.get("total_borrow_fees_usd", 0.0) or 0.0)
+    pf_div_net = float(pf_state.get("total_dividends_net_usd", 0.0) or 0.0)
+    pf_gross_exp = float(pf_state.get("gross_exposure", 0.0) or 0.0)
+    pf_lev = float(pf_state.get("leverage_ratio", 0.0) or 0.0)
 
-    k1, k2, k3, k4, k5, k6 = st.columns(6)
-    k1.metric("Total Portfolio Equity", f"{pf_curr}{pf_equity:,.2f}", f"{pf_net_ret:+,.2f} net")
+    k1, k2, k3 = st.columns(3)
+    k1.metric("Portfolio Equity", f"{pf_curr}{pf_equity:,.2f}", f"{pf_net_ret:+,.2f} net ({pf_ret_pct:+.2f}%)")
     k2.metric("Total Invested", f"{pf_curr}{pf_invested:,.2f}", f"{len(pf_open)} open deal(s)")
-    k3.metric("Holdings Value", f"{pf_curr}{pf_open_val:,.2f}", "Live MTM")
-    k4.metric("Unrealized Return / Loss", f"{pf_unreal:+,.2f}", f"{pf_unreal_pct:+.2f}%")
-    k5.metric("Realized P&L (Closed)", f"{pf_real:+,.2f}", f"{len(pf_closed)} closed trade(s)")
-    k6.metric("Available Cash", f"{pf_curr}{pf_cash:,.2f}", f"Total Return: {pf_ret_pct:+.2f}%")
+    k3.metric("Available Cash", f"{pf_curr}{pf_cash:,.2f}", f"Buying Power: {pf_curr}{pf_bp:,.2f}")
 
-    # Quick Order Execution with Live Open-Market Volume
-    with st.expander("⚡ Buy / Sell Stock Order (with Live Open-Market Trading Volume)", expanded=len(pf_open) == 0):
-        qo1, qo2, qo3, qo4 = st.columns([1.4, 1.0, 1.0, 2.0])
-        with qo1:
-            pf_order_sym = st.text_input("Stock Ticker", value=st.session_state.get("active_ticker", "NVDA"), key="pf_quick_sym").strip().upper()
-        with qo2:
-            pf_order_side = st.selectbox("Side", ["BUY", "SELL"], key="pf_quick_side")
-        with qo3:
-            pf_order_qty = st.number_input("Shares", min_value=1.0, max_value=50000.0, value=10.0, step=1.0, key="pf_quick_qty")
-        with qo4:
-            pf_order_thesis = st.text_input("Investment Thesis", value=f"Portfolio {pf_order_side.lower()} allocation in {pf_order_sym}", key="pf_quick_thesis")
+    k4, k5, k6 = st.columns(3)
+    k4.metric("Holdings Value", f"{pf_curr}{pf_open_val:,.2f}", "Live MTM")
+    k5.metric("Unrealized P&L", f"{pf_unreal:+,.2f}", f"{pf_unreal_pct:+.2f}%")
+    k6.metric("Realized P&L", f"{pf_real:+,.2f}", f"{len(pf_closed)} closed trade(s)")
 
-        _render_stock_liquidity_strip(pf_order_sym, pf_order_qty)
-        if st.button(f"🟢 Execute {pf_order_side} {int(pf_order_qty)} {pf_order_sym}", key="btn_pf_exec_stock", type="primary"):
-            q_exec = get_cached_fast_quotes((pf_order_sym,)).get(pf_order_sym, {})
-            exec_px = float(q_exec.get("price") or 0.0)
-            if exec_px <= 0:
-                st.error(f"Order blocked: live market quote unavailable for {pf_order_sym}.")
-            else:
-                ok_pf, msg_pf, _ = pe_pf.execute_trade(
-                    symbol=pf_order_sym,
+    b1, b2, b3, b4, b5 = st.columns(5)
+    b1.metric("Reserved Cash", f"{pf_curr}{pf_reserved:,.2f}", "Order hold" if pf_reserved > 0 else "0% reserved")
+    b2.metric("Queued Orders", f"{len(pf_open_orders)}", "PENDING / WORKING" if pf_open_orders else "Order book clear")
+    b3.metric("Slippage & Fees", f"{pf_curr}{pf_tca_paid:,.2f}", "Entry + Exit TCA")
+    b4.metric("Borrow / Divs", f"-{pf_curr}{pf_borrow_paid:,.2f} / +{pf_curr}{pf_div_net:,.2f}", "Daily carry & divs")
+    b5.metric("Gross Exposure", f"{pf_curr}{pf_gross_exp:,.2f}", f"{pf_lev:.2f}x leverage")
+
+    try:
+        from tools.deep_researcher_client import read_portfolio_sidecar_status
+        _sc = read_portfolio_sidecar_status()
+        if _sc.get("available"):
+            _sc_acts = len(_sc.get("actions_taken") or [])
+            st.caption(
+                f"🤖 Autonomous Portfolio Sidecar Synced (`{_sc.get('timestamp_et')}`) · "
+                f"Runs: `{_sc.get('runs_logged', 0)}` · Equity: `${_sc.get('total_equity', 0.0):,.2f}` · "
+                f"Open: `{_sc.get('open_positions', 0)}` · Last Actions: `{_sc_acts}`"
+            )
+    except Exception:
+        pass
+
+    tab_autopilot, tab_blotter = st.tabs([
+        "🤖 Auto-Pilot & Live Chart Monitor",
+        "💼 Positions Blotter & Quick Trade",
+    ])
+
+    with tab_autopilot:
+        from views.auto_portfolio_tab import render_auto_portfolio_monitor
+        render_auto_portfolio_monitor()
+
+    with tab_blotter:
+        # Real-Life Brokerage Order Ticket (Market / Limit / Stop + Stop-Loss / Take-Profit Brackets)
+        with st.expander("⚡ Brokerage Order Ticket (Market / Limit / Stop + SL/TP Brackets & Live Volume)", expanded=len(pf_open) == 0):
+            qo1, qo2, qo3, qo4, qo5 = st.columns([1.2, 0.9, 0.9, 1.0, 1.0])
+            with qo1:
+                pf_order_sym = st.text_input("Ticker", value=st.session_state.get("active_ticker", "NVDA"), key="pf_quick_sym").strip().upper()
+            with qo2:
+                pf_order_side = st.selectbox("Side", ["BUY", "SELL"], key="pf_quick_side")
+            with qo3:
+                pf_order_qty = st.number_input("Quantity", min_value=0.01, max_value=50000.0, value=10.0, step=1.0, key="pf_quick_qty")
+            with qo4:
+                pf_order_asset = st.selectbox("Asset Class", ["Equities", "Crypto"], key="pf_quick_asset")
+            with qo5:
+                pf_order_type = st.selectbox("Order Type", ["Market", "Limit", "Stop"], key="pf_quick_otype")
+
+            ob1, ob2, ob3, ob4 = st.columns([1.1, 1.1, 1.1, 2.2])
+            with ob1:
+                pf_trigger_px = st.number_input(
+                    "Limit / Stop Price ($)",
+                    min_value=0.0,
+                    value=0.0,
+                    step=0.5,
+                    disabled=(pf_order_type == "Market"),
+                    key="pf_quick_trigger_px",
+                    help="Used when Order Type is Limit or Stop.",
+                )
+            with ob2:
+                pf_sl_px = st.number_input("Stop-Loss ($ optional)", min_value=0.0, value=0.0, step=0.5, key="pf_quick_sl_px")
+            with ob3:
+                pf_tp_px = st.number_input("Take-Profit ($ optional)", min_value=0.0, value=0.0, step=0.5, key="pf_quick_tp_px")
+            with ob4:
+                pf_order_thesis = st.text_input("Investment Thesis", value=f"Portfolio {pf_order_side.lower()} allocation in {pf_order_sym}", key="pf_quick_thesis")
+
+            _render_stock_liquidity_strip(pf_order_sym, pf_order_qty)
+            _q_preview = get_cached_fast_quotes((pf_order_sym,)).get(pf_order_sym, {}) if pf_order_sym else {}
+            _prev_px = float(_q_preview.get("price") or 0.0)
+            if _prev_px > 0:
+                _ref_px = float(pf_trigger_px) if (pf_order_type != "Market" and pf_trigger_px > 0) else _prev_px
+                _est_tca = ExecutionCostModel.calculate_execution_costs(
+                    asset_class=pf_order_asset,
                     side=pf_order_side,
                     quantity=float(pf_order_qty),
-                    price=exec_px,
-                    asset_class="Equities",
-                    strategy_type="Portfolio Direct Execution",
-                    average_daily_volume=float(q_exec.get("avg_volume") or 0.0) or None,
-                    thesis=pf_order_thesis or f"Portfolio {pf_order_side} in {pf_order_sym}",
-                    invalidation_condition="Price falls 15% below entry.",
-                    review_date=(datetime.datetime.now() + datetime.timedelta(days=30)).strftime("%Y-%m-%d"),
+                    price=_ref_px,
+                    average_daily_volume=float(_q_preview.get("avg_volume") or 500000.0) or 500000.0,
+                    is_maker=(pf_order_type == "Limit"),
                 )
-                if ok_pf:
-                    st.toast(f"✅ Executed {pf_order_side} {pf_order_qty:g} {pf_order_sym} @ {pf_curr}{exec_px:,.2f}", icon="🟢")
-                    st.rerun()
+                st.caption(
+                    f"Est. Fill Notional: **\\${float(pf_order_qty) * _ref_px:,.2f}** · "
+                    f"Est. Bid/Ask Slippage + Fees: **\\${_est_tca['total_friction_usd']:,.2f}** ({_est_tca['friction_basis_points']:.1f} bps · "
+                    f"Fees/Reg: \\${_est_tca['commission_and_clearing_fees_usd']:,.2f}, Half-Spread: \\${_est_tca['half_spread_cost_usd']:,.2f}, Impact: \\${_est_tca['market_impact_slippage_usd']:,.2f})"
+                )
+            if pf_order_asset == "Equities" and not sess_info.get("is_open"):
+                st.caption(f"🕒 US market currently closed (`{sess_info.get('et_time_str')}`). Order will reserve cash/margin and queue as `PENDING_OPEN` until `{sess_info.get('next_open_et')}`.")
+
+            if st.button(f"🟢 Submit {pf_order_type} {pf_order_side} {pf_order_qty:g} {pf_order_sym}", key="btn_pf_exec_stock", type="primary"):
+                q_exec = get_cached_fast_quotes((pf_order_sym,)).get(pf_order_sym, {})
+                exec_px = float(q_exec.get("price") or 0.0)
+                if exec_px <= 0:
+                    st.error(f"Order blocked: live market quote unavailable for {pf_order_sym}.")
+                elif pf_order_type in ("Limit", "Stop") and pf_trigger_px <= 0:
+                    st.error(f"Please specify a positive {pf_order_type} Price.")
                 else:
-                    st.error(msg_pf)
-
-    st.markdown("### 📋 Open Positions Book")
-    if not pf_open:
-        st.info("Your portfolio has no open positions yet (100% Cash). Place an order above, on Executive Summary, or on the Meridian Multi-Asset Desk.")
-    else:
-        open_eq_syms = tuple(sorted({str(p.get("symbol", "")).upper() for p in pf_open if p.get("asset_class") != "Options"}))
-        pf_quotes_map = get_cached_fast_quotes(open_eq_syms) if open_eq_syms else {}
-        pos_table_rows = []
-        for pos in pf_open:
-            p_id = pos["position_id"]
-            p_sym = pos["symbol"]
-            p_asset = pos.get("asset_class", "Equities")
-            p_side = pos.get("side", "BUY")
-            p_qty = float(pos.get("quantity", 0.0) or 0.0)
-            p_entry = float(pos.get("entry_price", 0.0) or 0.0)
-            q_meta = pf_quotes_map.get(str(p_sym).upper(), {})
-            live_p = float(pos.get("current_price", p_entry) or p_entry)
-            if p_asset != "Options" and q_meta.get("available") and float(q_meta.get("price") or 0.0) > 0:
-                live_p = float(q_meta["price"])
-            p_cost = float(pos.get("cost_basis", 0.0) or 0.0)
-            p_val = float(pos.get("market_value", p_cost) or p_cost)
-            p_pnl = float(pos.get("unrealized_pnl", 0.0) or 0.0)
-            p_pnl_pct = float(pos.get("unrealized_pnl_pct", 0.0) or 0.0)
-            p_vol = int(q_meta.get("volume") or 0)
-
-            pos_table_rows.append({
-                "ID": p_id,
-                "Symbol": pos.get("contract_symbol") or p_sym,
-                "Asset Class": p_asset,
-                "Side": p_side,
-                "Qty": p_qty,
-                "Entry": f"{pf_curr}{p_entry:,.2f}",
-                "Live Price": f"{pf_curr}{live_p:,.2f}",
-                "Open-Mkt Vol": _fmt_volume_compact(p_vol) if (p_vol > 0 and p_asset == "Equities") else "—",
-                "Total Invested": f"{pf_curr}{p_cost:,.2f}",
-                "Market Value": f"{pf_curr}{p_val:,.2f}",
-                "Return / Loss ($)": f"{p_pnl:+,.2f}",
-                "Return (%)": f"{p_pnl_pct:+.2f}%",
-                "_raw_cost": p_cost,
-                "_raw_val": p_val,
-                "_raw_pnl": p_pnl,
-            })
-
-        st.dataframe(
-            pd.DataFrame(pos_table_rows).drop(columns=["_raw_cost", "_raw_val", "_raw_pnl"]),
-            use_container_width=True,
-            hide_index=True,
-        )
-
-        # Quick 1-click Close Deal row controls
-        st.markdown("##### 🎯 Manage & Close Open Deals")
-        for pos in pf_open:
-            p_id = pos["position_id"]
-            p_sym = pos.get("contract_symbol") or pos["symbol"]
-            p_pnl = float(pos.get("unrealized_pnl", 0.0) or 0.0)
-            p_pnl_pct = float(pos.get("unrealized_pnl_pct", 0.0) or 0.0)
-            p_cost = float(pos.get("cost_basis", 0.0) or 0.0)
-            p_val = float(pos.get("market_value", p_cost) or p_cost)
-            pnl_clr = "#10B981" if p_pnl >= 0 else "#EF4444"
-            r_c1, r_c2, r_c3 = st.columns([3.5, 2.0, 1.0])
-            with r_c1:
-                st.markdown(f"**{p_sym}** (`{p_id}` · {pos.get('asset_class', 'Equities')} · {pos.get('side', 'BUY')} {pos.get('quantity', 0):g}) — Invested: **{pf_curr}{p_cost:,.2f}** → Value: **{pf_curr}{p_val:,.2f}**")
-            with r_c2:
-                st.markdown(f"<span style='color:{pnl_clr}; font-weight:700;'>P&L: {p_pnl:+,.2f} ({p_pnl_pct:+.2f}%)</span>", unsafe_allow_html=True)
-            with r_c3:
-                if st.button("🔴 Close Deal", key=f"pf_close_{p_id}", use_container_width=True):
-                    c_ok, c_msg, _ = pe_pf.close_position(p_id)
-                    if c_ok:
-                        st.toast(c_msg, icon="🟢")
+                    ok_pf, msg_pf, _ = pe_pf.execute_trade(
+                        symbol=pf_order_sym,
+                        side=pf_order_side,
+                        quantity=float(pf_order_qty),
+                        price=exec_px,
+                        asset_class=pf_order_asset,
+                        order_type=pf_order_type.lower(),
+                        limit_price=float(pf_trigger_px) if pf_order_type == "Limit" else None,
+                        stop_price=float(pf_trigger_px) if pf_order_type == "Stop" else None,
+                        stop_loss_price=float(pf_sl_px) if pf_sl_px > 0 else None,
+                        take_profit_price=float(pf_tp_px) if pf_tp_px > 0 else None,
+                        strategy_type=f"Portfolio {pf_order_type} Order",
+                        average_daily_volume=float(q_exec.get("avg_volume") or 0.0) or None,
+                        thesis=pf_order_thesis or f"Portfolio {pf_order_side} in {pf_order_sym}",
+                        invalidation_condition="Price falls 15% below entry.",
+                        review_date=(datetime.datetime.now() + datetime.timedelta(days=30)).strftime("%Y-%m-%d"),
+                    )
+                    if ok_pf:
+                        st.toast(msg_pf, icon="🕒" if str(msg_pf).startswith("🕒") else "🟢")
                         st.rerun()
                     else:
-                        st.error(c_msg)
+                        st.error(msg_pf)
 
-        # Portfolio Allocation & P&L Charts
-        ch_c1, ch_c2 = st.columns(2)
-        with ch_c1:
-            alloc_labels = ["Cash Balance"] + [r["Symbol"] for r in pos_table_rows]
-            alloc_vals = [max(0.0, pf_cash)] + [max(0.0, r["_raw_val"]) for r in pos_table_rows]
-            fig_alloc = go.Figure(data=[go.Pie(labels=alloc_labels, values=alloc_vals, hole=0.45)])
-            fig_alloc.update_layout(title="Portfolio Capital Allocation", template="plotly_dark", height=320, margin=dict(l=20, r=20, t=40, b=20))
-            st.plotly_chart(fig_alloc, use_container_width=True)
-        with ch_c2:
-            bar_syms = [r["Symbol"] for r in pos_table_rows]
-            bar_pnls = [r["_raw_pnl"] for r in pos_table_rows]
-            bar_clrs = ["#10B981" if v >= 0 else "#EF4444" for v in bar_pnls]
-            fig_pnl_bar = go.Figure(data=[go.Bar(x=bar_syms, y=bar_pnls, marker_color=bar_clrs)])
-            fig_pnl_bar.update_layout(title="Unrealized Return & Loss by Position ($)", yaxis_title="Unrealized P&L ($)", template="plotly_dark", height=320, margin=dict(l=20, r=20, t=40, b=20))
-            st.plotly_chart(fig_pnl_bar, use_container_width=True)
+        if pf_open_orders:
+            st.markdown(f"### 🕒 Working & Queued Orders ({len(pf_open_orders)})")
+            ord_rows = []
+            for o in pf_open_orders:
+                ord_rows.append({
+                    "Order ID": o.get("order_id", ""),
+                    "Symbol": o.get("contract_symbol") or o.get("symbol", ""),
+                    "Asset Class": o.get("asset_class", ""),
+                    "Side": o.get("side", ""),
+                    "Type": str(o.get("order_type", "")).upper(),
+                    "Qty": float(o.get("quantity", 0.0) or 0.0),
+                    "Limit": f"{pf_curr}{float(o['limit_price']):,.2f}" if o.get("limit_price") else "—",
+                    "Stop": f"{pf_curr}{float(o['stop_price']):,.2f}" if o.get("stop_price") else "—",
+                    "SL / TP": f"{o.get('stop_loss_price') or '—'} / {o.get('take_profit_price') or '—'}",
+                    "Reserved Cash": f"{pf_curr}{float(o.get('reserved_cash', 0.0) or 0.0):,.2f}",
+                    "Status": o.get("status", "WORKING"),
+                    "Detail": o.get("status_detail", ""),
+                })
+            st.dataframe(pd.DataFrame(ord_rows), use_container_width=True, hide_index=True)
+            for o in pf_open_orders:
+                oid = o.get("order_id", "")
+                oc1, oc2 = st.columns([5.0, 1.2])
+                with oc1:
+                    st.caption(f"`{oid}` · **{o.get('side')} {o.get('quantity', 0):g} {o.get('contract_symbol') or o.get('symbol')}** ({str(o.get('order_type', '')).upper()}) — {o.get('status_detail', o.get('status', ''))}")
+                with oc2:
+                    if st.button("❌ Cancel Order", key=f"pf_cancel_{oid}", use_container_width=True):
+                        c_ok, c_msg = pe_pf.cancel_order(oid)
+                        if c_ok:
+                            st.toast(c_msg, icon="🚫")
+                            st.rerun()
+                        else:
+                            st.error(c_msg)
 
-    st.divider()
-    with st.expander(f"📜 Closed Trades & Realized Profit/Loss History ({len(pf_closed)} Trades)", expanded=len(pf_closed) > 0 and len(pf_open) == 0):
-        if not pf_closed:
-            st.caption("No closed trades recorded yet.")
+        st.markdown("### 📋 Open Positions Book")
+        if not pf_open:
+            st.info("Your portfolio has no open positions yet (100% Cash). Place an order above, on Executive Summary, or on the Meridian Multi-Asset Desk.")
         else:
-            closed_rows = [
-                {
-                    "Symbol": ct.get("contract_symbol") or ct.get("symbol", ""),
-                    "Asset Class": ct.get("asset_class", ""),
-                    "Side": ct.get("side", ""),
-                    "Qty": ct.get("quantity", 0),
-                    "Entry": f"{pf_curr}{float(ct.get('entry_price', 0.0)):,.2f}",
-                    "Exit": f"{pf_curr}{float(ct.get('exit_price', 0.0)):,.2f}",
-                    "Invested": f"{pf_curr}{float(ct.get('cost_basis', 0.0)):,.2f}",
-                    "Realized P&L ($)": f"{float(ct.get('realized_pnl', 0.0)):+,.2f}",
-                    "Return (%)": f"{float(ct.get('realized_pnl_pct', 0.0)):+.2f}%",
-                    "Closed At": str(ct.get("closed_at", ""))[:19],
-                }
-                for ct in reversed(pf_closed)
-            ]
-            st.dataframe(pd.DataFrame(closed_rows), use_container_width=True, hide_index=True)
+            open_eq_syms = tuple(sorted({str(p.get("symbol", "")).upper() for p in pf_open if p.get("asset_class") != "Options"}))
+            pf_quotes_map = get_cached_fast_quotes(open_eq_syms) if open_eq_syms else {}
+            pos_table_rows = []
+            for pos in pf_open:
+                p_id = pos["position_id"]
+                p_sym = pos["symbol"]
+                p_asset = pos.get("asset_class", "Equities")
+                p_side = pos.get("side", "BUY")
+                p_qty = float(pos.get("quantity", 0.0) or 0.0)
+                p_entry = float(pos.get("entry_price", 0.0) or 0.0)
+                q_meta = pf_quotes_map.get(str(p_sym).upper(), {})
+                live_p = float(pos.get("current_price", p_entry) or p_entry)
+                if p_asset != "Options" and q_meta.get("available") and float(q_meta.get("price") or 0.0) > 0:
+                    live_p = float(q_meta["price"])
+                p_cost = float(pos.get("cost_basis", 0.0) or 0.0)
+                p_val = float(pos.get("market_value", p_cost) or p_cost)
+                p_pnl = float(pos.get("unrealized_pnl", 0.0) or 0.0)
+                p_pnl_pct = float(pos.get("unrealized_pnl_pct", 0.0) or 0.0)
+                p_vol = int(q_meta.get("volume") or 0)
+
+                pos_table_rows.append({
+                    "ID": p_id,
+                    "Symbol": pos.get("contract_symbol") or p_sym,
+                    "Asset Class": p_asset,
+                    "Side": p_side,
+                    "Qty": p_qty,
+                    "Entry": f"{pf_curr}{p_entry:,.2f}",
+                    "Live Price": f"{pf_curr}{live_p:,.2f}",
+                    "SL / TP": f"{pos.get('stop_loss_price') or '—'} / {pos.get('take_profit_price') or '—'}",
+                    "Open-Mkt Vol": _fmt_volume_compact(p_vol) if (p_vol > 0 and p_asset == "Equities") else "—",
+                    "Total Invested": f"{pf_curr}{p_cost:,.2f}",
+                    "Market Value": f"{pf_curr}{p_val:,.2f}",
+                    "Return / Loss ($)": f"{p_pnl:+,.2f}",
+                    "Return (%)": f"{p_pnl_pct:+.2f}%",
+                    "_raw_cost": p_cost,
+                    "_raw_val": p_val,
+                    "_raw_pnl": p_pnl,
+                })
+
+            st.dataframe(
+                pd.DataFrame(pos_table_rows).drop(columns=["_raw_cost", "_raw_val", "_raw_pnl"]),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+            # Dedicated Derivatives Book & Live Greeks Breakdown (Options & Futures)
+            deriv_positions = [p for p in pf_open if p.get("asset_class") in ("Options", "Futures")]
+            if deriv_positions:
+                st.markdown("### 🎯 Derivatives Book & Live Greeks (Options & Futures)")
+                st.caption("Separated view of all open Options & Futures contracts with live Black-Scholes Greeks, DTE, margin/leverage, and invalidation rules.")
+                from tools.calc.derivatives_math import BlackScholesEngine
+                deriv_rows = []
+                tot_d_cost = 0.0
+                tot_d_val = 0.0
+                tot_d_pnl = 0.0
+                for dp in deriv_positions:
+                    d_ac = dp.get("asset_class", "Options")
+                    d_sym = dp.get("symbol", "")
+                    d_csym = dp.get("contract_symbol") or d_sym
+                    d_qty = float(dp.get("quantity", 0.0) or 0.0)
+                    d_mult = float(dp.get("multiplier", 100.0 if d_ac == "Options" else 1.0) or 1.0)
+                    d_entry = float(dp.get("entry_price", 0.0) or 0.0)
+                    d_curr = float(dp.get("current_price", d_entry) or d_entry)
+                    d_cost = float(dp.get("cost_basis", 0.0) or 0.0)
+                    d_val = float(dp.get("market_value", d_cost) or d_cost)
+                    d_pnl = float(dp.get("unrealized_pnl", 0.0) or 0.0)
+                    d_pnl_pct = float(dp.get("unrealized_pnl_pct", 0.0) or 0.0)
+                    tot_d_cost += d_cost
+                    tot_d_val += d_val
+                    tot_d_pnl += d_pnl
+
+                    d_strike = "—"
+                    d_exp = "—"
+                    d_dte = "—"
+                    d_iv = "—"
+                    d_delta = "—"
+                    d_gamma = "—"
+                    d_theta = "—"
+                    d_lev = f"{(d_curr * d_qty * d_mult) / max(1.0, d_cost):.1f}x" if d_ac == "Futures" else "Option"
+
+                    if d_ac == "Options":
+                        om = dp.get("option_meta") or {}
+                        u_sym = str(om.get("underlying") or d_sym).upper()
+                        strike_v = om.get("strike")
+                        exp_v = str(om.get("expiration") or "")
+                        otype_v = str(om.get("option_type") or "call").lower()
+                        vol_v = float(om.get("volatility") or 0.40)
+                        d_strike = f"{pf_curr}{float(strike_v):,.2f} {otype_v.upper()}" if strike_v else "—"
+                        d_exp = exp_v or "—"
+                        d_iv = f"{vol_v * 100.0:.1f}%"
+                        if exp_v:
+                            try:
+                                rem_d = max(1, (datetime.date.fromisoformat(exp_v) - datetime.date.today()).days)
+                                d_dte = f"{rem_d}d"
+                                u_px = float((pf_quotes_map.get(u_sym) or {}).get("price") or 0.0)
+                                if u_px <= 0:
+                                    u_px = float(strike_v or d_curr)
+                                if strike_v and u_px > 0:
+                                    gr = BlackScholesEngine.price_and_greeks(
+                                        spot=u_px,
+                                        strike=float(strike_v),
+                                        time_to_expiry=rem_d / 365.0,
+                                        risk_free_rate=float(om.get("risk_free_rate") or 0.045),
+                                        volatility=vol_v,
+                                        option_type=otype_v if otype_v in ("call", "put") else "call",
+                                    )
+                                    d_delta = f"{float(gr['delta']):+.3f}"
+                                    d_gamma = f"{float(gr['gamma']):.4f}"
+                                    d_theta = f"{pf_curr}{float(gr['theta_daily']) * d_qty * d_mult:+,.1f}/d"
+                            except Exception:
+                                pass
+
+                    deriv_rows.append({
+                        "ID": dp["position_id"],
+                        "Contract": d_csym,
+                        "Type": d_ac,
+                        "Side": dp.get("side", "BUY"),
+                        "Qty": d_qty,
+                        "Strike / Kind": d_strike,
+                        "Expiry": d_exp,
+                        "DTE": d_dte,
+                        "IV / Lev": d_iv if d_ac == "Options" else d_lev,
+                        "Delta": d_delta,
+                        "Gamma": d_gamma,
+                        "Theta ($/d)": d_theta,
+                        "Entry": f"{pf_curr}{d_entry:,.2f}",
+                        "Mark": f"{pf_curr}{d_curr:,.2f}",
+                        "Invested": f"{pf_curr}{d_cost:,.2f}",
+                        "Value": f"{pf_curr}{d_val:,.2f}",
+                        "P&L ($)": f"{d_pnl:+,.2f}",
+                        "P&L (%)": f"{d_pnl_pct:+.2f}%",
+                        "Strategy": dp.get("strategy_type", ""),
+                    })
+
+                dk1, dk2, dk3, dk4 = st.columns(4)
+                dk1.metric("Derivatives Positions", len(deriv_positions))
+                dk2.metric("Derivatives Invested", f"{pf_curr}{tot_d_cost:,.2f}")
+                dk3.metric("Derivatives Market Value", f"{pf_curr}{tot_d_val:,.2f}")
+                d_ret_pct = (tot_d_pnl / tot_d_cost * 100.0) if tot_d_cost > 0 else 0.0
+                dk4.metric("Derivatives Unrealized P&L", f"{pf_curr}{tot_d_pnl:+,.2f}", f"{d_ret_pct:+.2f}%")
+                st.dataframe(pd.DataFrame(deriv_rows), use_container_width=True, hide_index=True)
+
+                with st.expander("📖 Derivatives Theses, Invalidation Rules & Stops", expanded=False):
+                    for dp in deriv_positions:
+                        st.markdown(
+                            f"**{dp.get('contract_symbol') or dp['symbol']}** (`{dp['position_id']}` · {dp.get('strategy_type', '')})  \n"
+                            f"- *Thesis:* {dp.get('thesis') or '—'}  \n"
+                            f"- *Invalidation / Stop:* {dp.get('invalidation_condition') or '—'}"
+                        )
+
+            # Quick 1-click Close Deal row controls
+            st.markdown("##### 🎯 Manage & Close Open Deals")
+            for pos in pf_open:
+                p_id = pos["position_id"]
+                p_sym = pos.get("contract_symbol") or pos["symbol"]
+                p_pnl = float(pos.get("unrealized_pnl", 0.0) or 0.0)
+                p_pnl_pct = float(pos.get("unrealized_pnl_pct", 0.0) or 0.0)
+                p_cost = float(pos.get("cost_basis", 0.0) or 0.0)
+                p_val = float(pos.get("market_value", p_cost) or p_cost)
+                pnl_clr = "#10B981" if p_pnl >= 0 else "#EF4444"
+                r_c1, r_c2, r_c3 = st.columns([3.5, 2.0, 1.0])
+                with r_c1:
+                    st.markdown(f"**{p_sym}** (`{p_id}` · {pos.get('asset_class', 'Equities')} · {pos.get('side', 'BUY')} {pos.get('quantity', 0):g}) — Invested: **{pf_curr}{p_cost:,.2f}** → Value: **{pf_curr}{p_val:,.2f}**")
+                with r_c2:
+                    st.markdown(f"<span style='color:{pnl_clr}; font-weight:700;'>P&L: {p_pnl:+,.2f} ({p_pnl_pct:+.2f}%)</span>", unsafe_allow_html=True)
+                with r_c3:
+                    if st.button("🔴 Close Deal", key=f"pf_close_{p_id}", use_container_width=True):
+                        c_ok, c_msg, _ = pe_pf.close_position(p_id)
+                        if c_ok:
+                            st.toast(c_msg, icon="🟢")
+                            st.rerun()
+                        else:
+                            st.error(c_msg)
+
+            # Portfolio Allocation & P&L Charts
+            ch_c1, ch_c2 = st.columns(2)
+            with ch_c1:
+                alloc_labels = ["Cash Balance"] + [r["Symbol"] for r in pos_table_rows]
+                alloc_vals = [max(0.0, pf_cash)] + [max(0.0, r["_raw_val"]) for r in pos_table_rows]
+                fig_alloc = go.Figure(data=[go.Pie(labels=alloc_labels, values=alloc_vals, hole=0.45)])
+                fig_alloc.update_layout(title="Portfolio Capital Allocation", template="plotly_dark", height=320, margin=dict(l=20, r=20, t=40, b=20))
+                st.plotly_chart(fig_alloc, use_container_width=True)
+            with ch_c2:
+                bar_syms = [r["Symbol"] for r in pos_table_rows]
+                bar_pnls = [r["_raw_pnl"] for r in pos_table_rows]
+                bar_clrs = ["#10B981" if v >= 0 else "#EF4444" for v in bar_pnls]
+                fig_pnl_bar = go.Figure(data=[go.Bar(x=bar_syms, y=bar_pnls, marker_color=bar_clrs)])
+                fig_pnl_bar.update_layout(title="Unrealized Return & Loss by Position ($)", yaxis_title="Unrealized P&L ($)", template="plotly_dark", height=320, margin=dict(l=20, r=20, t=40, b=20))
+                st.plotly_chart(fig_pnl_bar, use_container_width=True)
+
+            st.divider()
+            st.markdown("### 🎲 Live Portfolio Monte Carlo Risk & Equity Projection")
+            st.caption("Correlated multi-asset Cholesky Monte Carlo paths across your live open positions (including Options Greeks & Short exposure).")
+            from tools.auto_portfolio_manager import simulate_portfolio_monte_carlo
+
+            mc_ctrl1, mc_ctrl2, mc_ctrl3 = st.columns([1.2, 1.2, 2.6])
+            with mc_ctrl1:
+                pf_mc_horizon = st.selectbox(
+                    "Horizon (Trading Days)",
+                    options=[20, 30, 60, 90, 252],
+                    index=1,
+                    format_func=lambda d: f"{d}d ({'~1Y' if d == 252 else f'~{max(1, round(d/21))}M'})",
+                    key="pf_mc_horizon",
+                )
+            with mc_ctrl2:
+                pf_mc_paths = st.selectbox(
+                    "Simulated Paths",
+                    options=[1000, 2000, 5000],
+                    index=1,
+                    key="pf_mc_paths",
+                )
+            pf_mc = simulate_portfolio_monte_carlo(
+                positions=pf_open,
+                cash_balance=pf_cash,
+                horizon_days=int(pf_mc_horizon),
+                n_paths=int(pf_mc_paths),
+            )
+            with mc_ctrl3:
+                st.markdown("<div style='height:1.6rem;'></div>", unsafe_allow_html=True)
+                st.caption(
+                    f"⚡ Vectorized Correlated MC Kernel: **`{pf_mc['compute_ms']:.2f} ms`** · "
+                    f"Paths: **`{pf_mc['n_paths']:,}`** · Starting Equity: **`{pf_curr}{pf_mc['current_equity']:,.2f}`**"
+                )
+
+            if pf_mc.get("available"):
+                mk1, mk2, mk3, mk4, mk5 = st.columns(5)
+                mk1.metric(
+                    f"Expected Equity ({pf_mc_horizon}d)",
+                    f"{pf_curr}{pf_mc['terminal_equity_mean']:,.2f}",
+                    f"{pf_mc['expected_return_pct']:+.2f}% mean",
+                )
+                mk2.metric(
+                    "Prob. of Profit",
+                    f"{pf_mc['prob_profit_pct']:.1f}%",
+                    f"Median: {pf_curr}{pf_mc['terminal_equity_median']:,.2f}",
+                )
+                mk3.metric(
+                    f"{pf_mc_horizon}d 95% VaR",
+                    f"{pf_curr}{pf_mc['var_95_dollar']:+,.0f}",
+                    f"{pf_mc['var_95_pct']:+.2f}%",
+                )
+                mk4.metric(
+                    f"{pf_mc_horizon}d 95% Tail CVaR",
+                    f"{pf_curr}{pf_mc['cvar_95_dollar']:+,.0f}",
+                    f"{pf_mc['cvar_95_pct']:+.2f}% Expected Shortfall",
+                )
+                mk5.metric(
+                    "95th Pct Max Drawdown",
+                    f"-{pf_mc['max_drawdown_95_pct']:.1f}%",
+                    f"Median DD: -{pf_mc['max_drawdown_median_pct']:.1f}%",
+                )
+
+                mc_ch1, mc_ch2 = st.columns([1.35, 1.0])
+                with mc_ch1:
+                    days_x = pf_mc["days"]
+                    fig_mc_fan = go.Figure()
+                    fig_mc_fan.add_trace(go.Scatter(
+                        x=days_x + days_x[::-1],
+                        y=pf_mc["fan_p95"] + pf_mc["fan_p05"][::-1],
+                        fill="toself",
+                        fillcolor="rgba(56, 189, 248, 0.12)",
+                        line=dict(color="rgba(255,255,255,0)"),
+                        name="5th–95th Pct Band",
+                        hoverinfo="skip",
+                    ))
+                    fig_mc_fan.add_trace(go.Scatter(
+                        x=days_x + days_x[::-1],
+                        y=pf_mc["fan_p75"] + pf_mc["fan_p25"][::-1],
+                        fill="toself",
+                        fillcolor="rgba(16, 185, 129, 0.22)",
+                        line=dict(color="rgba(255,255,255,0)"),
+                        name="25th–75th IQR Band",
+                        hoverinfo="skip",
+                    ))
+                    fig_mc_fan.add_trace(go.Scatter(
+                        x=days_x, y=pf_mc["fan_p95"],
+                        mode="lines", line=dict(color="#38BDF8", width=1.2, dash="dot"),
+                        name="95th Bull Path",
+                    ))
+                    fig_mc_fan.add_trace(go.Scatter(
+                        x=days_x, y=pf_mc["fan_p50"],
+                        mode="lines", line=dict(color="#10B981", width=2.5),
+                        name="Median Equity Path",
+                    ))
+                    fig_mc_fan.add_trace(go.Scatter(
+                        x=days_x, y=pf_mc["fan_p05"],
+                        mode="lines", line=dict(color="#EF4444", width=1.4, dash="dot"),
+                        name="5th Bear VaR Path",
+                    ))
+                    fig_mc_fan.add_hline(
+                        y=pf_mc["current_equity"],
+                        line_dash="dash",
+                        line_color="rgba(255,255,255,0.45)",
+                        annotation_text="Current Equity",
+                    )
+                    fig_mc_fan.update_layout(
+                        title=f"Correlated Portfolio Equity Fan ({pf_mc_horizon}d · {pf_mc['n_paths']:,} Paths)",
+                        xaxis_title="Trading Days Ahead",
+                        yaxis_title=f"Projected Equity ({pf_curr})",
+                        template="plotly_dark",
+                        height=390,
+                        margin=dict(l=20, r=20, t=48, b=85),
+                        legend=dict(orientation="h", yanchor="top", y=-0.24, x=0.5, xanchor="center"),
+                    )
+                    st.plotly_chart(fig_mc_fan, use_container_width=True)
+
+                with mc_ch2:
+                    ret_arr = pf_mc.get("terminal_returns_pct") or [0.0]
+                    fig_mc_hist = go.Figure()
+                    fig_mc_hist.add_trace(go.Histogram(
+                        x=[r for r in ret_arr if r >= 0],
+                        nbinsx=25,
+                        marker_color="rgba(16, 185, 129, 0.75)",
+                        name="Profit Paths",
+                    ))
+                    fig_mc_hist.add_trace(go.Histogram(
+                        x=[r for r in ret_arr if r < 0],
+                        nbinsx=25,
+                        marker_color="rgba(239, 68, 68, 0.75)",
+                        name="Loss Paths",
+                    ))
+                    fig_mc_hist.add_vline(
+                        x=pf_mc["var_95_pct"],
+                        line_dash="dash",
+                        line_color="#EF4444",
+                        annotation_text=f"VaR95 {pf_mc['var_95_pct']:+.1f}%",
+                        annotation_position="top left",
+                    )
+                    fig_mc_hist.add_vline(
+                        x=pf_mc["expected_return_pct"],
+                        line_dash="dot",
+                        line_color="#10B981",
+                        annotation_text=f"Mean {pf_mc['expected_return_pct']:+.1f}%",
+                        annotation_position="top right",
+                    )
+                    fig_mc_hist.update_layout(
+                        title=f"Terminal {pf_mc_horizon}d Return Distribution (%)",
+                        xaxis_title="Simulated Return (%)",
+                        yaxis_title="Path Count",
+                        barmode="overlay",
+                        template="plotly_dark",
+                        height=390,
+                        margin=dict(l=20, r=20, t=48, b=85),
+                        legend=dict(orientation="h", yanchor="top", y=-0.24, x=0.5, xanchor="center"),
+                    )
+                    st.plotly_chart(fig_mc_hist, use_container_width=True)
+
+        st.divider()
+        with st.expander(f"📜 Closed Trades & Realized Profit/Loss History ({len(pf_closed)} Trades)", expanded=len(pf_closed) > 0 and len(pf_open) == 0):
+            if not pf_closed:
+                st.caption("No closed trades recorded yet.")
+            else:
+                closed_rows = [
+                    {
+                        "Symbol": ct.get("contract_symbol") or ct.get("symbol", ""),
+                        "Asset Class": ct.get("asset_class", ""),
+                        "Side": ct.get("side", ""),
+                        "Qty": ct.get("quantity", 0),
+                        "Entry": f"{pf_curr}{float(ct.get('entry_price', 0.0)):,.2f}",
+                        "Exit": f"{pf_curr}{float(ct.get('exit_price', 0.0)):,.2f}",
+                        "Invested": f"{pf_curr}{float(ct.get('cost_basis', 0.0)):,.2f}",
+                        "Exit Slip/Fee": f"{pf_curr}{float(ct.get('exit_tca_friction_usd', 0.0) or 0.0):,.2f}",
+                        "Realized P&L ($)": f"{float(ct.get('realized_pnl', 0.0)):+,.2f}",
+                        "Return (%)": f"{float(ct.get('realized_pnl_pct', 0.0)):+.2f}%",
+                        "Reason": ct.get("close_reason", "MANUAL"),
+                        "Closed At": str(ct.get("closed_at", ""))[:19],
+                    }
+                    for ct in reversed(pf_closed)
+                ]
+                st.dataframe(pd.DataFrame(closed_rows), use_container_width=True, hide_index=True)
+
+        with st.expander(f"🏦 Brokerage Lifecycle, Borrow Fees & Corporate Actions Ledger ({len(pf_events)} Events)", expanded=False):
+            if not pf_events:
+                st.caption("No brokerage lifecycle events (dividends, splits, daily borrow accruals, bracket triggers, or margin liquidations) logged yet.")
+            else:
+                ev_rows = [
+                    {
+                        "Timestamp": str(ev.get("timestamp", ""))[:19],
+                        "Type": ev.get("event") or ev.get("event_type", ""),
+                        "Symbol": ev.get("symbol") or ev.get("position_id", ""),
+                        "Cash Impact": f"{pf_curr}{float(ev.get('amount_usd') if ev.get('amount_usd') is not None else (-float(ev.get('fee_usd', 0.0) or 0.0) if ev.get('fee_usd') else 0.0)):+,.2f}",
+                        "Detail": ev.get("detail", ""),
+                    }
+                    for ev in reversed(pf_events[-100:])
+                ]
+                st.dataframe(pd.DataFrame(ev_rows), use_container_width=True, hide_index=True)
 
 
 # --- MODULE 2: COVERAGE & SCREENING ---
@@ -3329,52 +3831,76 @@ elif "Intrinsic Valuation" in nav_choice:
             mc_w_sd = st.slider("WACC Std Dev (%)", 0.5, 4.0, 1.5, step=0.25, key="dcf_mc_wsd") / 100.0
 
         if not r_avail:
-            st.info("Rscript runtime not detected in this container (Python Monte Carlo / sensitivity heatmap in Tab 3 remains active).")
+            st.info("Rscript runtime not detected in this container — clicking Run executes the vectorized Python Monte Carlo engine.")
         if st.button("🧬 Run Stochastic Monte Carlo Valuation", key="btn_run_r_mc", use_container_width=True):
-            if r_avail and profile["fcf"] > 0 and profile["shares"] > 0:
+            mc_fcf = float(input_fcf if "input_fcf" in locals() and input_fcf > 0 else profile["fcf"])
+            mc_shares = float(input_shares if "input_shares" in locals() and input_shares > 0 else profile["shares"])
+            mc_debt = float(input_net_debt if "input_net_debt" in locals() else profile["net_debt"])
+            mc_payload = None
+            if r_avail and mc_fcf > 0 and mc_shares > 0:
                 with st.spinner(f"Executing {mc_sims:,} R 4.6.1 simulation paths for {custom_sym}..."):
-                    mc_res = r_bridge.run_monte_carlo_dcf(
-                        base_fcf=float(profile["fcf"]),
-                        growth_mean=float(slider_growth),
-                        growth_sd=float(mc_g_sd),
-                        wacc_mean=float(slider_wacc),
-                        wacc_sd=float(mc_w_sd),
-                        terminal_g=float(slider_t_growth),
-                        shares=float(profile["shares"]),
-                        net_debt=float(profile["net_debt"]),
-                        n_sims=int(mc_sims)
-                    )
-                if mc_res.get("status") == "SUCCESS":
-                    st.session_state[f"mc_res_{custom_sym}"] = mc_res
-                else:
-                    st.error(f"R Bridge error: {mc_res.get('error')}")
-            else:
-                # Vectorized numpy fallback when R is unavailable (e.g. Linux container)
+                    try:
+                        mc_res = r_bridge.run_monte_carlo_dcf(
+                            base_fcf=mc_fcf,
+                            shares_outstanding=mc_shares,
+                            net_debt=mc_debt,
+                            wacc_mean=float(slider_wacc),
+                            wacc_sd=float(mc_w_sd),
+                            growth_mean=float(slider_growth),
+                            growth_sd=float(mc_g_sd),
+                            terminal_g=float(slider_t_growth),
+                            n_sim=int(mc_sims),
+                        )
+                        q_map = mc_res.get("quantiles") or {}
+                        mc_payload = {
+                            "status": "SUCCESS",
+                            "engine": "R 4.6.1 Statistical Engine",
+                            "mean": float(mc_res.get("mean_fair_value") or 0.0),
+                            "median": float(mc_res.get("median_fair_value") or 0.0),
+                            "p05": float(q_map.get("5%") or 0.0),
+                            "p25": float(q_map.get("25%") or 0.0),
+                            "p75": float(q_map.get("75%") or 0.0),
+                            "p95": float(q_map.get("95%") or 0.0),
+                            "iterations": int(mc_res.get("iterations") or mc_sims),
+                        }
+                    except Exception as r_err:
+                        st.warning(f"R Bridge fallback to Python Monte Carlo: {r_err}")
+            if mc_payload is None:
+                # Vectorized numpy fallback when R is unavailable or FCF <= 0
                 rng_mc = np.random.default_rng(42)
-                g_draws = rng_mc.normal(slider_growth, mc_g_sd, int(mc_sims))
-                w_draws = np.clip(rng_mc.normal(slider_wacc, mc_w_sd, int(mc_sims)), slider_t_growth + 0.015, 0.25)
+                n_draws = min(int(mc_sims), 1000)
+                g_draws = rng_mc.normal(slider_growth, mc_g_sd, n_draws)
+                w_draws = np.clip(rng_mc.normal(slider_wacc, mc_w_sd, n_draws), slider_t_growth + 0.015, 0.25)
                 fvs = []
-                for gd, wd in zip(g_draws[:500], w_draws[:500]):
-                    r_d = dcf(profile["fcf"], [float(gd)] * 5, float(wd), slider_t_growth, profile["shares"], profile["net_debt"])
+                for gd, wd in zip(g_draws, w_draws):
+                    r_d = dcf(mc_fcf, [float(gd)] * 5, float(wd), slider_t_growth, max(mc_shares, 1.0), mc_debt)
                     fvs.append(float(r_d["result"]["fair_value_per_share"]))
                 arr_fv = np.array(fvs)
-                st.session_state[f"mc_res_{custom_sym}"] = {
+                mc_payload = {
                     "status": "SUCCESS",
                     "engine": "Python Numpy Fallback",
                     "mean": float(np.mean(arr_fv)),
                     "median": float(np.median(arr_fv)),
-                    "p10": float(np.percentile(arr_fv, 10)),
-                    "p90": float(np.percentile(arr_fv, 90)),
+                    "p05": float(np.percentile(arr_fv, 5)),
+                    "p25": float(np.percentile(arr_fv, 25)),
+                    "p75": float(np.percentile(arr_fv, 75)),
+                    "p95": float(np.percentile(arr_fv, 95)),
+                    "iterations": n_draws,
                     "prob_above_market": float(np.mean(arr_fv > curr_price) * 100.0) if curr_price > 0 else 0.0,
                 }
+            st.session_state[f"mc_res_{custom_sym}"] = mc_payload
 
         mc_out = st.session_state.get(f"mc_res_{custom_sym}")
         if mc_out:
             mc_k1, mc_k2, mc_k3, mc_k4 = st.columns(4)
             mc_k1.metric("Mean Fair Value", f"{currency_sym}{mc_out.get('mean', mc_out.get('mean_fair_value', 0)):,.2f}")
-            mc_k2.metric("10th Pct (Bear)", f"{currency_sym}{mc_out.get('p10', mc_out.get('p10_bear', 0)):,.2f}")
-            mc_k3.metric("90th Pct (Bull)", f"{currency_sym}{mc_out.get('p90', mc_out.get('p90_bull', 0)):,.2f}")
+            mc_k2.metric("5th Pct (Bear VaR)", f"{currency_sym}{mc_out.get('p05', mc_out.get('p10', 0)):,.2f}")
+            mc_k3.metric("95th Pct (Bull)", f"{currency_sym}{mc_out.get('p95', mc_out.get('p90', 0)):,.2f}")
             mc_k4.metric("Median Value", f"{currency_sym}{mc_out.get('median', mc_out.get('median_fair_value', 0)):,.2f}")
+            st.caption(
+                f"Engine: `{mc_out.get('engine', 'R 4.6.1')}` · Paths: `{mc_out.get('iterations', mc_sims):,}` · "
+                f"IQR (25th–75th Pct): `{currency_sym}{mc_out.get('p25', 0):,.2f}` – `{currency_sym}{mc_out.get('p75', 0):,.2f}`"
+            )
 
 
 # --- MODULE 5: AUTONOMOUS RESEARCH STUDIO ---
@@ -3451,6 +3977,7 @@ elif "Autonomous Research Studio" in nav_choice:
             studio_enable_ai = st.checkbox("🧠 Enable AI + ChromaDB RAG Synthesis", value=True, key="studio_enable_ai")
         with opt_c2:
             studio_strict_audit = st.checkbox("🛡️ Strict Provenance Audit", value=True, key="studio_strict_audit")
+        studio_enable_dr = st.checkbox("🔬 Also Run Deep Researcher Brief (Tavily Web Search — $0 Free)", value=False, key="studio_enable_dr")
 
     # Execution Button with Live Streaming Progress Box
     if st.button("🚀 Run Autonomous Committee Research", type="primary", use_container_width=True):
@@ -3467,6 +3994,19 @@ elif "Autonomous Research Studio" in nav_choice:
                     enable_rag=True,
                     progress_callback=on_progress
                 )
+                if studio_enable_dr:
+                    on_progress("🔬 Querying NVIDIA Deep Researcher (Tavily Web + MCP)...")
+                    from tools.deep_researcher_client import DeepResearcherClient
+                    _dr_cli = DeepResearcherClient()
+                    if _dr_cli.check_health().get("reachable"):
+                        _dr_res = _dr_cli.run_chat(
+                            f"Give a concise 4-bullet catalyst and valuation brief for {research_ticker} with sources."
+                        )
+                        st.session_state["studio_dr_brief"] = _dr_res
+                    else:
+                        st.session_state["studio_dr_brief"] = {"ok": False, "error": f"Deep Researcher offline at {_dr_cli.base_url}"}
+                else:
+                    st.session_state.pop("studio_dr_brief", None)
                 status_box.update(
                     label=f"✅ Research Committee Audit Complete for {research_ticker} (KB: {res_pipeline.get('kb_chunks_used', 0)} chunks | {res_pipeline.get('ai_model', 'deterministic')})!",
                     state="complete",
@@ -3479,6 +4019,14 @@ elif "Autonomous Research Studio" in nav_choice:
             except Exception as e:
                 status_box.update(label=f"❌ Committee Execution Halted: {str(e)}", state="error")
                 st.error(f"Error during autonomous research: {str(e)}")
+
+    if st.session_state.get("studio_dr_brief"):
+        _dr_b = st.session_state["studio_dr_brief"]
+        with st.expander("🔬 NVIDIA Deep Researcher Supplemental Brief (Tavily Web Search)", expanded=True):
+            if _dr_b.get("ok") and _dr_b.get("content"):
+                st.markdown(_escape_latex_dollars(_dr_b["content"]))
+            else:
+                st.info(f"Deep Researcher unavailable: {_dr_b.get('error', 'offline')}")
 
     # Check if a report was selected from Home dashboard via inspect button
     if "inspected_report_dir" in st.session_state and st.session_state["inspected_report_dir"]:
@@ -3639,6 +4187,33 @@ elif "Autonomous Research Studio" in nav_choice:
         except Exception as kb_err:
             st.warning(f"Knowledge Vault unavailable: {kb_err}")
 
+        with st.expander("📄 Visual Table & Financial Page OCR (NVIDIA Nemotron 3.5 Parse)", expanded=False):
+            st.caption("Upload a rendered financial statement page, 10-K table screenshot, or presentation slide (PNG/JPG) to extract structured tables and prose via `nvidia/nemotron-3.5-parse`.")
+            up_ocr = st.file_uploader("Upload Financial Page Image (PNG / JPG)", type=["png", "jpg", "jpeg"], key="kb_ocr_uploader")
+            if up_ocr is not None and st.button("🔍 Parse Uploaded Page (Nemotron 3.5 Parse)", key="btn_run_nemotron_parse", type="primary"):
+                with st.spinner("Extracting tables & structured layout via NVIDIA Nemotron 3.5 Parse..."):
+                    parse_client = NvidiaNimClient()
+                    p_res = parse_client.parse_document_page(
+                        image_bytes=up_ocr.getvalue(),
+                        filename=up_ocr.name,
+                        mime_type=up_ocr.type,
+                        ticker=st.session_state.get("active_ticker"),
+                    )
+                if p_res.get("ok"):
+                    st.session_state["kb_last_parsed_md"] = p_res["content"]
+                    st.success(f"✅ Parsed `{up_ocr.name}` in {p_res['latency_ms']:.0f}ms")
+                else:
+                    st.error(f"Parse error: {p_res.get('error', 'Unknown error')}")
+            if st.session_state.get("kb_last_parsed_md"):
+                st.download_button(
+                    "📥 Download Parsed Markdown",
+                    data=st.session_state["kb_last_parsed_md"],
+                    file_name="parsed_financial_page.md",
+                    mime="text/markdown",
+                    key="dl_nemotron_parsed_md",
+                )
+                st.markdown(_escape_latex_dollars(st.session_state["kb_last_parsed_md"]))
+
 
 # --- MODULE 6: FINANCIAL COPILOT ---
 elif "Financial Copilot" in nav_choice:
@@ -3666,7 +4241,31 @@ elif "Financial Copilot" in nav_choice:
     nim_probe_client = NvidiaNimClient()
     has_nim_key = nim_probe_client.is_configured()
     nim_pool_count = len(nim_probe_client.api_keys)
-    core_status_lbl = "GEMINI + TOOLS" if has_api_key else ("NVIDIA NIM + TOOLS" if has_nim_key else "DETERMINISTIC TOOLS")
+    from tools.vercel_gateway import VercelAiGatewayClient, FREE_VERCEL_MODELS
+    vg_probe_client = VercelAiGatewayClient()
+    has_vg_key = vg_probe_client.is_configured()
+    from tools.deep_researcher_client import DeepResearcherClient
+    dr_probe_client = DeepResearcherClient()
+
+    @st.cache_data(ttl=15, show_spinner=False)
+    def _cached_dr_probe(base_url: str):
+        _c = DeepResearcherClient(base_url=base_url)
+        _h = _c.check_health()
+        _fd = _c.get_financial_datasets_status() if _h.get("reachable") else {"status": "offline"}
+        return _h, _fd
+
+    dr_health, dr_fd_status = _cached_dr_probe(dr_probe_client.base_url)
+    dr_online = bool(dr_health.get("reachable"))
+    dr_fd_connected = dr_fd_status.get("status") == "connected"
+    core_status_lbl = (
+        "GEMINI + TOOLS" if has_api_key else (
+            "NVIDIA NIM + VERCEL FREE" if (has_nim_key and has_vg_key) else (
+                "NVIDIA NIM + TOOLS" if has_nim_key else (
+                    "VERCEL FREE + TOOLS" if has_vg_key else "DETERMINISTIC TOOLS"
+                )
+            )
+        )
+    )
 
     col_f1, col_f2, col_f3 = st.columns(3)
     with col_f1:
@@ -3689,11 +4288,12 @@ elif "Financial Copilot" in nav_choice:
             st.warning("🟡 Neither GEMINI_API_KEY nor NVIDIA_API_KEY is configured. Quantitative tools below work 100% offline.")
     with c_stat2:
         chosen_nim_model = st.selectbox("NVIDIA NIM Model", options=ACTIVE_MODELS, index=0, key="copilot_nim_model")
+        chosen_vg_model = st.selectbox("Vercel Gateway Free Model", options=FREE_VERCEL_MODELS, index=0, key="copilot_vg_model")
 
     if "gemini_custom_key" not in st.session_state:
         st.session_state["gemini_custom_key"] = env_api_key
 
-    with st.expander("🔐 Multi-Agent API Keys & Extra Token Pool (Gemini + NVIDIA NIM)", expanded=not (has_api_key or has_nim_key)):
+    with st.expander("🔐 Multi-Agent API Keys & Extra Token Pool (Gemini + NVIDIA NIM + Vercel AI Gateway)", expanded=not (has_api_key or has_nim_key or has_vg_key)):
         st.caption("Keys stored in local `.env` / `.streamlit/secrets.toml` (gitignored) or Streamlit Cloud Secrets load automatically on every visit—never committed to GitHub.")
         kp1, kp2 = st.columns(2)
         with kp1:
@@ -3711,6 +4311,13 @@ elif "Financial Copilot" in nav_choice:
                 help="Comma-separated `nvapi-...` keys rotated automatically on HTTP 429 rate limits for extra token capacity.",
                 key="ui_nvidia_pool_input",
             )
+            in_vg_key = st.text_input(
+                "Vercel AI Gateway Key (`AI_GATEWAY_API_KEY`)",
+                value=os.environ.get("AI_GATEWAY_API_KEY", ""),
+                type="password",
+                help="Powers Vercel AI Gateway free ($0) models via https://ai-gateway.vercel.sh/v1.",
+                key="ui_vg_key_input",
+            )
         with kp2:
             in_fred_key = st.text_input(
                 "FRED Macro API Key (`FRED_API_KEY`, optional)",
@@ -3724,6 +4331,34 @@ elif "Financial Copilot" in nav_choice:
                 type="password",
                 key="ui_finnhub_key_input",
             )
+            in_dr_url = st.text_input(
+                "NVIDIA Deep Researcher URL (`DEEP_RESEARCHER_SERVER_URL`, optional)",
+                value=os.environ.get("DEEP_RESEARCHER_SERVER_URL", dr_probe_client.base_url),
+                help="Local Deep Researcher API (default http://127.0.0.1:8000 via scripts/start_as_skill.ps1).",
+                key="ui_dr_url_input",
+            )
+
+        dr_badge = "🟢 Online (Tavily Free)" if dr_online else "⚪ Offline"
+        fd_badge = "🟢 Connected" if dr_fd_connected else "⚪ Optional Paid MCP (Skipped in $0 Free Mode)"
+        drc1, drc2 = st.columns([2, 1])
+        drc1.caption(f"🔬 **Deep Researcher (`{dr_probe_client.base_url}`):** {dr_badge} | **Financial Datasets:** {fd_badge}")
+        with drc2:
+            if dr_online and not dr_fd_connected:
+                if st.button("🔗 Connect Paid MCP (Optional)", key="btn_dr_connect_fd", use_container_width=True):
+                    _conn_res = dr_probe_client.connect_financial_datasets()
+                    if _conn_res.get("auth_url"):
+                        st.session_state["dr_fd_auth_url"] = _conn_res["auth_url"]
+                        st.session_state["dr_fd_auth_exp"] = _conn_res.get("expires_at", "")
+                    elif _conn_res.get("status") == "connected":
+                        _cached_dr_probe.clear()
+                        st.rerun()
+                    else:
+                        st.warning(f"OAuth start failed: {_conn_res.get('error', 'unknown')}")
+        if st.session_state.get("dr_fd_auth_url") and not dr_fd_connected:
+            st.info(
+                f"Complete OAuth2 sign-in in browser (expires `{st.session_state.get('dr_fd_auth_exp', '')}`), then click Refresh:",
+            )
+            st.link_button("🔑 Open Financial Datasets Sign-In", st.session_state["dr_fd_auth_url"], use_container_width=False)
 
         if custom_key and custom_key.strip():
             st.session_state["gemini_custom_key"] = custom_key.strip()
@@ -3737,12 +4372,19 @@ elif "Financial Copilot" in nav_choice:
                 st.session_state["_user_secret_NVIDIA_API_KEYS"] = ",".join(nv_list)
                 st.session_state["_user_secret_NVIDIA_API_KEY"] = nv_list[0]
                 nim_probe_client = NvidiaNimClient()
+        if in_vg_key and in_vg_key.strip():
+            os.environ["AI_GATEWAY_API_KEY"] = in_vg_key.strip()
+            st.session_state["_user_secret_AI_GATEWAY_API_KEY"] = in_vg_key.strip()
+            vg_probe_client = VercelAiGatewayClient(api_key=in_vg_key.strip(), default_model=chosen_vg_model)
         if in_fred_key and in_fred_key.strip():
             os.environ["FRED_API_KEY"] = in_fred_key.strip()
             st.session_state["_user_secret_FRED_API_KEY"] = in_fred_key.strip()
         if in_finnhub_key and in_finnhub_key.strip():
             os.environ["FINNHUB_API_KEY"] = in_finnhub_key.strip()
             st.session_state["_user_secret_FINNHUB_API_KEY"] = in_finnhub_key.strip()
+        if in_dr_url and in_dr_url.strip():
+            os.environ["DEEP_RESEARCHER_SERVER_URL"] = in_dr_url.strip()
+            st.session_state["_user_secret_DEEP_RESEARCHER_SERVER_URL"] = in_dr_url.strip()
 
         if st.button("💾 Save Keys Locally (.streamlit/secrets.toml + .env)", key="btn_save_local_secrets"):
             try:
@@ -3751,7 +4393,13 @@ elif "Financial Copilot" in nav_choice:
                 toml_path = os.path.join(sec_dir, "secrets.toml")
                 save_pairs = {
                     k: os.environ.get(k, "").strip()
-                    for k in ("NVIDIA_API_KEY", "NVIDIA_API_KEYS", "NVIDIA_MODEL", "ENABLE_NVIDIA_AGENTS", "GEMINI_API_KEY", "SEC_EDGAR_USER_AGENT", "FRED_API_KEY", "FINNHUB_API_KEY")
+                    for k in (
+                        "NVIDIA_API_KEY", "NVIDIA_API_KEYS", "NVIDIA_PARSE_API_KEY", "NVIDIA_MODEL", "ENABLE_NVIDIA_AGENTS",
+                        "GEMINI_API_KEY", "SEC_EDGAR_USER_AGENT", "FRED_API_KEY", "FINNHUB_API_KEY",
+                        "AI_GATEWAY_API_KEY", "VERCEL_AI_GATEWAY_BASE_URL", "VERCEL_FREE_MODEL",
+                        "DEEP_RESEARCHER_SERVER_URL",
+                        "X_AUTH_TOKEN", "X_CT0", "MARKETAUX_API_KEY", "SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY",
+                    )
                     if os.environ.get(k, "").strip()
                 }
                 lines_toml = [f'{k} = "{v}"' for k, v in save_pairs.items()]
@@ -3761,11 +4409,13 @@ elif "Financial Copilot" in nav_choice:
             except Exception as save_err:
                 st.info(f"Running in read-only cloud container ({save_err}). Paste keys once in Streamlit Cloud App Settings -> Secrets.")
 
-    ag_tab1, ag_tab2, ag_tab3, ag_tab4 = st.tabs([
+    ag_tab1, ag_tab2, ag_tab3, ag_tab4, ag_tab5, ag_tab6 = st.tabs([
         "💬 Conversational Copilot",
         "📊 Live Quotes & Volatility",
         "📑 Fundamental Health & Margins",
-        "💼 Portfolio & Allocation"
+        "💼 Portfolio & Allocation",
+        "📚 Quant Library Catalog",
+        "📊 ChartQA Vision Lab"
     ])
 
     with ag_tab1:
@@ -3814,6 +4464,11 @@ elif "Financial Copilot" in nav_choice:
                 "🧠 Cross-Examine with Multi-Model NVIDIA NIM Consensus (`NvidiaResearchAgent` across all 3 active models)",
                 value=False,
                 key="copilot_use_multi_consensus",
+            )
+            use_deep_researcher = st.checkbox(
+                "🔬 Enrich with NVIDIA Deep Researcher (Tavily Live Web Search — $0 Free)",
+                value=False,
+                key="copilot_use_deep_researcher",
             )
             submit_btn = st.form_submit_button("🚀 Submit Query", type="primary", use_container_width=True)
 
@@ -3914,6 +4569,22 @@ elif "Financial Copilot" in nav_choice:
                                         nim_synthesis = f"\n\n### ⚡ NVIDIA NIM Synthesis (`{chosen_nim_model}`)\n{nim_res['content']}"
                                 except Exception:
                                     pass
+                        if not nim_synthesis and vg_probe_client.is_configured():
+                            try:
+                                vg_res = vg_probe_client.chat_completion(
+                                    messages=[
+                                        {"role": "system", "content": "You are a disciplined equity research analyst. Rely strictly on the verified metrics provided below without inventing numbers."},
+                                        {"role": "user", "content": f"User query: {query_to_run}\n\nVerified Telemetry:\n{telemetry_md}"},
+                                    ],
+                                    model=chosen_vg_model,
+                                    max_tokens=1500,
+                                )
+                                if vg_res.get("ok") and vg_res.get("content"):
+                                    nim_synthesis = f"\n\n### 🌐 Vercel AI Gateway Free Synthesis (`{vg_res['model']}`)\n{vg_res['content']}"
+                                elif vg_res.get("billing_verification_required"):
+                                    nim_synthesis = "\n\n*Vercel AI Gateway Note: Free models (`$0`) are configured locally, but Vercel returned HTTP 403 requiring a verification credit card on file at vercel.com before servicing inference.*"
+                            except Exception:
+                                pass
 
                         agent_output = (
                             f"### ◈ Audited Quantitative Telemetry: `{query_to_run}`\n\n"
@@ -3921,6 +4592,30 @@ elif "Financial Copilot" in nav_choice:
                             f"{nim_synthesis}\n\n"
                             "*Data verified against deterministic market telemetry tools.*"
                         )
+
+                    if use_deep_researcher:
+                        dr_section = ""
+                        if not dr_online:
+                            dr_section = f"\n\n*NVIDIA Deep Researcher Note: Local backend offline at `{dr_probe_client.base_url}`.*"
+                        else:
+                            if dr_fd_connected:
+                                _sub = dr_probe_client.submit_async_job(
+                                    query_to_run,
+                                    agent_type="shallow_researcher",
+                                    enabled_sources=["web_search", "financial_datasets"],
+                                )
+                                if _sub.get("ok") and _sub.get("job_id"):
+                                    _polled = dr_probe_client.poll_job(_sub["job_id"], timeout_s=90.0)
+                                    if _polled.get("ok") and _polled.get("report"):
+                                        dr_section = f"\n\n### 🔬 NVIDIA Deep Researcher (Tavily + Financial Datasets MCP)\n{_polled['report']}"
+                            if not dr_section:
+                                _dr_chat = dr_probe_client.run_chat(query_to_run)
+                                if _dr_chat.get("ok") and _dr_chat.get("content"):
+                                    dr_section = f"\n\n### 🔬 NVIDIA Deep Researcher (Tavily Web Search)\n{_dr_chat['content']}"
+                                elif _dr_chat.get("error"):
+                                    dr_section = f"\n\n*Deep Researcher Error: {_dr_chat['error']}*"
+                        if dr_section:
+                            agent_output = (agent_output or "") + dr_section
 
                     st.session_state["copilot_last_agent_output"] = agent_output
 
@@ -4026,7 +4721,7 @@ elif "Financial Copilot" in nav_choice:
                         review_date=(datetime.datetime.now() + datetime.timedelta(days=30)).strftime("%Y-%m-%d"),
                     )
                     if ok_cp:
-                        st.success(f"Executed BUY {new_shares} {new_sym} @ ${px_exec:,.2f}!")
+                        st.success(msg_cp)
                         st.rerun()
                     else:
                         st.error(msg_cp)
@@ -4077,6 +4772,164 @@ elif "Financial Copilot" in nav_choice:
                     st.error(al_res["error"])
                 else:
                     st.dataframe(pd.DataFrame(al_res["allocations"]), use_container_width=True)
+
+    with ag_tab5:
+        st.subheader("📚 Awesome Quant Library Catalog (`wilsonfreitas/awesome-quant`)")
+        st.caption("Searchable index of open-source quantitative pricing, backtesting, factor modeling, calendar, and data libraries.")
+        from tools.awesome_quant_catalog import get_awesome_quant_summary, search_awesome_quant
+
+        @st.cache_data(ttl=600, show_spinner=False)
+        def _cached_aq_summary():
+            return get_awesome_quant_summary(allow_remote=True)
+
+        aq_sum = _cached_aq_summary()
+        if aq_sum.get("total_entries", 0) == 0:
+            st.warning("Awesome Quant catalog is currently unavailable offline.")
+        else:
+            aq_k1, aq_k2, aq_k3 = st.columns(3)
+            aq_k1.metric("Curated Libraries", f"{aq_sum['total_entries']:,}")
+            aq_k2.metric("Quant Categories", f"{len(aq_sum['categories'])}")
+            src_lbl = "Local Drive D Clone" if str(aq_sum.get("source", "")).startswith("local:") else "GitHub Live"
+            aq_k3.metric("Source", src_lbl)
+
+            aq_f1, aq_f2, aq_f3 = st.columns([2.2, 1.4, 1.0])
+            with aq_f1:
+                aq_query = st.text_input(
+                    "Search Packages / Topics",
+                    value="",
+                    placeholder="e.g. sabr, backtest, factor, yield curve, sec, options",
+                    key="aq_search_query",
+                )
+            with aq_f2:
+                aq_cat = st.selectbox(
+                    "Category",
+                    options=["All"] + aq_sum["categories"],
+                    index=0,
+                    key="aq_search_cat",
+                )
+            with aq_f3:
+                aq_lang = st.selectbox(
+                    "Language",
+                    options=["All"] + aq_sum["languages"],
+                    index=0,
+                    key="aq_search_lang",
+                )
+
+            aq_res = search_awesome_quant(
+                query=aq_query,
+                category=None if aq_cat == "All" else aq_cat,
+                language=None if aq_lang == "All" else aq_lang,
+                limit=60,
+                allow_remote=True,
+            )
+            st.caption(f"Showing **{aq_res['returned']}** matching library/resource entries (cap: 60).")
+            if aq_res["results"]:
+                aq_rows = [
+                    {
+                        "Name": r["name"],
+                        "Category": r["category"],
+                        "Language": r["language_label"],
+                        "Description": r["description"][:180],
+                        "Link": r["url"],
+                    }
+                    for r in aq_res["results"]
+                ]
+                st.dataframe(
+                    pd.DataFrame(aq_rows),
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={"Link": st.column_config.LinkColumn("URL", display_text="Open")},
+                )
+
+    with ag_tab6:
+        st.subheader("📊 ChartQA Multimodal Vision Lab (`HuggingFaceM4/ChartQA`)")
+        st.caption("Browse local ChartQA charts and benchmark Gemini 3.8 Flash ($0), Kimi K3.1 Pro, MiniMax M3.1 Flash, or Nemotron 3.5 Parse.")
+        from tools.chartqa_connector import (
+            VISION_PROVIDERS,
+            get_chartqa_status,
+            load_chartqa_example,
+            run_chartqa_inference,
+            search_chartqa_queries,
+        )
+
+        @st.cache_data(ttl=600, show_spinner=False)
+        def _cached_chartqa_status():
+            return get_chartqa_status()
+
+        cqa_stat = _cached_chartqa_status()
+        if not cqa_stat.get("available"):
+            st.info(
+                f"Local ChartQA dataset not mounted in this environment (`{cqa_stat.get('data_dir')}`). "
+                "Locally on Drive D it runs from `D:\\AI-Workspace\\Antigravity\\data\\ChartQA`."
+            )
+        else:
+            cqa_splits = cqa_stat.get("splits", {})
+            ck1, ck2, ck3, ck4 = st.columns(4)
+            ck1.metric("Total Charts", f"{cqa_stat.get('total_examples', 0):,}")
+            ck2.metric("Val Split", f"{cqa_splits.get('val', 0):,}")
+            ck3.metric("Test Split", f"{cqa_splits.get('test', 0):,}")
+            ck4.metric("Train Split", f"{cqa_splits.get('train', 0):,}")
+
+            cf1, cf2, cf3 = st.columns([1.0, 2.2, 1.4])
+            with cf1:
+                cqa_split = st.selectbox("Split", ["val", "test", "train"], index=0, key="cqa_split")
+            with cf2:
+                cqa_search = st.text_input("Filter Questions", value="", placeholder="e.g. revenue, highest, percent, bar", key="cqa_search")
+            with cf3:
+                cqa_provider = st.selectbox(
+                    "Vision Model",
+                    options=list(VISION_PROVIDERS.keys()),
+                    format_func=lambda k: VISION_PROVIDERS[k],
+                    index=0,
+                    key="cqa_provider",
+                )
+
+            max_idx = max(0, int(cqa_splits.get(cqa_split, 1)) - 1)
+            if cqa_search.strip():
+                cqa_hits = search_chartqa_queries(split=cqa_split, query_filter=cqa_search, limit=25)
+                if not cqa_hits:
+                    st.warning("No ChartQA questions matched that filter.")
+                    cqa_idx = None
+                else:
+                    hit_opts = [f"#{h['index']} ({h['origin']}) — {h['query'][:80]}" for h in cqa_hits]
+                    picked_hit = st.selectbox("Matching Questions", options=list(range(len(cqa_hits))), format_func=lambda i: hit_opts[i], key="cqa_picked_hit")
+                    cqa_idx = int(cqa_hits[picked_hit]["index"])
+            else:
+                cqa_idx = int(st.number_input("Chart Example Index", min_value=0, max_value=max_idx, value=0, step=1, key="cqa_idx_num"))
+
+            if cqa_idx is not None:
+                try:
+                    cqa_ex = load_chartqa_example(split=cqa_split, index=cqa_idx)
+                    cl, cr = st.columns([1.3, 1.2])
+                    with cl:
+                        if cqa_ex.get("image_bytes"):
+                            st.image(cqa_ex["image_bytes"], caption=f"ChartQA `{cqa_split}` #{cqa_idx} ({cqa_ex['origin']})", use_container_width=True)
+                    with cr:
+                        st.markdown(f"**Question:** {cqa_ex['query']}")
+                        st.caption(f"**Ground Truth Label(s):** `{', '.join(cqa_ex['labels'])}` | **Source:** `{cqa_ex['origin']}`")
+                        cqa_custom_q = st.text_input("Custom Prompt Override (optional)", value="", key="cqa_custom_q")
+                        if st.button("🤖 Analyze & Score Chart", key="btn_run_chartqa", type="primary", use_container_width=True):
+                            with st.spinner(f"Running {VISION_PROVIDERS[cqa_provider]}..."):
+                                cqa_out = run_chartqa_inference(
+                                    cqa_ex,
+                                    provider=cqa_provider,
+                                    custom_prompt=cqa_custom_q.strip() or None,
+                                )
+                                st.session_state["cqa_last_res"] = cqa_out
+                        last_cqa = st.session_state.get("cqa_last_res")
+                        if last_cqa:
+                            if not last_cqa.get("ok"):
+                                st.error(f"Inference error: {last_cqa.get('error', 'failed')}")
+                            else:
+                                sc = last_cqa.get("score", {})
+                                badge = f"✅ PASS ({sc.get('mode')})" if sc.get("passed") else f"❌ MISMATCH ({sc.get('mode')})"
+                                st.success(f"**Result:** {badge} | **Latency:** `{last_cqa.get('latency_ms', 0):.0f} ms`")
+                                st.markdown(f"**Model Answer:** `{last_cqa.get('answer', '')}`")
+                                if last_cqa.get("raw_response") and last_cqa.get("raw_response") != last_cqa.get("answer"):
+                                    with st.expander("Full Model Output", expanded=False):
+                                        st.markdown(_escape_latex_dollars(last_cqa["raw_response"]))
+                except Exception as cqa_err:
+                    st.error(f"ChartQA load error: {cqa_err}")
 
 
 # =============================================================================
@@ -5447,6 +6300,350 @@ elif "Investment Decision Journal" in nav_choice:
                 st.info(f"Bootstrap CI: {b_ci.get('reason', 'Requires at least 2 closed trades.')}")
     except Exception as e:
         st.info(f"Analytics engine ready: {str(e)}")
+
+
+# --- MODULE 10B: PUBLIC SENTIMENT & INVESTMENT CONVICTION AGENT ---
+elif "Sentiment & Conviction Agent" in nav_choice:
+    from agents.conviction_pipeline import (
+        ConvictionReport,
+        get_financial_vader,
+        run_conviction_pipeline,
+    )
+    from data.sentiment_ingest import get_sentiment_history
+    from reports.memo_builder import build_markdown_memo, build_pdf_memo
+
+    @st.cache_resource(show_spinner=False)
+    def _warm_sentiment_analyzer_resource():
+        return get_financial_vader()
+
+    @st.cache_data(ttl=1800, show_spinner=False)
+    def _cached_conviction_pipeline_json(
+        sym: str,
+        handles_tuple: tuple,
+        cache_buster: int,
+        bypass_sqlite: bool,
+    ) -> str:
+        rep = run_conviction_pipeline(
+            ticker=sym,
+            custom_handles=list(handles_tuple),
+            force_refresh=bypass_sqlite,
+        )
+        return rep.model_dump_json()
+
+    _warm_sentiment_analyzer_resource()
+
+    col_head, col_info = st.columns([4.2, 1.3])
+    with col_head:
+        st.markdown('<div class="header-style">Public Sentiment & Investment Conviction Agent</div>', unsafe_allow_html=True)
+        st.markdown(
+            '<div class="meridian-intro">100% free Dual-Lens X/Reddit/News ingestion + deterministic fundamental cross-check + adversarial Bull/Bear committee verdict & PDF memo export.</div>',
+            unsafe_allow_html=True,
+        )
+    with col_info:
+        render_tab_info_guide(
+            title="Public Sentiment & Conviction Agent",
+            purpose="Separating retail social hype from specialist institutional flow and testing narratives against audited quantitative fundamentals.",
+            capabilities=[
+                "Parallel free ingestion across X (Dual-Lens FinTwit + Retail), Reddit, Google News RSS, yfinance News, and optional Finnhub/Marketaux",
+                "Zero-RAM VADER + financial lexicon scoring with 6-hour SQLite cache and 7-day sentiment velocity tracking",
+                "Deterministic fundamental reality check via quant_compute.py (Python math only; zero LLM arithmetic)",
+                "Structured 4-stage Pydantic v2 conviction pipeline with Bull/Bear red-team debate and instant PDF/Markdown memo download",
+            ],
+            use_case="Run before sizing an equity thesis to uncover Smart-Money Accumulation vs. Crowded Retail Euphoria and generate an investment memo.",
+            methodology="Async parallel scraping -> VADER + lexicon scoring -> Pydantic v2 multi-agent LLM critique -> pure-Python fpdf2 memo.",
+        )
+
+    # Controls Bar
+    with st.container(border=True):
+        c_in1, c_in2, c_in3, c_in4 = st.columns([1.1, 2.0, 1.1, 1.2])
+        default_sc_sym = str(st.session_state.get("active_ticker", "NVDA") or "NVDA").upper()
+        with c_in1:
+            sc_ticker_raw = st.text_input(
+                "Target Ticker",
+                value=st.session_state.get("sc_ticker_val", default_sc_sym),
+                placeholder="e.g. NVDA, AAPL, MU",
+                key="sc_ticker_input",
+            )
+        with c_in2:
+            sc_handles_raw = st.text_input(
+                "Custom X Handles Override (Optional, comma-separated)",
+                value="",
+                placeholder="e.g. dylan522p, SemiAnalysis, MacroAlf",
+                key="sc_custom_handles",
+            )
+        with c_in3:
+            st.write("")
+            sc_force_refresh = st.toggle(
+                "Force Refresh (bypass 6h cache)",
+                value=False,
+                key="sc_force_refresh",
+            )
+        with c_in4:
+            st.write("")
+            sc_run_btn = st.button(
+                "🚀 Run Conviction Agent",
+                type="primary",
+                use_container_width=True,
+                key="sc_run_btn",
+            )
+
+    clean_sc_ticker = lookup_primary_ticker((sc_ticker_raw or "").strip()) or (sc_ticker_raw or "NVDA").strip().upper()
+    st.session_state["sc_ticker_val"] = clean_sc_ticker
+    parsed_custom_handles = tuple(
+        h.strip().lstrip("@") for h in (sc_handles_raw or "").split(",") if h.strip()
+    )
+
+    if sc_run_btn:
+        if sc_force_refresh:
+            st.session_state["sc_cache_buster"] = int(st.session_state.get("sc_cache_buster", 0)) + 1
+        cb_val = int(st.session_state.get("sc_cache_buster", 0))
+
+        with st.status(f"Running Public Sentiment & Conviction Pipeline for {clean_sc_ticker}...", expanded=True) as status_box:
+            st.write("⏳ Stage 1/4: Parallel ingestion (X Dual-Lens, Reddit, Google News RSS, yfinance News) + Deterministic Quant Compute...")
+            rep_obj = None
+            if sc_force_refresh:
+                def _step_cb(msg: str) -> None:
+                    st.write(f"🔄 {msg}")
+                rep_obj = run_conviction_pipeline(
+                    ticker=clean_sc_ticker,
+                    custom_handles=list(parsed_custom_handles),
+                    force_refresh=True,
+                    progress_callback=_step_cb,
+                )
+            else:
+                rep_json = _cached_conviction_pipeline_json(
+                    clean_sc_ticker,
+                    parsed_custom_handles,
+                    cb_val,
+                    False,
+                )
+                rep_obj = ConvictionReport.model_validate_json(rep_json)
+            st.write(f"✅ Scored {rep_obj.sentiment.post_volume} social/news signals and cross-checked {rep_obj.ticker} fundamentals.")
+            st.write(f"🧠 Investment Committee Verdict ({rep_obj.llm_model_used}): {rep_obj.verdict.stance} ({rep_obj.verdict.conviction_score}/100)")
+            status_box.update(
+                label=f"✅ Completed Conviction Analysis for {rep_obj.company_name} ({rep_obj.ticker})",
+                state="complete",
+                expanded=False,
+            )
+
+        st.session_state[f"conviction_report_{clean_sc_ticker}"] = rep_obj.model_dump_json()
+
+    saved_rep_json = st.session_state.get(f"conviction_report_{clean_sc_ticker}")
+    if not saved_rep_json:
+        # Show lightweight quick-start guidance + any prior SQLite historical snapshots if available
+        prior_hist = get_sentiment_history(clean_sc_ticker, limit=30)
+        st.info(
+            f"Click **🚀 Run Conviction Agent** above to fetch live multi-source sentiment, compute deterministic fundamentals, run the Red-Team debate, and build downloadable PDF & Markdown research memos for **{clean_sc_ticker}**."
+        )
+        if prior_hist:
+            st.caption(f"📈 Found {len(prior_hist)} previously recorded daily sentiment snapshots for {clean_sc_ticker} in `data/sentiment_cache.db`.")
+    else:
+        report = ConvictionReport.model_validate_json(saved_rep_json)
+        s = report.sentiment
+        f = report.fundamentals
+        v = report.verdict
+        d = report.debate
+
+        # Non-blocking warnings (e.g., X cookies missing / expired / rate limited)
+        for warn_msg in report.warnings:
+            st.warning(f"⚠️ {warn_msg}")
+
+        # Source status pills + cache info
+        status_chips = []
+        for st_src in report.source_statuses:
+            icon = "🟢" if st_src.ok else "🟡"
+            status_chips.append(f"{icon} **{st_src.source}**: {st_src.count}")
+        cache_tag = "SQLite 6h Cache Hit" if report.cache_hit else "Live Parallel Fetch"
+        st.caption(f"Feed Health ({cache_tag} · Model `{report.llm_model_used}`): " + " | ".join(status_chips))
+
+        # Top KPI Row
+        k1, k2, k3, k4, k5 = st.columns(5)
+        k1.metric("Conviction Score", f"{v.conviction_score} / 100", f"{v.stance}")
+        k2.metric("Stance", v.stance, f"{s.divergence_flag}")
+        k3.metric("Retail Sentiment", f"{s.retail_sentiment:+.1f}", f"{s.retail_count} retail signals")
+        k4.metric("Specialist Sentiment", f"{s.specialist_sentiment:+.1f}", f"{s.specialist_count} specialist/news")
+        k5.metric("7-Day Velocity", f"{s.sentiment_velocity_7d:+.1f} pts", f"{s.post_volume} total signals")
+
+        # Export Buttons Row (PDF & Markdown)
+        st.markdown("<div style='height:0.5rem;'></div>", unsafe_allow_html=True)
+        md_memo = build_markdown_memo(report)
+        pdf_bytes = build_pdf_memo(report)
+        dl1, dl2, dl3 = st.columns([1.2, 1.2, 2.6])
+        with dl1:
+            st.download_button(
+                "📄 Download PDF Investment Memo",
+                data=pdf_bytes,
+                file_name=f"{report.ticker}_conviction_memo_{report.generated_at[:10]}.pdf",
+                mime="application/pdf",
+                use_container_width=True,
+                key=f"dl_conv_pdf_{report.ticker}",
+            )
+        with dl2:
+            st.download_button(
+                "📝 Download Markdown Report",
+                data=md_memo,
+                file_name=f"{report.ticker}_conviction_memo_{report.generated_at[:10]}.md",
+                mime="text/markdown",
+                use_container_width=True,
+                key=f"dl_conv_md_{report.ticker}",
+            )
+        with dl3:
+            st.caption(f"Divergence Signal: **{s.divergence_flag}** · Dominant Narrative: {_escape_latex_dollars(report.catalysts.dominant_narrative)}")
+
+        # Charts Row: Dual-Lens Sentiment Bar + Historical Sentiment vs Price
+        ch_left, ch_right = st.columns(2)
+        with ch_left:
+            fig_sent = go.Figure()
+            fig_sent.add_trace(
+                go.Bar(
+                    x=["Retail Stream", "FinTwit / Wire Specialists", "Composite Overall"],
+                    y=[s.retail_sentiment, s.specialist_sentiment, s.overall_sentiment],
+                    marker_color=[
+                        "#38BDF8" if s.retail_sentiment >= 0 else "#F87171",
+                        "#10B981" if s.specialist_sentiment >= 0 else "#EF4444",
+                        "#A78BFA" if s.overall_sentiment >= 0 else "#FB7185",
+                    ],
+                    text=[f"{s.retail_sentiment:+.1f}", f"{s.specialist_sentiment:+.1f}", f"{s.overall_sentiment:+.1f}"],
+                    textposition="outside",
+                )
+            )
+            fig_sent.add_hline(y=0, line_dash="dash", line_color="#64748B")
+            fig_sent.update_layout(
+                title=f"Retail vs. Specialist Sentiment (-100 to +100) · {s.divergence_flag}",
+                yaxis=dict(range=[-110, 110], title="Sentiment Score"),
+                template="plotly_dark",
+                height=340,
+                margin=dict(l=20, r=20, t=45, b=20),
+            )
+            st.plotly_chart(fig_sent, use_container_width=True)
+
+        with ch_right:
+            hist_rows = report.history or []
+            if len(hist_rows) >= 2:
+                h_df = pd.DataFrame(hist_rows)
+                fig_hist = make_subplots(specs=[[{"secondary_y": True}]])
+                fig_hist.add_trace(
+                    go.Scatter(x=h_df["date"], y=h_df["retail_sentiment"], name="Retail Sentiment", line=dict(color="#38BDF8", width=2)),
+                    secondary_y=False,
+                )
+                fig_hist.add_trace(
+                    go.Scatter(x=h_df["date"], y=h_df["specialist_sentiment"], name="Specialist Sentiment", line=dict(color="#10B981", width=2.5)),
+                    secondary_y=False,
+                )
+                if h_df["price"].notna().any():
+                    fig_hist.add_trace(
+                        go.Scatter(x=h_df["date"], y=h_df["price"], name=f"{report.ticker} Price", line=dict(color="#F59E0B", width=2, dash="dot")),
+                        secondary_y=True,
+                    )
+                fig_hist.update_layout(
+                    title=f"Historical Sentiment vs. {report.ticker} Price",
+                    template="plotly_dark",
+                    height=340,
+                    margin=dict(l=20, r=20, t=45, b=20),
+                    legend=dict(orientation="h", yanchor="bottom", y=1.02),
+                )
+                fig_hist.update_yaxes(title_text="Sentiment Score", secondary_y=False)
+                fig_hist.update_yaxes(title_text="Price ($)", secondary_y=True)
+                st.plotly_chart(fig_hist, use_container_width=True)
+            else:
+                fig_gauge = go.Figure(
+                    go.Indicator(
+                        mode="gauge+number",
+                        value=v.conviction_score,
+                        title={"text": f"{report.ticker} Committee Conviction ({v.stance})"},
+                        gauge={
+                            "axis": {"range": [0, 100]},
+                            "bar": {"color": "#10B981" if v.conviction_score >= 60 else ("#F59E0B" if v.conviction_score >= 40 else "#EF4444")},
+                            "steps": [
+                                {"range": [0, 40], "color": "rgba(239, 68, 68, 0.2)"},
+                                {"range": [40, 70], "color": "rgba(245, 158, 11, 0.2)"},
+                                {"range": [70, 100], "color": "rgba(16, 185, 129, 0.2)"},
+                            ],
+                        },
+                    )
+                )
+                fig_gauge.update_layout(template="plotly_dark", height=340, margin=dict(l=20, r=20, t=50, b=20))
+                st.plotly_chart(fig_gauge, use_container_width=True)
+                st.caption("ℹ️ First snapshot logged to SQLite (`data/sentiment_cache.db`). Multi-day runs build the Historical Sentiment vs. Price curve automatically.")
+
+        # Executive Thesis & Invalidation Triggers
+        ex_c1, ex_c2 = st.columns([1.3, 1.0])
+        with ex_c1:
+            with st.container(border=True):
+                st.markdown("#### 🎯 Executive Investment Thesis")
+                for b in v.executive_thesis:
+                    st.markdown(f"- {_escape_latex_dollars(b)}")
+        with ex_c2:
+            with st.container(border=True):
+                st.markdown("#### 🚨 Concrete Invalidation Triggers")
+                for trig in v.invalidation_triggers:
+                    st.warning(_escape_latex_dollars(trig))
+
+        # Side-by-side Bull vs Bear Cards + Reality Check
+        st.markdown("#### ⚖️ Adversarial Bull vs. Bear Red-Team Debate")
+        st.info(f"**Narrative vs. Fundamentals Reality Check:** {_escape_latex_dollars(d.narrative_vs_fundamentals_gap)}")
+        b1, b2 = st.columns(2)
+        with b1:
+            with st.container(border=True):
+                st.markdown(f"##### 🐂 Bull Case ({v.bull_case.probability_pct}% Probability)")
+                for arg in v.bull_case.arguments:
+                    st.markdown(f"- {_escape_latex_dollars(arg)}")
+        with b2:
+            with st.container(border=True):
+                st.markdown(f"##### 🐻 Bear Case ({v.bear_case.probability_pct}% Probability)")
+                for arg in v.bear_case.arguments:
+                    st.markdown(f"- {_escape_latex_dollars(arg)}")
+
+        # Deterministic Fundamental Metrics Table
+        with st.expander(f"📊 Deterministic Fundamental Cross-Check ({f.ticker} — Computed via quant_compute.py)", expanded=True):
+            def _fstr(val, pre="", suf="", dec=2):
+                return f"{pre}{val:,.{dec}f}{suf}" if val is not None else "N/A"
+            q_df = pd.DataFrame(
+                [
+                    {"Metric": "Current Price", "Value": _fstr(f.current_price, pre="$"), "Valuation & Capital": "Market Cap", "Ratio Value": f.market_cap_fmt or "N/A"},
+                    {"Metric": "1M Return", "Value": _fstr(f.return_1m_pct, suf="%"), "Valuation & Capital": "Forward P/E", "Ratio Value": _fstr(f.forward_pe, suf="x")},
+                    {"Metric": "3M Return", "Value": _fstr(f.return_3m_pct, suf="%"), "Valuation & Capital": "Trailing P/E", "Ratio Value": _fstr(f.trailing_pe, suf="x")},
+                    {"Metric": "1Y Return", "Value": _fstr(f.return_1y_pct, suf="%"), "Valuation & Capital": "EV / EBITDA", "Ratio Value": _fstr(f.ev_to_ebitda, suf="x")},
+                    {"Metric": "52W Low / High", "Value": f"{_fstr(f.low_52w, pre='$')} / {_fstr(f.high_52w, pre='$')}", "Valuation & Capital": "Price / Sales", "Ratio Value": _fstr(f.price_to_sales, suf="x")},
+                    {"Metric": "YoY Revenue Growth", "Value": _fstr(f.yoy_revenue_growth_pct, suf="%"), "Valuation & Capital": "Debt / Equity", "Ratio Value": _fstr(f.debt_to_equity, suf="x")},
+                    {"Metric": "Operating / FCF Margin", "Value": f"{_fstr(f.operating_margin_pct, suf='%')} / {_fstr(f.fcf_margin_pct, suf='%')}", "Valuation & Capital": "Return on Equity (ROE)", "Ratio Value": _fstr(f.roe_pct, suf="%")},
+                ]
+            )
+            st.dataframe(q_df, use_container_width=True, hide_index=True)
+
+        # Narrative Catalyst Feed + Cited Posts
+        st.markdown("#### 📰 Narrative Catalyst Feed & Source Citations")
+        for cat in report.catalysts.catalysts:
+            badge_col = "🟢" if cat.sentiment_impact == "Bullish" else ("🔴" if cat.sentiment_impact == "Bearish" else "🟡")
+            with st.container(border=True):
+                st.markdown(f"{badge_col} **[{cat.category} · {cat.sentiment_impact}]** {_escape_latex_dollars(cat.headline)}")
+                st.caption(f"{_escape_latex_dollars(cat.summary)} — **Source:** `{cat.citation}`")
+
+        with st.expander("🔍 Top High-Engagement Bullish & Bearish Signals", expanded=False):
+            p_c1, p_c2 = st.columns(2)
+            with p_c1:
+                st.markdown("**Most Constructive Signals**")
+                for sp in s.top_bullish_posts:
+                    st.markdown(f"- `{sp.handle_or_outlet}` (`{sp.sentiment_score:+.1f}`): {_escape_latex_dollars(sp.text[:180])}")
+            with p_c2:
+                st.markdown("**Most Bearish / Risk Signals**")
+                for sp in s.top_bearish_posts:
+                    st.markdown(f"- `{sp.handle_or_outlet}` (`{sp.sentiment_score:+.1f}`): {_escape_latex_dollars(sp.text[:180])}")
+
+
+# --- MODULE 10C: WATCHLIST SCREENER & DIVERGENCE RANKER ---
+elif "Watchlist Screener" in nav_choice:
+    from views.watchlist_tab import render_watchlist_screener_tab
+    render_watchlist_screener_tab(
+        render_tab_info_guide=render_tab_info_guide,
+        escape_dollars_fn=_escape_latex_dollars,
+    )
+
+
+# --- MODULE 10D: SIGNAL BACKTESTING & ALPHA ATTRIBUTION ---
+elif "Backtesting & Attribution" in nav_choice:
+    from views.backtest_tab import render_backtesting_tab
+    render_backtesting_tab(render_tab_info_guide=render_tab_info_guide)
 
 
 # --- MODULE 11: REGULATORY FILINGS & ALERTS ---

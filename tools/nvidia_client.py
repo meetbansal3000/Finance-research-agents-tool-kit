@@ -31,12 +31,16 @@ except ImportError:
 from tools.ledger import ProvenanceLedger
 
 DEFAULT_NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
+DEFAULT_NVIDIA_PARSE_URL = "https://ai.api.nvidia.com/v1/retrieval/nvidia/nemotron-3.5-parse/parse"
 DEFAULT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b"
 
 ACTIVE_MODELS = [
     "nvidia/nemotron-3-ultra-550b-a55b",
     "nvidia/nemotron-3.5-lightning-30b-a3b",
     "poolside/laguna-xs-2.1",
+    "moonshotai/kimi-k3.1-pro",
+    "minimaxai/minimax-m3.1-flash",
+    "z-ai/glm-5.3-flash",
 ]
 
 # Legacy + active registry retained for backwards-compatible callers/tests
@@ -44,6 +48,9 @@ SUPPORTED_MODELS = [
     "nvidia/nemotron-3-ultra-550b-a55b",
     "nvidia/nemotron-3.5-lightning-30b-a3b",
     "poolside/laguna-xs-2.1",
+    "moonshotai/kimi-k3.1-pro",
+    "minimaxai/minimax-m3.1-flash",
+    "z-ai/glm-5.3-flash",
     "nvidia/llama-3.1-nemotron-70b-instruct",
     "meta/llama-3.1-70b-instruct",
     "mistralai/mixtral-8x22b-instruct-v0.1",
@@ -141,13 +148,14 @@ class NvidiaNimClient:
 
     def chat_completion(
         self,
-        messages: List[Dict[str, str]],
+        messages: List[Dict[str, Any]],
         model: Optional[str] = None,
         temperature: float = 0.2,
         top_p: float = 0.7,
         max_tokens: int = 4096,
         enable_thinking: Optional[bool] = None,
         reasoning_budget: Optional[int] = None,
+        reasoning_effort: Optional[str] = None,
         ledger: Optional[ProvenanceLedger] = None,
         ticker: Optional[str] = None,
         task_label: Optional[str] = None,
@@ -160,9 +168,16 @@ class NvidiaNimClient:
         Records every response to the ProvenanceLedger with source_tag='NVIDIA_NIM_INFERENCE'.
         """
         chosen_model = model or self.default_model
-        # Auto-enable bounded thinking for Nemotron thinking models only when not explicitly set
+        is_kimi = "kimi" in chosen_model.lower()
+        is_non_nemotron = any(tag in chosen_model.lower() for tag in ("minimax", "glm", "laguna", "mixtral", "llama-3.1-70b"))
+        # Auto-enable bounded thinking for Nemotron thinking models; use reasoning_effort for Kimi
         if enable_thinking is None:
             enable_thinking = ("nemotron" in chosen_model.lower() and "70b" not in chosen_model.lower())
+        if is_kimi:
+            enable_thinking = False
+            reasoning_effort = reasoning_effort or "low"
+        elif is_non_nemotron:
+            enable_thinking = False
         if enable_thinking and reasoning_budget is None:
             reasoning_budget = max(256, max_tokens // 2)
 
@@ -179,6 +194,7 @@ class NvidiaNimClient:
                     max_tokens=max_tokens,
                     enable_thinking=enable_thinking,
                     reasoning_budget=reasoning_budget,
+                    reasoning_effort=reasoning_effort,
                 )
                 content = (result.get("content") or "").strip()
                 reasoning_content = result.get("reasoning_content")
@@ -208,27 +224,29 @@ class NvidiaNimClient:
                 # If network or quota error persists across all keys, fail-safe to deterministic reasoning engine
                 latency_ms = (time.time() - start_time) * 1000.0
                 content = self._generate_deterministic_fallback(messages, chosen_model)
+                prompt_toks = sum(len(self._content_to_text(m.get("content", "")).split()) for m in messages)
                 usage = {
-                    "prompt_tokens": sum(len(m.get("content", "").split()) for m in messages),
+                    "prompt_tokens": prompt_toks,
                     "completion_tokens": len(content.split()),
-                    "total_tokens": sum(len(m.get("content", "").split()) for m in messages) + len(content.split()),
+                    "total_tokens": prompt_toks + len(content.split()),
                 }
                 offline_fallback = True
                 source_desc = f"NVIDIA NIM (Deterministic Fallback - {e.__class__.__name__})"
         else:
             latency_ms = (time.time() - start_time) * 1000.0
             content = self._generate_deterministic_fallback(messages, chosen_model)
+            prompt_toks = sum(len(self._content_to_text(m.get("content", "")).split()) for m in messages)
             usage = {
-                "prompt_tokens": sum(len(m.get("content", "").split()) for m in messages),
+                "prompt_tokens": prompt_toks,
                 "completion_tokens": len(content.split()),
-                "total_tokens": sum(len(m.get("content", "").split()) for m in messages) + len(content.split()),
+                "total_tokens": prompt_toks + len(content.split()),
             }
             offline_fallback = True
             source_desc = f"NVIDIA NIM (Deterministic Offline Fallback: {chosen_model})"
 
         ledger_id = None
         if ledger is not None:
-            prompt_preview = messages[-1].get("content", "")[:120] if messages else ""
+            prompt_preview = self._content_to_text(messages[-1].get("content", ""))[:120] if messages else ""
             ledger_id = ledger.record(
                 tool="nvidia.nim.chat_completion",
                 ticker=ticker,
@@ -261,13 +279,14 @@ class NvidiaNimClient:
 
     def _call_nvidia_api_with_failover(
         self,
-        messages: List[Dict[str, str]],
+        messages: List[Dict[str, Any]],
         model: str,
         temperature: float,
         top_p: float,
         max_tokens: int,
         enable_thinking: bool,
         reasoning_budget: Optional[int],
+        reasoning_effort: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Call NVIDIA NIM API with automatic key rotation upon rate-limit or authorization failures."""
         num_keys = max(1, len(self.api_keys))
@@ -285,6 +304,7 @@ class NvidiaNimClient:
                     max_tokens=max_tokens,
                     enable_thinking=enable_thinking,
                     reasoning_budget=reasoning_budget,
+                    reasoning_effort=reasoning_effort,
                 )
             except urllib.error.HTTPError as http_err:
                 status = http_err.code
@@ -321,13 +341,14 @@ class NvidiaNimClient:
     def _call_nvidia_api_single(
         self,
         api_key: str,
-        messages: List[Dict[str, str]],
+        messages: List[Dict[str, Any]],
         model: str,
         temperature: float,
         top_p: float,
         max_tokens: int,
         enable_thinking: bool,
         reasoning_budget: Optional[int],
+        reasoning_effort: Optional[str] = None,
     ) -> Dict[str, Any]:
         # Preferred path: Use official OpenAI SDK client
         try:
@@ -338,6 +359,8 @@ class NvidiaNimClient:
                 extra_body["chat_template_kwargs"] = {"enable_thinking": True}
                 if reasoning_budget:
                     extra_body["reasoning_budget"] = reasoning_budget
+            if reasoning_effort:
+                extra_body["reasoning_effort"] = reasoning_effort
 
             kwargs: Dict[str, Any] = {
                 "model": model,
@@ -383,6 +406,8 @@ class NvidiaNimClient:
             payload["chat_template_kwargs"] = {"enable_thinking": True}
             if reasoning_budget:
                 payload["reasoning_budget"] = reasoning_budget
+        if reasoning_effort:
+            payload["reasoning_effort"] = reasoning_effort
 
         data_bytes = json.dumps(payload).encode("utf-8")
         headers = {
@@ -410,6 +435,143 @@ class NvidiaNimClient:
                 "content": content,
                 "reasoning_content": reasoning_content,
                 "usage": usage,
+            }
+
+    def analyze_image_url(
+        self,
+        image_url: str,
+        prompt: str = "Analyze this financial chart or image in detail.",
+        model: str = "moonshotai/kimi-k3.1-pro",
+        reasoning_effort: str = "low",
+        max_tokens: int = 4096,
+        ledger: Optional[ProvenanceLedger] = None,
+        ticker: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Multimodal vision/chart analysis via moonshotai/kimi-k3.1-pro or compatible NIM VLM."""
+        messages: List[Dict[str, Any]] = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": image_url}},
+                ],
+            }
+        ]
+        return self.chat_completion(
+            messages=messages,
+            model=model,
+            max_tokens=max_tokens,
+            enable_thinking=False,
+            reasoning_effort=reasoning_effort,
+            ledger=ledger,
+            ticker=ticker,
+            task_label="multimodal_image_analysis",
+        )
+
+    @staticmethod
+    def clean_nemotron_parse_markup(raw_content: str) -> str:
+        """Strip Nemotron 3.5 Parse bounding/class tokens while preserving markdown/latex tables."""
+        if not raw_content:
+            return ""
+        cleaned = re.sub(r"<(?:x|y)_[0-9.]+>", "", raw_content)
+        cleaned = re.sub(r"<class_[^>]+>", "\n", cleaned)
+        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+        return cleaned.strip()
+
+    def parse_document_page(
+        self,
+        image_source: Optional[str] = None,
+        image_bytes: Optional[bytes] = None,
+        filename: str = "page.png",
+        mime_type: Optional[str] = None,
+        max_output_tokens: int = 1024,
+        ledger: Optional[ProvenanceLedger] = None,
+        ticker: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Parse a rendered financial document/table page (PNG or JPEG) via NVIDIA Nemotron 3.5 Parse.
+        Uses `NVIDIA_PARSE_API_KEY` if set, otherwise falls back through active NVIDIA NIM keys.
+        """
+        import requests
+
+        parse_key = (os.getenv("NVIDIA_PARSE_API_KEY") or "").strip() or self.api_key
+        if not parse_key or self.offline_mode:
+            return {
+                "ok": False,
+                "content": "",
+                "raw_content": "",
+                "error": "No NVIDIA_PARSE_API_KEY or NVIDIA_API_KEY configured.",
+                "latency_ms": 0.0,
+                "ledger_id": None,
+            }
+
+        start_time = time.time()
+        try:
+            raw_bytes = image_bytes
+            fname = filename
+            if raw_bytes is None and image_source:
+                src = str(image_source).strip()
+                if src.startswith(("http://", "https://")):
+                    r_img = requests.get(src, timeout=20)
+                    r_img.raise_for_status()
+                    raw_bytes = r_img.content
+                    fname = os.path.basename(src.split("?")[0]) or fname
+                else:
+                    with open(src, "rb") as fh:
+                        raw_bytes = fh.read()
+                    fname = os.path.basename(src) or fname
+
+            if not raw_bytes:
+                raise ValueError("No image bytes or valid image_source provided.")
+
+            ext = os.path.splitext(fname)[1].lower()
+            resolved_mime = mime_type or ("image/jpeg" if ext in (".jpg", ".jpeg") else "image/png")
+
+            headers = {
+                "Authorization": f"Bearer {parse_key}",
+                "Accept": "application/json",
+            }
+            files = {
+                "document": (fname, raw_bytes, resolved_mime),
+                "options": (None, json.dumps({"decoding": {"max_output_tokens": int(max_output_tokens)}}), "application/json"),
+            }
+            resp = requests.post(DEFAULT_NVIDIA_PARSE_URL, headers=headers, files=files, timeout=max(30, int(self.timeout)))
+            resp.raise_for_status()
+            data = resp.json()
+            raw_content = str(data.get("content") or "")
+            clean_content = self.clean_nemotron_parse_markup(raw_content)
+            latency_ms = (time.time() - start_time) * 1000.0
+
+            ledger_id = None
+            if ledger is not None:
+                ledger_id = ledger.record(
+                    tool="nvidia.nemotron_35_parse",
+                    ticker=ticker,
+                    inputs={"filename": fname, "mime_type": resolved_mime, "max_output_tokens": max_output_tokens},
+                    output=clean_content[:240],
+                    raw_value=clean_content,
+                    source="NVIDIA Nemotron 3.5 Parse",
+                    source_tag="NVIDIA_NIM_INFERENCE",
+                    notes=f"Latency: {latency_ms:.1f}ms",
+                )
+
+            return {
+                "ok": True,
+                "content": clean_content,
+                "raw_content": raw_content,
+                "usage": data.get("usage", {}),
+                "finish_reason": data.get("finish_reason"),
+                "latency_ms": latency_ms,
+                "ledger_id": ledger_id,
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "content": "",
+                "raw_content": "",
+                "error": str(exc)[:240],
+                "latency_ms": (time.time() - start_time) * 1000.0,
+                "ledger_id": None,
             }
 
     def stream_completion(
@@ -455,9 +617,22 @@ class NvidiaNimClient:
             content = delta.content
             yield reasoning, content
 
+    @staticmethod
+    def _content_to_text(content: Any) -> str:
+        """Flatten string or multimodal list message content safely to text."""
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = []
+            for item in content:
+                if isinstance(item, dict) and item.get("type") == "text":
+                    parts.append(str(item.get("text", "")))
+            return " ".join(parts)
+        return str(content or "")
+
     def _generate_deterministic_fallback(
         self,
-        messages: List[Dict[str, str]],
+        messages: List[Dict[str, Any]],
         model: str,
     ) -> str:
         """
@@ -467,10 +642,11 @@ class NvidiaNimClient:
         user_msg = ""
         system_msg = ""
         for m in messages:
+            txt = self._content_to_text(m.get("content", ""))
             if m.get("role") == "user":
-                user_msg += " " + m.get("content", "")
+                user_msg += " " + txt
             elif m.get("role") == "system":
-                system_msg += " " + m.get("content", "")
+                system_msg += " " + txt
 
         user_lower = user_msg.lower()
 

@@ -1,0 +1,452 @@
+"""
+tools/ai_portfolio_committee.py
+Asynchronous Multi-Agent Portfolio Committee & Risk Gatekeeper.
+
+Connects the existing specialized AI agents into the Auto-Pilot workflow without
+adding latency to the sub-second Fast Risk Tick:
+1. CrossAssetRiskOfficer: Real-time Parametric VaR (95%/99%), CVaR, and portfolio Red Flags.
+2. OptionsGreekStrategist: Live Delta, Gamma, daily Theta burn, and Gamma/Theta cliff flags.
+3. Fast AI Tactical Reviewer (Vercel AI Gateway Nemotron-3.5-Lightning -> NVIDIA NIM fallback):
+   Evaluates flagged open positions and top APPROVED buy candidates in a background thread
+   with a persistent TTL cache (journal/ai_committee_cache.json), optionally vetoing risky entries.
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import threading
+import time
+from typing import Any, Dict, List, Optional
+
+from agents.cross_asset_risk_officer import CrossAssetRiskOfficer
+from agents.options_greek_agent import OptionsGreekStrategist
+from tools.ledger import ProvenanceLedger
+
+PROJECT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+DEFAULT_AI_CACHE_PATH = os.path.join(PROJECT_DIR, "journal", "ai_committee_cache.json")
+
+_AI_BG_LOCK = threading.Lock()
+_AI_BG_RUNNING = False
+
+
+def _atomic_write_json(path: str, payload: Any) -> None:
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, default=str)
+    os.replace(tmp_path, path)
+
+
+def load_ai_committee_cache(cache_path: str = DEFAULT_AI_CACHE_PATH) -> Dict[str, Any]:
+    if os.path.isfile(cache_path):
+        try:
+            with open(cache_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+    return {"updated_ts": 0.0, "position_verdicts": {}, "candidate_verdicts": {}}
+
+
+def save_ai_committee_cache(data: Dict[str, Any], cache_path: str = DEFAULT_AI_CACHE_PATH) -> None:
+    _atomic_write_json(cache_path, data)
+
+
+class AIPortfolioCommittee:
+    """
+    Coordinates deterministic quant agents (CrossAssetRiskOfficer + OptionsGreekStrategist)
+    and fast LLM tactical reasoning (Vercel AI Gateway + NVIDIA NIM) with non-blocking caching.
+    """
+
+    def __init__(
+        self,
+        cache_path: str = DEFAULT_AI_CACHE_PATH,
+        ttl_seconds: float = 300.0,
+    ):
+        self.cache_path = cache_path
+        self.ttl_seconds = float(ttl_seconds)
+        self.ledger = ProvenanceLedger(run_id="ai_portfolio_committee")
+        self.risk_officer = CrossAssetRiskOfficer(ledger=self.ledger)
+        self.options_strategist = OptionsGreekStrategist(ledger=self.ledger)
+
+    def evaluate_quant_agents(
+        self,
+        portfolio_state: Dict[str, Any],
+        spot_prices: Optional[Dict[str, float]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Run CrossAssetRiskOfficer (VaR/CVaR) and OptionsGreekStrategist (Greeks/Theta)
+        deterministically in <10ms on the live portfolio book.
+        """
+        t0 = time.perf_counter()
+        positions = list(portfolio_state.get("positions", []))
+        total_equity = float(portfolio_state.get("total_equity", 0.0) or 0.0)
+        spots = spot_prices or {}
+
+        allocs_usd: Dict[str, float] = {}
+        for pos in positions:
+            ac = str(pos.get("asset_class") or "Equities")
+            val = abs(float(pos.get("market_value", pos.get("cost_basis", 0.0)) or 0.0))
+            if val > 0:
+                allocs_usd[ac] = allocs_usd.get(ac, 0.0) + val
+
+        if total_equity > 0 and allocs_usd:
+            raw_var = self.risk_officer.evaluate_portfolio_var(
+                portfolio_value_usd=total_equity,
+                allocations_usd=allocs_usd,
+                horizon_days=1,
+            )
+            vm = raw_var.get("var_metrics") or {}
+            var_report = {
+                "var_95_dollar": float(vm.get("var_95_dollar", 0.0) or 0.0),
+                "var_95_pct": float(vm.get("var_95_pct", 0.0) or 0.0),
+                "var_99_dollar": float(vm.get("var_99_dollar", 0.0) or 0.0),
+                "var_99_pct": float(vm.get("var_99_pct", 0.0) or 0.0),
+                "cvar_99_dollar": float(vm.get("cvar_99_dollar", 0.0) or 0.0),
+                "red_flags": list(raw_var.get("red_flags") or []),
+            }
+        else:
+            var_report = {
+                "var_95_dollar": 0.0,
+                "var_95_pct": 0.0,
+                "var_99_dollar": 0.0,
+                "var_99_pct": 0.0,
+                "cvar_99_dollar": 0.0,
+                "red_flags": [],
+            }
+
+        # Analyze all open options with OptionsGreekStrategist
+        options_analyses: List[Dict[str, Any]] = []
+        net_delta_dollars = 0.0
+        total_theta_daily = 0.0
+        options_flags: List[Dict[str, Any]] = []
+
+        for pos in positions:
+            if str(pos.get("asset_class")) != "Options":
+                continue
+            opt_meta = pos.get("option_meta") or {}
+            underlying = str(opt_meta.get("underlying") or pos.get("symbol") or "").strip().upper()
+            expiry = str(opt_meta.get("expiration") or "").strip()
+            opt_type = str(opt_meta.get("option_type") or "").strip().lower()
+            strike = opt_meta.get("strike")
+            if not (underlying and expiry and strike and opt_type in ("call", "put")):
+                continue
+
+            spot_u = float(spots.get(underlying) or 0.0)
+            if spot_u <= 0:
+                # Approximate spot from strike when spot wasn't passed
+                spot_u = float(strike)
+            try:
+                exp_dt = datetime.date.fromisoformat(expiry)
+                rem_days = max(1, (exp_dt - datetime.date.today()).days)
+            except Exception:
+                rem_days = 30
+
+            vol_u = float(opt_meta.get("volatility") or 0.35)
+            rf_u = float(opt_meta.get("risk_free_rate") or 0.045)
+            qty = float(pos.get("quantity", 1.0) or 1.0)
+            mult = float(pos.get("multiplier", 100.0) or 100.0)
+            side_sign = 1.0 if str(pos.get("side") or "BUY").upper() == "BUY" else -1.0
+            mkt_prem = float(pos.get("current_price") or 0.0) or None
+
+            try:
+                an = self.options_strategist.analyze_contract(
+                    underlying_ticker=underlying,
+                    spot_price=spot_u,
+                    strike_price=float(strike),
+                    time_to_expiry_years=rem_days / 365.0,
+                    volatility=vol_u,
+                    risk_free_rate=rf_u,
+                    option_type=opt_type,
+                    market_premium=mkt_prem,
+                )
+                greeks = an["greeks"]
+                pos_theta = float(greeks.get("theta_daily", 0.0)) * qty * mult * side_sign
+                pos_delta_dlr = float(greeks.get("delta", 0.0)) * qty * mult * spot_u * side_sign
+                total_theta_daily += pos_theta
+                net_delta_dollars += pos_delta_dlr
+
+                for rf in an.get("red_flags", []):
+                    options_flags.append({
+                        "symbol": pos.get("contract_symbol") or underlying,
+                        "position_id": pos.get("position_id"),
+                        **rf,
+                    })
+                options_analyses.append({
+                    "position_id": pos.get("position_id"),
+                    "contract": pos.get("contract_symbol") or an["contract"],
+                    "dte": rem_days,
+                    "delta": greeks.get("delta"),
+                    "gamma": greeks.get("gamma"),
+                    "theta_daily_usd": round(pos_theta, 2),
+                    "iv_pct": round(float(an.get("implied_volatility", vol_u)) * 100.0, 1),
+                    "red_flags": an.get("red_flags", []),
+                })
+            except Exception:
+                continue
+
+        return {
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "var_report": var_report,
+            "options_summary": {
+                "count": len(options_analyses),
+                "total_theta_daily_usd": round(total_theta_daily, 2),
+                "net_delta_exposure_usd": round(net_delta_dollars, 2),
+                "contracts": options_analyses,
+                "red_flags": options_flags,
+            },
+        }
+
+    def _call_fast_llm_json(self, system_prompt: str, user_prompt: str) -> Dict[str, Any]:
+        """
+        Query NVIDIA NIM's ultra-fast nvidia/nemotron-3.5-lightning-30b-a3b with
+        enable_thinking=False (~0.4-1.5s structured JSON) using the 10-key rotation pool,
+        with Vercel AI Gateway fallback.
+        """
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+
+        # 1. NVIDIA NIM Client (10-key pool, explicit enable_thinking=False for <1.5s JSON)
+        try:
+            from openai import OpenAI
+            from tools.nvidia_client import NvidiaNimClient
+
+            fast_model = "nvidia/nemotron-3.5-lightning-30b-a3b"
+            nv = NvidiaNimClient(default_model=fast_model, timeout=12, max_retries=2)
+            if nv.is_configured():
+                attempts = min(3, max(1, len(nv.api_keys)))
+                for _ in range(attempts):
+                    try:
+                        client = OpenAI(base_url=nv.base_url, api_key=nv.api_key, timeout=12.0)
+                        comp = client.chat.completions.create(
+                            model=fast_model,
+                            messages=messages,
+                            temperature=0.1,
+                            max_tokens=1100,
+                            stream=False,
+                            extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+                        )
+                        txt = str((comp.choices[0].message.content if comp.choices else "") or "").strip()
+                        parsed = self._extract_json_block(txt)
+                        if parsed:
+                            self.ledger.record(
+                                tool="AIPortfolioCommittee.nim_lightning",
+                                inputs={"model": fast_model},
+                                output={"portfolio_stance": parsed.get("portfolio_stance")},
+                                source="NVIDIA NIM Lightning 30B",
+                                notes="Fast multi-agent portfolio committee verdict",
+                            )
+                            parsed["_model"] = fast_model
+                            parsed["_provider"] = "NVIDIA NIM"
+                            return parsed
+                    except Exception:
+                        if len(nv.api_keys) > 1:
+                            nv.rotate_key()
+                        continue
+        except Exception:
+            pass
+
+        # 2. Vercel AI Gateway fallback
+        try:
+            from tools.vercel_gateway import VercelAiGatewayClient
+            vg = VercelAiGatewayClient(timeout=8.0)
+            if vg.is_configured():
+                resp = vg.chat_completion(
+                    messages=messages,
+                    temperature=0.1,
+                    max_tokens=900,
+                    ledger=self.ledger,
+                    task_label="AI Portfolio Committee Review",
+                )
+                txt = str(resp.get("content") or "").strip()
+                if txt:
+                    parsed = self._extract_json_block(txt)
+                    if parsed:
+                        parsed["_model"] = resp.get("model", "vercel-gateway")
+                        parsed["_provider"] = "Vercel AI Gateway"
+                        return parsed
+        except Exception:
+            pass
+
+        return {}
+
+    @staticmethod
+    def _extract_json_block(text: str) -> Optional[Dict[str, Any]]:
+        clean = (text or "").strip()
+        if "```json" in clean:
+            clean = clean.split("```json", 1)[1].split("```", 1)[0].strip()
+        elif "```" in clean:
+            clean = clean.split("```", 1)[1].split("```", 1)[0].strip()
+        start = clean.find("{")
+        end = clean.rfind("}")
+        if start != -1 and end > start:
+            try:
+                obj = json.loads(clean[start:end + 1])
+                if isinstance(obj, dict):
+                    return obj
+            except Exception:
+                pass
+        return None
+
+    def run_llm_committee_review(
+        self,
+        evaluations: List[Dict[str, Any]],
+        opportunities: List[Dict[str, Any]],
+        quant_summary: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """
+        Ask the fast AI Committee to review:
+        - Open positions (especially RISK_WARNING / PROFIT_RUNNING / top movers)
+        - Top APPROVED candidate buys (confirm or veto)
+        Persists result to journal/ai_committee_cache.json.
+        """
+        t0 = time.perf_counter()
+        focus_positions = sorted(
+            evaluations,
+            key=lambda x: (
+                2 if x.get("should_close") else (1 if x.get("trigger_type") == "RISK_WARNING" else 0),
+                abs(float(x.get("unrealized_pnl_pct", 0.0))),
+            ),
+            reverse=True,
+        )[:8]
+        focus_candidates = [
+            op for op in opportunities
+            if not op.get("already_open")
+            and (
+                op.get("committee_verdict") == "APPROVED"
+                or str(op.get("mc_verdict") or "") in ("MC_STRONG_BUY", "MC_BUY", "MC_STRONG_SHORT", "MC_SELL_SHORT")
+            )
+        ][:5]
+
+        pos_brief = [
+            {
+                "symbol": e.get("symbol"),
+                "side": e.get("side"),
+                "asset_class": e.get("asset_class"),
+                "pnl_pct": e.get("unrealized_pnl_pct"),
+                "peak_pct": e.get("peak_pnl_pct"),
+                "rsi14": e.get("rsi14"),
+                "trend": e.get("trend"),
+                "momentum": e.get("momentum_score"),
+                "signal": e.get("trigger_type"),
+            }
+            for e in focus_positions
+        ]
+        cand_brief = [
+            {
+                "ticker": c.get("ticker"),
+                "spot": c.get("spot_price"),
+                "pop_cf_pct": c.get("pop_cf_pct"),
+                "expected_pnl_usd": c.get("expected_pnl_usd"),
+                "cf_var_99_pct": c.get("cf_var_99_pct"),
+                "rsi14": c.get("rsi14"),
+                "trend": c.get("trend"),
+                "momentum": c.get("momentum_score"),
+            }
+            for c in focus_candidates
+        ]
+
+        var_rep = quant_summary.get("var_report", {})
+        sys_prompt = (
+            "You are an institutional multi-agent portfolio risk & trading committee. "
+            "Respond strictly in valid JSON with keys: "
+            "'portfolio_stance' (RISK_ON|NEUTRAL|DEFENSIVE), "
+            "'summary' (1-2 concise sentences), "
+            "'positions' (dict mapping symbol -> {'action': 'HOLD'|'TIGHTEN_STOP'|'TAKE_PROFIT'|'CUT_LOSS', 'confidence': 0-100, 'reason': short string}), "
+            "'candidates' (dict mapping ticker -> {'verdict': 'BUY_CONFIRMED'|'CAUTION'|'VETO', 'confidence': 0-100, 'reason': short string})."
+        )
+        user_prompt = json.dumps({
+            "portfolio_var_99_pct": var_rep.get("var_99_pct"),
+            "portfolio_cvar_99_usd": var_rep.get("cvar_99_dollar"),
+            "options_theta_daily_usd": quant_summary.get("options_summary", {}).get("total_theta_daily_usd"),
+            "open_positions": pos_brief,
+            "approved_candidates": cand_brief,
+        })
+
+        llm_out = self._call_fast_llm_json(sys_prompt, user_prompt)
+
+        # Deterministic quant fallback if LLM endpoints are offline/rate-limited
+        if not llm_out:
+            pos_map: Dict[str, Any] = {}
+            for p in pos_brief:
+                sig = p["signal"]
+                if sig in ("STOP_LOSS", "CHART_BREAKDOWN", "RISK_WARNING"):
+                    act, conf = "TIGHTEN_STOP", 78
+                elif sig in ("TAKE_PROFIT", "TRAILING_LOCK", "OVERBOUGHT_LOCK", "PROFIT_RUNNING"):
+                    act, conf = "TAKE_PROFIT" if sig != "PROFIT_RUNNING" else "HOLD", 80
+                else:
+                    act, conf = "HOLD", 70
+                pos_map[p["symbol"]] = {
+                    "action": act,
+                    "confidence": conf,
+                    "reason": f"Quant fallback: {p['trend']} (RSI14={p['rsi14']}, PnL={p['pnl_pct']}%)",
+                }
+            cand_map: Dict[str, Any] = {}
+            for c in cand_brief:
+                verdict = "BUY_CONFIRMED" if float(c["momentum"]) >= 55 and float(c["rsi14"]) < 75 else "CAUTION"
+                cand_map[c["ticker"]] = {
+                    "verdict": verdict,
+                    "confidence": int(min(90, max(50, c["pop_cf_pct"]))),
+                    "reason": f"Quant fallback: POP_CF={c['pop_cf_pct']}%, EV=${c['expected_pnl_usd']:,.0f}, Trend={c['trend']}",
+                }
+            llm_out = {
+                "portfolio_stance": "DEFENSIVE" if float(var_rep.get("var_99_pct") or 0.0) > 3.5 else "NEUTRAL",
+                "summary": "Deterministic Risk Officer & Technical Committee synthesis (LLM endpoint offline/skipped).",
+                "positions": pos_map,
+                "candidates": cand_map,
+                "_model": "deterministic-committee",
+                "_provider": "Local Quant Agents",
+            }
+
+        payload = {
+            "updated_ts": time.time(),
+            "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "provider": llm_out.get("_provider", "AI Committee"),
+            "model": llm_out.get("_model", "unknown"),
+            "portfolio_stance": llm_out.get("portfolio_stance", "NEUTRAL"),
+            "summary": llm_out.get("summary", ""),
+            "position_verdicts": llm_out.get("positions", {}),
+            "candidate_verdicts": llm_out.get("candidates", {}),
+        }
+        save_ai_committee_cache(payload, self.cache_path)
+        return payload
+
+    def trigger_async_review_if_stale(
+        self,
+        evaluations: List[Dict[str, Any]],
+        opportunities: List[Dict[str, Any]],
+        quant_summary: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """
+        Return cached AI Committee verdicts immediately (0ms). If cache is older than
+        ttl_seconds, launch a non-blocking background thread to refresh it.
+        """
+        global _AI_BG_RUNNING
+        cached = load_ai_committee_cache(self.cache_path)
+        age = time.time() - float(cached.get("updated_ts", 0.0) or 0.0)
+        if age >= self.ttl_seconds:
+            with _AI_BG_LOCK:
+                if not _AI_BG_RUNNING:
+                    _AI_BG_RUNNING = True
+
+                    def _worker():
+                        global _AI_BG_RUNNING
+                        try:
+                            self.run_llm_committee_review(evaluations, opportunities, quant_summary)
+                        except Exception:
+                            pass
+                        finally:
+                            with _AI_BG_LOCK:
+                                _AI_BG_RUNNING = False
+
+                    t = threading.Thread(target=_worker, daemon=True, name="ai-committee-bg")
+                    t.start()
+        return cached

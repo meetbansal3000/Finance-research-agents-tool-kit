@@ -307,3 +307,87 @@ def test_nvidia_openai_client_factory():
     assert "integrate.api.nvidia.com" in str(openai_client.base_url)
 
 
+def test_nvidia_kimi_k31_pro_and_multimodal_offline_fallback():
+    """Verify moonshotai/kimi-k3.1-pro & minimaxai/minimax-m3.1-flash registry and multimodal fallback."""
+    client = NvidiaNimClient(api_key="", offline_mode=True)
+    active = client.get_active_models()
+    assert "moonshotai/kimi-k3.1-pro" in active
+    assert "minimaxai/minimax-m3.1-flash" in active
+    assert "z-ai/glm-5.3-flash" in active
+
+    glm_res = client.chat_completion(
+        messages=[{"role": "user", "content": "Which number is larger, 9.11 or 9.8?"}],
+        model="z-ai/glm-5.3-flash",
+    )
+    assert glm_res["offline_fallback"] is True
+    assert "9.8" in glm_res["content"]
+
+    res = client.analyze_image_url(
+        image_url="https://example.com/chart.png",
+        prompt="Analyze this NVDA chart valuation trend.",
+        model="moonshotai/kimi-k3.1-pro",
+        reasoning_effort="low",
+    )
+    assert res["offline_fallback"] is True
+    assert res["model"] == "moonshotai/kimi-k3.1-pro"
+    assert res["usage"]["prompt_tokens"] > 0
+
+    mm_res = client.analyze_image_url(
+        image_url="https://example.com/chart.png",
+        prompt="Summarize chart resistance levels.",
+        model="minimaxai/minimax-m3.1-flash",
+    )
+    assert mm_res["offline_fallback"] is True
+    assert mm_res["model"] == "minimaxai/minimax-m3.1-flash"
+
+
+def test_no_hardcoded_nvapi_secret_in_tracked_code():
+    """Ensure no real nvapi- secrets appear anywhere in tracked repository files."""
+    import re
+    from pathlib import Path
+
+    pat = re.compile(r"nvapi-[A-Za-z0-9_-]{30,}")
+    root = Path(__file__).resolve().parent.parent
+    for sub in ("agents", "analytics", "config", "data", "reports", "scripts", "tests", "tools", "views"):
+        d = root / sub
+        if not d.exists():
+            continue
+        for fp in d.rglob("*"):
+            if fp.is_file() and fp.suffix in (".py", ".md", ".json", ".sql", ".txt"):
+                txt = fp.read_text(encoding="utf-8", errors="ignore")
+                assert not pat.search(txt), f"Hardcoded nvapi key found in {fp}"
+    dash = (root / "dashboard.py").read_text(encoding="utf-8", errors="ignore")
+    assert not pat.search(dash)
+
+
+def test_nvidia_nemotron_35_parse_document_page(monkeypatch):
+    """Verify Nemotron 3.5 Parse document extraction, tag cleanup, and keyless handling."""
+    from unittest.mock import MagicMock, patch
+
+    offline_client = NvidiaNimClient(api_key="", offline_mode=True)
+    off_res = offline_client.parse_document_page(image_bytes=b"abc", filename="test.png")
+    assert off_res["ok"] is False
+
+    monkeypatch.setenv("NVIDIA_PARSE_API_KEY", "nvapi-mockparse12345")
+    client = NvidiaNimClient(api_key="nvapi-mockmain12345", offline_mode=False)
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {
+        "content": "<x_0.1><y_0.2>**Consolidated Income Statement**<class_Page-header><x_0.1><y_0.3>Revenue: $10B",
+        "finish_reason": "stop",
+        "usage": {"total_tokens": 42},
+    }
+
+    ledger = ProvenanceLedger(run_id="test_parse")
+    with patch("requests.post", return_value=mock_resp) as m_post:
+        res = client.parse_document_page(image_bytes=b"fakeimgbytes", filename="income.jpg", ledger=ledger, ticker="NVDA")
+
+    assert res["ok"] is True
+    assert "**Consolidated Income Statement**" in res["content"]
+    assert "<x_0.1>" not in res["content"]
+    assert res["ledger_id"] is not None
+    assert m_post.call_args.kwargs["headers"]["Authorization"] == "Bearer nvapi-mockparse12345"
+
+
+
+

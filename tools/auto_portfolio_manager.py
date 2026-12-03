@@ -1,0 +1,2732 @@
+"""
+tools/auto_portfolio_manager.py
+Low-latency Automated Portfolio Manager & Live Chart Signal Monitor.
+
+Integrates active portfolio automation directly into the Meridian Terminal:
+1. Batched multi-ticker OHLCV fetching with short TTL memory cache (<1s refresh).
+2. Technical chart monitoring for every invested position (EMA 9/21, Bollinger Bands,
+   RSI-14, MACD, ATR, VWAP, Support/Resistance, High-Water Mark trailing stops).
+3. Potential Gain & Loss evaluation (Hard Stop, Trailing Profit Lock, Overbought Exit,
+   Take-Profit Target, Options Theta Cliff, and Chart Breakdown Alerts).
+4. Fast batched AlgoOpportunityScanner deployment into APPROVED high-expectancy setups.
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import threading
+import time
+from dataclasses import asdict, dataclass
+from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+import yfinance as yf
+
+from tools.ai_portfolio_committee import DEFAULT_AI_CACHE_PATH, AIPortfolioCommittee
+from tools.alpaca_stream import get_alpaca_stream
+from tools.broker_client import AlpacaBrokerClient
+from tools.calc.walk_forward_backtest import AlgoOpportunityScanner
+from tools.day_trader_skill import DayTraderSkillBridge
+from tools.paper_trading import PORTFOLIO_FILE, PaperTradingEngine, get_paper_trading_engine
+
+PROJECT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+DEFAULT_CONFIG_PATH = os.path.join(PROJECT_DIR, "journal", "auto_pilot_config.json")
+DEFAULT_STATE_PATH = os.path.join(PROJECT_DIR, "journal", "auto_pilot_state.json")
+DEFAULT_LOG_PATH = os.path.join(PROJECT_DIR, "journal", "auto_pilot_log.jsonl")
+DEFAULT_DAEMON_STATUS_PATH = os.path.join(PROJECT_DIR, "journal", "fast_daemon_status.json")
+SIDECAR_LOG_PATH = r"C:\Users\HP\.gemini\config\sidecars\us-market-portfolio-manager\management_log.jsonl"
+
+DEFAULT_LONG_CANDIDATES = [
+    "MU", "NVDA", "APP", "META", "AVGO", "MSFT", "GOOGL",
+    "AMZN", "TSM", "AMD", "PLTR", "TSLA", "GLD", "XBI", "XLF", "AAPL", "QQQ", "SPY",
+]
+DEFAULT_SHORT_CANDIDATES = [
+    "MRNA", "ORCL", "ENPH", "COIN", "MSTR", "RIVN", "LCID", "PLUG",
+]
+DEFAULT_LEVERAGED_ETF_CANDIDATES = [
+    "TQQQ", "SQQQ", "SOXL", "SOXS", "UPRO", "NVDL",
+]
+DEFAULT_FUTURES_CANDIDATES = [
+    "ES=F", "NQ=F", "GC=F", "SI=F", "CL=F",
+]
+
+_CACHE_LOCK = threading.Lock()
+_CHART_CACHE: Dict[Tuple[Tuple[str, ...], str, str], Tuple[float, Dict[str, pd.DataFrame]]] = {}
+_TICKER_POOL: Dict[str, yf.Ticker] = {}
+_OPTION_MARK_CACHE: Dict[str, Tuple[float, float]] = {}  # position_id -> (ts, mid_price)
+_LAST_SIGNAL_CACHE: Dict[str, Dict[str, Any]] = {}  # symbol -> latest summarize_chart_signal
+_CYCLE_LOCK = threading.Lock()
+_MC_NOISE_BANK: Dict[Tuple[int, int], np.ndarray] = {}
+
+
+def _get_mc_noise_bank(n_paths: int = 2000, horizon_days: int = 20) -> np.ndarray:
+    """
+    Return a pre-allocated (n_paths, horizon_days) float32 antithetic normal shock matrix.
+    Cached once per shape so subsequent Monte Carlo evaluations incur ZERO RNG allocation overhead.
+    """
+    half_p = max(100, int(n_paths) // 2)
+    h = max(1, int(horizon_days))
+    key = (half_p * 2, h)
+    with _CACHE_LOCK:
+        bank = _MC_NOISE_BANK.get(key)
+        if bank is not None:
+            return bank
+    rng = np.random.default_rng(42)
+    z_half = rng.standard_normal((half_p, h)).astype(np.float32)
+    bank = np.concatenate([z_half, -z_half], axis=0)
+    with _CACHE_LOCK:
+        _MC_NOISE_BANK[key] = bank
+    return bank
+
+
+def calibrate_mc_params_from_closes(
+    closes: List[float],
+    bias: str = "LONG",
+    momentum_score: int = 50,
+    rsi14: float = 50.0,
+    avg_volume: float = 1_000_000.0,
+    trend: str = "NEUTRAL",
+) -> Dict[str, Any]:
+    """Calibrate daily log-return drift, volatility, and skewness from recent closes."""
+    arr = np.asarray(closes, dtype=np.float64)
+    arr = arr[arr > 0]
+    clean_trend = str(trend or "NEUTRAL").upper()
+    if len(arr) < 10:
+        spot = float(arr[-1]) if len(arr) else 100.0
+        return {
+            "anchor_price": spot,
+            "mu_daily": 0.0003 if bias == "LONG" else -0.0003,
+            "sigma_daily": 0.018,
+            "skewness": 0.0,
+            "bias": bias,
+            "momentum_score": int(momentum_score),
+            "rsi14": float(rsi14),
+            "avg_volume": float(avg_volume),
+            "trend": clean_trend,
+        }
+
+    log_rets = np.diff(np.log(arr))
+    mu_raw = float(np.mean(log_rets))
+    sigma_raw = float(np.std(log_rets, ddof=1)) if len(log_rets) > 2 else 0.018
+    sigma_daily = float(np.clip(sigma_raw, 0.004, 0.08))
+    if sigma_raw > 1e-8 and len(log_rets) >= 5:
+        z_r = (log_rets - mu_raw) / sigma_raw
+        skew = float(np.clip(np.mean(z_r ** 3), -1.5, 1.5))
+    else:
+        skew = 0.0
+
+    # Mild Bayesian shrinkage of extreme sample drift + momentum tilt
+    mu_shrunk = float(np.clip(mu_raw * 0.65, -0.006, 0.006))
+    return {
+        "anchor_price": float(arr[-1]),
+        "mu_daily": mu_shrunk,
+        "sigma_daily": sigma_daily,
+        "skewness": skew,
+        "bias": str(bias or "LONG").upper(),
+        "momentum_score": int(momentum_score),
+        "rsi14": float(rsi14),
+        "avg_volume": float(max(50_000.0, avg_volume)),
+        "trend": clean_trend,
+    }
+
+
+def run_zero_latency_mc_batch(
+    ticker_specs: List[Dict[str, Any]],
+    horizon_days: int = 20,
+    n_paths: int = 2000,
+    stop_loss_pct: float = 12.0,
+    take_profit_pct: float = 30.0,
+    min_win_prob_pct: float = 52.0,
+    max_cvar_95_pct: float = 22.0,
+    reference_alloc_usd: float = 50_000.0,
+) -> Tuple[Dict[str, Dict[str, Any]], float]:
+    """
+    Zero-latency vectorized Monte Carlo barrier-aware path simulator across N tickers simultaneously.
+    Uses cached float32 antithetic Gaussian shocks + Cornish-Fisher skewness warp + exact
+    first-passage Stop-Loss / Take-Profit barrier evaluation and round-trip TCA deduction.
+    Returns: ({symbol: metrics_dict}, kernel_elapsed_ms)
+    """
+    t0 = time.perf_counter()
+    if not ticker_specs:
+        return {}, 0.0
+
+    z_bank = _get_mc_noise_bank(n_paths=n_paths, horizon_days=horizon_days)  # (P, H)
+    p_count, h_count = z_bank.shape
+    n_t = len(ticker_specs)
+
+    mu = np.array([float(s.get("mu_daily", 0.0003)) for s in ticker_specs], dtype=np.float32)
+    sigma = np.array([max(0.004, float(s.get("sigma_daily", 0.018))) for s in ticker_specs], dtype=np.float32)
+    skew = np.array([float(np.clip(s.get("skewness", 0.0), -1.5, 1.5)) for s in ticker_specs], dtype=np.float32)
+    is_short = np.array([str(s.get("bias", "LONG")).upper() in ("SHORT", "SELL") for s in ticker_specs], dtype=bool)
+    tca_rt = np.array([float(s.get("tca_roundtrip_pct", 0.0012)) for s in ticker_specs], dtype=np.float32)
+
+    # Cornish-Fisher skewness adjustment: Z_cf = Z + (skew / 6) * (Z^2 - 1), clipped for stability
+    z_sq_m1 = (z_bank * z_bank) - 1.0  # (P, H)
+    z_cf = z_bank[None, :, :] + (skew[:, None, None] / np.float32(6.0)) * z_sq_m1[None, :, :]
+    z_cf = np.clip(z_cf, np.float32(-4.5), np.float32(4.5))
+
+    # GBM daily log return matrix (N, P, H)
+    drift = (mu - np.float32(0.5) * (sigma * sigma))[:, None, None]
+    log_step = drift + sigma[:, None, None] * z_cf
+    cum_mult = np.exp(np.cumsum(log_step, axis=2))  # (N, P, H)
+
+    # Directional path return matrix (N, P, H)
+    raw_ret = cum_mult - np.float32(1.0)
+    dir_ret = np.where(is_short[:, None, None], -raw_ret, raw_ret)
+
+    sl_f = np.float32(abs(stop_loss_pct) / 100.0)
+    tp_f = np.float32(abs(take_profit_pct) / 100.0)
+
+    hit_tp = dir_ret >= tp_f
+    hit_sl = dir_ret <= -sl_f
+    any_tp = np.any(hit_tp, axis=2)
+    any_sl = np.any(hit_sl, axis=2)
+    idx_tp = np.where(any_tp, np.argmax(hit_tp, axis=2), h_count + 1)
+    idx_sl = np.where(any_sl, np.argmax(hit_sl, axis=2), h_count + 1)
+
+    tp_wins = any_tp & (idx_tp < idx_sl)
+    sl_loses = any_sl & (idx_sl <= idx_tp)
+
+    term_ret = dir_ret[:, :, -1]
+    realized = np.where(tp_wins, tp_f, np.where(sl_loses, -sl_f, term_ret))
+    # Deduct round-trip TCA (and short borrow carry if SHORT)
+    borrow_carry = np.where(is_short[:, None], np.float32(0.03 * h_count / 360.0), np.float32(0.0))
+    net_ret = realized - tca_rt[:, None] - borrow_carry  # (N, P)
+
+    results: Dict[str, Dict[str, Any]] = {}
+    for i, spec in enumerate(ticker_specs):
+        sym = str(spec["symbol"]).upper()
+        r_vec = net_ret[i].astype(np.float64)
+        mean_r = float(np.mean(r_vec))
+        std_r = float(np.std(r_vec))
+        win_prob = float(np.mean(r_vec > 0.0) * 100.0)
+        tp_prob = float(np.mean(tp_wins[i]) * 100.0)
+        sl_prob = float(np.mean(sl_loses[i]) * 100.0)
+        var_95 = float(np.percentile(r_vec, 5.0))
+        tail = r_vec[r_vec <= var_95]
+        cvar_95 = float(np.mean(tail)) if len(tail) > 0 else var_95
+        sharpe_est = round(mean_r / max(std_r, 1e-4), 3)
+
+        wins = r_vec[r_vec > 0.0]
+        losses = -r_vec[r_vec < 0.0]
+        if len(wins) > 0 and len(losses) > 0:
+            payoff_b = float(np.mean(wins) / max(1e-5, float(np.mean(losses))))
+            p_w = win_prob / 100.0
+            k_raw = p_w - ((1.0 - p_w) / max(payoff_b, 1e-4))
+            half_kelly = float(np.clip((k_raw * 0.5) * 100.0, 2.0, 15.0)) if k_raw > 0 else 0.0
+        else:
+            half_kelly = 10.0 if mean_r > 0 else 0.0
+
+        exp_ret_pct = round(mean_r * 100.0, 2)
+        cvar_pct = round(cvar_95 * 100.0, 2)
+        var_pct = round(var_95 * 100.0, 2)
+        ev_usd = round(reference_alloc_usd * mean_r, 2)
+        is_sh = bool(is_short[i])
+
+        if exp_ret_pct > 1.25 and win_prob >= max(min_win_prob_pct, 56.0) and cvar_pct >= -abs(max_cvar_95_pct):
+            verdict = "MC_STRONG_SHORT" if is_sh else "MC_STRONG_BUY"
+        elif exp_ret_pct > 0.0 and win_prob >= min_win_prob_pct and cvar_pct >= -abs(max_cvar_95_pct):
+            verdict = "MC_SELL_SHORT" if is_sh else "MC_BUY"
+        elif cvar_pct < -abs(max_cvar_95_pct):
+            verdict = "MC_REJECT_TAIL_RISK"
+        else:
+            verdict = "MC_REJECT_NEG_EV"
+
+        results[sym] = {
+            "mc_prob_profit_pct": round(win_prob, 1),
+            "mc_prob_tp_hit_pct": round(tp_prob, 1),
+            "mc_prob_sl_hit_pct": round(sl_prob, 1),
+            "mc_expected_return_pct": exp_ret_pct,
+            "mc_expected_pnl_usd": ev_usd,
+            "mc_var_95_pct": var_pct,
+            "mc_cvar_95_pct": cvar_pct,
+            "mc_sharpe_est": sharpe_est,
+            "mc_kelly_pct": round(half_kelly, 1),
+            "mc_verdict": verdict,
+            "mc_paths": p_count,
+            "mc_horizon_days": h_count,
+        }
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    for m in results.values():
+        m["mc_compute_ms"] = elapsed_ms
+    return results, elapsed_ms
+
+
+def simulate_portfolio_monte_carlo(
+    positions: List[Dict[str, Any]],
+    cash_balance: float,
+    horizon_days: int = 30,
+    n_paths: int = 2000,
+    ohlcv_map: Optional[Dict[str, pd.DataFrame]] = None,
+) -> Dict[str, Any]:
+    """
+    Simulate correlated multi-asset Monte Carlo portfolio equity paths using empirical
+    covariance Cholesky decomposition + cached antithetic Gaussian shocks (<15ms warm).
+    Supports Long/Short Equities, Options (delta-gamma-theta repricing), Crypto, and Futures.
+    """
+    t0 = time.perf_counter()
+    cash = float(cash_balance or 0.0)
+    h_days = max(5, min(252, int(horizon_days)))
+    p_req = max(200, min(5000, int(n_paths)))
+
+    pos_list = [p for p in (positions or []) if float(p.get("quantity", 0.0) or 0.0) > 0]
+    current_equity = cash
+    for pos in pos_list:
+        current_equity += float(pos.get("market_value") or (float(pos.get("quantity", 0.0)) * float(pos.get("current_price", pos.get("entry_price", 0.0))) * float(pos.get("multiplier", 1.0))))
+    current_equity = max(1.0, round(current_equity, 2))
+
+    if not pos_list:
+        days = list(range(h_days + 1))
+        flat = [current_equity] * (h_days + 1)
+        return {
+            "available": False,
+            "current_equity": current_equity,
+            "horizon_days": h_days,
+            "n_paths": 0,
+            "compute_ms": 0.0,
+            "days": days,
+            "fan_p05": flat,
+            "fan_p25": flat,
+            "fan_p50": flat,
+            "fan_p75": flat,
+            "fan_p95": flat,
+            "terminal_equity_mean": current_equity,
+            "terminal_equity_median": current_equity,
+            "terminal_p05": current_equity,
+            "terminal_p95": current_equity,
+            "expected_return_pct": 0.0,
+            "prob_profit_pct": 0.0,
+            "var_95_dollar": 0.0,
+            "var_95_pct": 0.0,
+            "cvar_95_dollar": 0.0,
+            "cvar_95_pct": 0.0,
+            "max_drawdown_median_pct": 0.0,
+            "max_drawdown_95_pct": 0.0,
+            "terminal_returns_pct": [0.0],
+        }
+
+    # Resolve underlying symbols for every position
+    pos_specs: List[Dict[str, Any]] = []
+    unique_syms: List[str] = []
+    for pos in pos_list:
+        ac = str(pos.get("asset_class") or "Equities")
+        sym = str(pos.get("symbol") or "").strip().upper()
+        if ac == "Options":
+            u_sym = str((pos.get("option_meta") or {}).get("underlying") or sym).strip().upper()
+        elif ac == "Futures" and "=" not in sym:
+            u_sym = f"{sym}=F"
+        else:
+            u_sym = sym
+        if u_sym and u_sym not in unique_syms:
+            unique_syms.append(u_sym)
+
+        qty = float(pos.get("quantity", 0.0) or 0.0)
+        mult = float(pos.get("multiplier", 1.0) or 1.0)
+        curr_px = float(pos.get("current_price") or pos.get("entry_price") or 0.0)
+        mkt_val = float(pos.get("market_value") or (qty * curr_px * mult))
+        cost_basis = float(pos.get("cost_basis") or mkt_val)
+        side = str(pos.get("side") or "BUY").upper()
+
+        opt_delta, opt_gamma, opt_theta, u_spot = 0.0, 0.0, 0.0, curr_px
+        if ac == "Options":
+            opt_meta = pos.get("option_meta") or {}
+            strike = opt_meta.get("strike")
+            otype = str(opt_meta.get("option_type") or "call").lower()
+            exp_s = str(opt_meta.get("expiration") or "")
+            u_spot = float(opt_meta.get("spot_price") or 0.0)
+            if u_spot <= 0 and ohlcv_map and u_sym in ohlcv_map and not ohlcv_map[u_sym].empty:
+                u_spot = float(ohlcv_map[u_sym]["Close"].iloc[-1])
+            if u_spot <= 0 and strike:
+                u_spot = float(strike)
+            if strike and exp_s and u_spot > 0:
+                try:
+                    from tools.calc.derivatives_math import BlackScholesEngine
+                    rem_d = max(1, (datetime.date.fromisoformat(exp_s) - datetime.date.today()).days)
+                    gr = BlackScholesEngine.price_and_greeks(
+                        spot=u_spot,
+                        strike=float(strike),
+                        time_to_expiry=rem_d / 365.0,
+                        risk_free_rate=float(opt_meta.get("risk_free_rate") or 0.045),
+                        volatility=float(opt_meta.get("volatility") or 0.40),
+                        option_type=otype if otype in ("call", "put") else "call",
+                    )
+                    opt_delta = float(gr.get("delta") or (0.5 if otype == "call" else -0.5))
+                    opt_gamma = float(gr.get("gamma") or 0.0)
+                    opt_theta = float(gr.get("theta_daily") or gr.get("theta", 0.0) / 365.0 or 0.0)
+                except Exception:
+                    opt_delta = 0.55 if otype == "call" else -0.45
+            else:
+                opt_delta = 0.55 if otype == "call" else -0.45
+
+        pos_specs.append({
+            "u_sym": u_sym,
+            "ac": ac,
+            "side": side,
+            "qty": qty,
+            "mult": mult,
+            "mkt_val": mkt_val,
+            "cost_basis": cost_basis,
+            "curr_px": curr_px,
+            "u_spot": max(1.0, u_spot),
+            "opt_delta": opt_delta,
+            "opt_gamma": opt_gamma,
+            "opt_theta": opt_theta,
+        })
+
+    hist_map = ohlcv_map if ohlcv_map is not None else batch_fetch_ohlcv(unique_syms, period="6mo", interval="1d", ttl_seconds=60.0)
+
+    # Calibrate correlated returns matrix across unique symbols
+    m = len(unique_syms)
+    sym_idx = {s: idx for idx, s in enumerate(unique_syms)}
+    ret_series: Dict[str, np.ndarray] = {}
+    for sym in unique_syms:
+        df = (hist_map or {}).get(sym, pd.DataFrame())
+        if df is not None and not df.empty and "Close" in df.columns:
+            c = df["Close"].dropna().astype(float).values[-65:]
+            c = c[c > 0]
+            if len(c) >= 12:
+                ret_series[sym] = np.diff(np.log(c))
+
+    min_len = min([len(v) for v in ret_series.values()] or [0])
+    mu_vec = np.full(m, 0.0003, dtype=np.float64)
+    cov_mat = np.eye(m, dtype=np.float64) * (0.018 ** 2)
+
+    if min_len >= 12 and len(ret_series) == m:
+        aligned = np.column_stack([ret_series[s][-min_len:] for s in unique_syms])
+        mu_raw = np.mean(aligned, axis=0)
+        mu_vec = np.clip(mu_raw * 0.65, -0.005, 0.005)
+        cov_raw = np.cov(aligned, rowvar=False) if m > 1 else np.array([[float(np.var(aligned, ddof=1))]])
+        cov_mat = np.atleast_2d(cov_raw) + np.eye(m) * 1e-7
+    else:
+        for s, idx in sym_idx.items():
+            if s in ret_series and len(ret_series[s]) >= 5:
+                mu_vec[idx] = float(np.clip(np.mean(ret_series[s]) * 0.65, -0.005, 0.005))
+                sig = float(np.clip(np.std(ret_series[s], ddof=1), 0.005, 0.06))
+                cov_mat[idx, idx] = sig ** 2
+
+    # Refresh option underlying spot from fetched history when available
+    for sp in pos_specs:
+        if sp["ac"] == "Options" and hist_map and sp["u_sym"] in hist_map and not hist_map[sp["u_sym"]].empty:
+            sp["u_spot"] = max(1.0, float(hist_map[sp["u_sym"]]["Close"].iloc[-1]))
+
+    try:
+        chol = np.linalg.cholesky(cov_mat).astype(np.float32)
+    except np.linalg.LinAlgError:
+        chol = np.diag(np.sqrt(np.maximum(1e-6, np.diag(cov_mat)))).astype(np.float32)
+
+    z_flat = _get_mc_noise_bank(n_paths=p_req, horizon_days=h_days * m)  # (P, H*M) cached zero-alloc
+    p_count = z_flat.shape[0]
+    z_all = z_flat.reshape(p_count, h_days, m)  # (P, H, M) antithetic correlated shocks
+
+    # Correlated daily log returns (P, H, M)
+    drift_step = (mu_vec - 0.5 * np.diag(cov_mat)).astype(np.float32)
+    corr_shocks = z_all @ chol.T
+    log_rets = corr_shocks + drift_step[None, None, :]
+    cum_mult = np.exp(np.cumsum(log_rets, axis=1))  # (P, H, M) relative to spot=1.0
+
+    # Aggregate equity paths (P, H + 1)
+    equity_paths = np.full((p_count, h_days + 1), np.float32(cash), dtype=np.float32)
+    day_grid = np.arange(1, h_days + 1, dtype=np.float32)[None, :]  # (1, H)
+
+    # First set day 0 exact current equity across all paths
+    equity_paths[:, 0] = np.float32(current_equity)
+    open_day_vals = np.zeros((p_count, h_days), dtype=np.float32)
+
+    for sp in pos_specs:
+        idx_s = sym_idx[sp["u_sym"]]
+        rel_s = cum_mult[:, :, idx_s]  # (P, H)
+        ac = sp["ac"]
+        side = sp["side"]
+        mkt_v = float(sp["mkt_val"])
+        if ac == "Options":
+            dS = float(sp["u_spot"]) * (rel_s - np.float32(1.0))
+            scale = np.float32(sp["qty"] * sp["mult"])
+            theta_drag = np.float32(sp["opt_theta"]) * scale * day_grid
+            taylor = (
+                np.float32(mkt_v)
+                + np.float32(sp["opt_delta"]) * scale * dS
+                + np.float32(0.5 * sp["opt_gamma"]) * scale * (dS * dS)
+                + theta_drag
+            )
+            if side == "BUY":
+                val_path = np.maximum(np.float32(0.0), taylor)
+            else:
+                val_path = np.float32(mkt_v) - (np.maximum(np.float32(0.0), taylor) - np.float32(mkt_v))
+            open_day_vals += val_path
+        elif side == "SELL":
+            # Short equity/crypto: cost_basis held as collateral; value = mkt_val - mkt_val*(rel_s - 1)
+            pnl_s = np.float32(mkt_v) * (np.float32(1.0) - rel_s)
+            open_day_vals += (np.float32(mkt_v) + pnl_s)
+        else:
+            open_day_vals += np.float32(mkt_v) * rel_s
+
+    equity_paths[:, 1:] = np.maximum(np.float32(0.0), np.float32(cash) + open_day_vals)
+
+    eq_f64 = equity_paths.astype(np.float64)
+    p05, p25, p50, p75, p95 = np.percentile(eq_f64, [5.0, 25.0, 50.0, 75.0, 95.0], axis=0)
+
+    term_eq = eq_f64[:, -1]
+    term_ret = (term_eq - current_equity) / current_equity
+    var_95_ret = float(np.percentile(term_ret, 5.0))
+    tail_rets = term_ret[term_ret <= var_95_ret]
+    cvar_95_ret = float(np.mean(tail_rets)) if len(tail_rets) > 0 else var_95_ret
+
+    # Simulated path drawdowns across the horizon
+    running_max = np.maximum.accumulate(eq_f64, axis=1)
+    drawdowns = (eq_f64 - running_max) / np.maximum(running_max, 1.0)
+    path_mdd_pct = np.min(drawdowns, axis=1) * 100.0  # negative values
+
+    mean_term_eq = float(np.mean(term_eq))
+    med_term_eq = float(np.median(term_eq))
+    prob_profit = float(np.mean(term_eq > current_equity) * 100.0)
+    compute_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    return {
+        "available": True,
+        "current_equity": current_equity,
+        "horizon_days": h_days,
+        "n_paths": p_count,
+        "compute_ms": compute_ms,
+        "days": list(range(h_days + 1)),
+        "fan_p05": [round(float(x), 2) for x in p05],
+        "fan_p25": [round(float(x), 2) for x in p25],
+        "fan_p50": [round(float(x), 2) for x in p50],
+        "fan_p75": [round(float(x), 2) for x in p75],
+        "fan_p95": [round(float(x), 2) for x in p95],
+        "terminal_equity_mean": round(mean_term_eq, 2),
+        "terminal_equity_median": round(med_term_eq, 2),
+        "terminal_p05": round(float(p05[-1]), 2),
+        "terminal_p95": round(float(p95[-1]), 2),
+        "expected_return_pct": round(((mean_term_eq - current_equity) / current_equity) * 100.0, 2),
+        "prob_profit_pct": round(prob_profit, 1),
+        "var_95_dollar": round(var_95_ret * current_equity, 2),
+        "var_95_pct": round(var_95_ret * 100.0, 2),
+        "cvar_95_dollar": round(cvar_95_ret * current_equity, 2),
+        "cvar_95_pct": round(cvar_95_ret * 100.0, 2),
+        "max_drawdown_median_pct": round(abs(float(np.median(path_mdd_pct))), 2),
+        "max_drawdown_95_pct": round(abs(float(np.percentile(path_mdd_pct, 5.0))), 2),
+        "terminal_returns_pct": [round(float(x * 100.0), 2) for x in term_ret],
+    }
+
+
+@dataclass
+class AutoPilotConfig:
+    enabled: bool = False
+    refresh_seconds: int = 20
+    fast_tick_seconds: int = 2
+    slow_scan_seconds: int = 60
+    allow_after_hours_paper: bool = False
+    auto_deploy_cash: bool = True
+    enable_trailing_stop: bool = True
+    enable_chart_breakdown_exit: bool = False
+    enable_ai_committee_gate: bool = True
+    enable_mc_decision_engine: bool = True
+    mc_fast_tick_invest: bool = True
+    mc_paths: int = 2000
+    mc_horizon_days: int = 20
+    mc_min_win_prob_pct: float = 52.0
+    mc_max_cvar_95_pct: float = 22.0
+    allow_short_auto_deploy: bool = False
+    mirror_to_alpaca: bool = True
+    use_alpaca_bracket_orders: bool = True
+    enforce_day_trader_skill: bool = True
+    allow_solid_reasoning_bypass: bool = True
+    day_trader_max_risk_per_trade_pct: float = 2.0
+    day_trader_min_rr: float = 1.5
+    equity_stop_loss_pct: float = 12.0
+    equity_take_profit_pct: float = 30.0
+    trailing_activation_pct: float = 12.0
+    trailing_drawdown_pct: float = 4.5
+    overbought_pnl_pct: float = 18.0
+    overbought_rsi: float = 78.0
+    options_stop_loss_pct: float = 45.0
+    options_take_profit_pct: float = 65.0
+    options_dte_exit: int = 10
+    enable_day_trading_mode: bool = False
+    enable_derivatives_auto_deploy: bool = False
+    enable_futures_auto_deploy: bool = False
+    enable_leveraged_etfs: bool = False
+    max_leverage_ratio: float = 1.0
+    max_new_entries_per_cycle: int = 1
+    max_open_positions: int = 24
+    derivatives_budget_pct: float = 0.05
+    options_min_dte: int = 7
+    options_max_dte: int = 35
+    intraday_stop_loss_pct: float = 4.0
+    intraday_take_profit_pct: float = 10.0
+    intraday_trailing_activation_pct: float = 4.0
+    intraday_trailing_drawdown_pct: float = 1.5
+    futures_stop_loss_pct: float = 25.0
+    futures_take_profit_pct: float = 60.0
+    cash_reserve_usd: float = 50_000.0
+    min_deploy_buffer_usd: float = 25_000.0
+    min_order_usd: float = 10_000.0
+    max_deploy_equity_pct: float = 0.15
+    chart_interval: str = "15m"
+    chart_period: str = "5d"
+
+    @classmethod
+    def from_dict(cls, raw: Optional[Dict[str, Any]]) -> "AutoPilotConfig":
+        if not raw:
+            return cls()
+        valid = {k: v for k, v in raw.items() if k in cls.__dataclass_fields__}
+        return cls(**valid)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+def audit_candidate_reasoning(
+    op: Dict[str, Any],
+    cfg: AutoPilotConfig,
+    ai_committee: Optional[Dict[str, Any]] = None,
+    cand_ai_map: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Validate quantitative, technical, and AI Committee alignment for a candidate setup.
+    Rejects backward-looking drift illusions (e.g., DOWNTREND / zero-momentum falling knives)
+    and flags whether reasoning is solid enough for conditional day-trader-skill bypass.
+    """
+    sym = str(op.get("ticker") or "").strip().upper()
+    bias = str(op.get("bias", "LONG")).upper()
+    trend = str(op.get("trend") or "NEUTRAL").upper()
+    momentum = int(op.get("momentum_score", 50) if op.get("momentum_score") is not None else 50)
+    rsi14 = float(op.get("rsi14", 50.0) if op.get("rsi14") is not None else 50.0)
+    mc_verdict = str(op.get("mc_verdict") or "MC_DISABLED").upper()
+    mc_win = float(op.get("mc_prob_profit_pct", op.get("pop_cf_pct", 0.0)) or 0.0)
+    mc_ret = float(op.get("mc_expected_return_pct", 0.0) or 0.0)
+    mc_ev_usd = float(op.get("mc_expected_pnl_usd", op.get("expected_pnl_usd", 0.0)) or 0.0)
+    mc_sharpe = float(op.get("mc_sharpe_est", 0.0) or 0.0)
+
+    allowed_mc = {"MC_STRONG_BUY", "MC_BUY"}
+    if cfg.allow_short_auto_deploy:
+        allowed_mc.update({"MC_STRONG_SHORT", "MC_SELL_SHORT"})
+
+    ai_comm = ai_committee or {}
+    stance = str(ai_comm.get("portfolio_stance") or "NEUTRAL").upper()
+    pos_verdicts = ai_comm.get("position_verdicts") or {}
+    cand_map = cand_ai_map if cand_ai_map is not None else (ai_comm.get("candidate_verdicts") or {})
+    cand_verdict = str((cand_map.get(sym) or {}).get("verdict") or "").upper()
+    pos_action = str((pos_verdicts.get(sym) or {}).get("action") or "").upper()
+
+    failures: List[str] = []
+    if op.get("already_open"):
+        failures.append("position already open")
+    if bias == "SHORT" and not cfg.allow_short_auto_deploy:
+        failures.append("short auto-deploy disabled")
+    if cfg.enable_ai_committee_gate and cand_verdict == "VETO":
+        failures.append("AI Committee candidate VETO")
+    if cfg.enable_ai_committee_gate and stance == "DEFENSIVE" and pos_action in ("CUT_LOSS", "TIGHTEN_STOP"):
+        failures.append(f"AI Committee {pos_action} conflict under DEFENSIVE stance")
+
+    if cfg.enable_mc_decision_engine:
+        if mc_verdict not in allowed_mc or mc_ev_usd <= 0:
+            failures.append(f"MC verdict {mc_verdict} (EV=${mc_ev_usd:,.2f}) not approved")
+        if bias == "LONG":
+            if trend == "DOWNTREND":
+                failures.append("counter-trend DOWNTREND setup")
+            if momentum <= 25:
+                failures.append(f"weak momentum ({momentum}/100 <= 25)")
+            if rsi14 < 30.0:
+                failures.append(f"RSI-14 ({rsi14:.1f}) in falling-knife oversold zone (< 30)")
+        elif bias == "SHORT":
+            if trend in ("UPTREND", "BULLISH_BREAKOUT"):
+                failures.append(f"counter-trend {trend} short setup")
+            if momentum >= 75:
+                failures.append(f"strong bullish momentum ({momentum}/100 >= 75)")
+            if rsi14 > 75.0 or rsi14 < 20.0:
+                failures.append(f"RSI-14 ({rsi14:.1f}) outside short band [20, 75]")
+    else:
+        if op.get("committee_verdict") != "APPROVED" or float(op.get("expected_pnl_usd", 0.0)) <= 0:
+            failures.append(f"Scanner verdict {op.get('committee_verdict')} not APPROVED")
+
+    eligible = len(failures) == 0
+
+    bypass_gaps: List[str] = []
+    if not eligible:
+        bypass_gaps.extend(failures)
+    else:
+        if mc_win < 52.0 or mc_ret < 1.0 or mc_sharpe < 0.10:
+            bypass_gaps.append(f"MC edge below strict threshold (win={mc_win:.1f}%, ret={mc_ret:.2f}%, sharpe={mc_sharpe:.3f})")
+        if bias == "LONG":
+            if trend not in ("UPTREND", "BULLISH_BREAKOUT"):
+                bypass_gaps.append(f"trend {trend} not UPTREND/BULLISH_BREAKOUT")
+            if momentum < 60:
+                bypass_gaps.append(f"momentum {momentum} < 60")
+            if not (35.0 <= rsi14 <= float(cfg.overbought_rsi)):
+                bypass_gaps.append(f"RSI-14 {rsi14:.1f} outside [35, {float(cfg.overbought_rsi):.0f}]")
+        elif bias == "SHORT":
+            if trend not in ("DOWNTREND", "BEARISH_PULLBACK"):
+                bypass_gaps.append(f"trend {trend} not DOWNTREND/BEARISH_PULLBACK")
+            if momentum > 40:
+                bypass_gaps.append(f"momentum {momentum} > 40")
+            if not (28.0 <= rsi14 <= 65.0):
+                bypass_gaps.append(f"RSI-14 {rsi14:.1f} outside [28, 65]")
+        if pos_action in ("CUT_LOSS", "TIGHTEN_STOP"):
+            bypass_gaps.append(f"existing position has {pos_action}")
+
+    solid_for_bypass = eligible and len(bypass_gaps) == 0
+    return {
+        "ticker": sym,
+        "bias": bias,
+        "eligible": eligible,
+        "solid_for_bypass": solid_for_bypass,
+        "trend": trend,
+        "momentum_score": momentum,
+        "rsi14": round(rsi14, 1),
+        "mc_verdict": mc_verdict,
+        "mc_prob_profit_pct": round(mc_win, 1),
+        "mc_expected_return_pct": round(mc_ret, 2),
+        "mc_sharpe_est": round(mc_sharpe, 3),
+        "ai_candidate_verdict": cand_verdict or "UNREVIEWED",
+        "ai_position_action": pos_action or "NONE",
+        "failures": failures,
+        "bypass_gaps": bypass_gaps,
+    }
+
+
+def _can_bypass_day_trader_block(
+    dts_res: Dict[str, Any],
+    audit: Dict[str, Any],
+    deploy_budget: float,
+    total_eq: float,
+    buying_power: float,
+    cfg: AutoPilotConfig,
+) -> Tuple[bool, str]:
+    """
+    Allow a one-shot conditional bypass of a day-trader-skill block ONLY when reasoning
+    is strictly solid, R:R and hard risk/capital limits hold, and no core safety rule failed.
+    """
+    if not getattr(cfg, "allow_solid_reasoning_bypass", True):
+        return False, "Solid-reasoning bypass disabled by config."
+    if not audit.get("solid_for_bypass"):
+        return False, f"Reasoning not solid enough for bypass ({'; '.join(audit.get('bypass_gaps') or ['Failed'])})"
+    rr = float(dts_res.get("reward_risk_ratio") or 0.0)
+    if rr < float(getattr(cfg, "day_trader_min_rr", 1.5)):
+        return False, f"Reward:Risk {rr:.2f} < {cfg.day_trader_min_rr:.2f} (never bypassed)."
+    max_cap_usd = total_eq * max(0.20, float(cfg.max_deploy_equity_pct) + 0.05)
+    if deploy_budget > max_cap_usd:
+        return False, f"Order ${deploy_budget:,.2f} exceeds true equity cap ${max_cap_usd:,.2f}."
+    if (buying_power - deploy_budget) < float(cfg.cash_reserve_usd):
+        return False, "Order would breach required cash reserve."
+
+    non_bypassable_prefixes = ("format:", "asset:", "short:", "stop:", "loss:", "daily loss:", "reward:risk:", "blocked:")
+    reasons = [str(r) for r in (dts_res.get("reasons") or [])]
+    for r in reasons:
+        rl = r.lower().strip()
+        if any(rl.startswith(p) for p in non_bypassable_prefixes) or "missing" in rl:
+            return False, f"Core safety rule blocked trade: {r}"
+    return True, "Solid quantitative, technical, and AI Committee alignment verified; true equity & R:R limits satisfied."
+
+
+def is_us_market_open(now_et: Optional[datetime.datetime] = None) -> bool:
+    """Return True during regular US equity session (Mon-Fri 09:30-16:00 America/New_York)."""
+    dt = now_et or datetime.datetime.now(ZoneInfo("America/New_York"))
+    if dt.weekday() >= 5:
+        return False
+    t = dt.time()
+    return datetime.time(9, 30) <= t <= datetime.time(16, 0)
+
+
+def load_auto_pilot_config(config_path: str = DEFAULT_CONFIG_PATH) -> AutoPilotConfig:
+    if os.path.isfile(config_path):
+        try:
+            with open(config_path, "r", encoding="utf-8") as f:
+                return AutoPilotConfig.from_dict(json.load(f))
+        except Exception:
+            pass
+    return AutoPilotConfig()
+
+
+def _atomic_write_json(path: str, payload: Any) -> None:
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, default=str)
+    os.replace(tmp_path, path)
+
+
+def save_auto_pilot_config(cfg: AutoPilotConfig, config_path: str = DEFAULT_CONFIG_PATH) -> None:
+    _atomic_write_json(config_path, cfg.to_dict())
+
+
+def load_auto_pilot_state(state_path: str = DEFAULT_STATE_PATH) -> Dict[str, Any]:
+    if os.path.isfile(state_path):
+        try:
+            with open(state_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    data.setdefault("high_water_marks", {})
+                    data.setdefault("mc_stats_cache", {})
+                    return data
+        except Exception:
+            pass
+    return {"high_water_marks": {}, "mc_stats_cache": {}, "last_cycle_ts": 0.0, "last_summary": None}
+
+
+def save_auto_pilot_state(state: Dict[str, Any], state_path: str = DEFAULT_STATE_PATH) -> None:
+    _atomic_write_json(state_path, state)
+
+
+def load_fast_daemon_status(status_path: str = DEFAULT_DAEMON_STATUS_PATH) -> Dict[str, Any]:
+    if os.path.isfile(status_path):
+        try:
+            with open(status_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+    return {"running": False, "pid": None, "ticks": 0}
+
+
+def save_fast_daemon_status(status: Dict[str, Any], status_path: str = DEFAULT_DAEMON_STATUS_PATH) -> None:
+    _atomic_write_json(status_path, status)
+
+
+def _append_log_record(record: Dict[str, Any], log_path: str = DEFAULT_LOG_PATH) -> None:
+    for path in (log_path, SIDECAR_LOG_PATH):
+        try:
+            parent = os.path.dirname(path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record, default=str) + "\n")
+        except Exception:
+            pass
+
+
+def read_recent_auto_logs(limit: int = 20, log_path: str = DEFAULT_LOG_PATH) -> List[Dict[str, Any]]:
+    target = log_path if os.path.isfile(log_path) else SIDECAR_LOG_PATH
+    if not os.path.isfile(target):
+        return []
+    try:
+        with open(target, "r", encoding="utf-8", errors="ignore") as f:
+            lines = [ln.strip() for ln in f if ln.strip()]
+        out: List[Dict[str, Any]] = []
+        for ln in lines[-limit:]:
+            try:
+                out.append(json.loads(ln))
+            except Exception:
+                continue
+        out.reverse()
+        return out
+    except Exception:
+        return []
+
+
+def _extract_ticker_df(raw_df: pd.DataFrame, ticker: str, single_mode: bool) -> pd.DataFrame:
+    """Normalize yfinance download DataFrame (single or MultiIndex) into standard OHLCV columns."""
+    if raw_df is None or raw_df.empty:
+        return pd.DataFrame()
+    df = pd.DataFrame()
+    try:
+        if single_mode and not isinstance(raw_df.columns, pd.MultiIndex):
+            df = raw_df.copy()
+        elif isinstance(raw_df.columns, pd.MultiIndex):
+            lvl0 = raw_df.columns.get_level_values(0)
+            lvl1 = raw_df.columns.get_level_values(1)
+            if ticker in lvl0:
+                df = raw_df[ticker].copy()
+            elif ticker in lvl1:
+                df = raw_df.xs(ticker, axis=1, level=1).copy()
+        else:
+            df = raw_df.copy()
+    except Exception:
+        return pd.DataFrame()
+
+    if df.empty or "Close" not in df.columns:
+        return pd.DataFrame()
+    df = df.dropna(subset=["Close"]).copy()
+    return df
+
+
+def batch_fetch_ohlcv(
+    tickers: List[str],
+    period: str = "5d",
+    interval: str = "15m",
+    ttl_seconds: Optional[float] = None,
+) -> Dict[str, pd.DataFrame]:
+    """
+    Fetch OHLCV history for many tickers in one batched yf.download call with TTL memory cache.
+    Eliminates sequential N-ticker HTTP latency.
+    """
+    clean = sorted({str(t).strip().upper() for t in tickers if str(t).strip()})
+    if not clean:
+        return {}
+
+    if ttl_seconds is None:
+        ttl_seconds = 15.0 if interval in ("1m", "2m", "5m", "15m", "30m", "60m", "1h") else 60.0
+
+    cache_key = (tuple(clean), period, interval)
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        cached = _CHART_CACHE.get(cache_key)
+        if cached and (now - cached[0]) < ttl_seconds:
+            return {k: v.copy() for k, v in cached[1].items()}
+
+    out: Dict[str, pd.DataFrame] = {}
+    try:
+        raw = yf.download(
+            tickers=clean if len(clean) > 1 else clean[0],
+            period=period,
+            interval=interval,
+            group_by="ticker",
+            threads=True,
+            progress=False,
+            auto_adjust=False,
+        )
+        single_mode = len(clean) == 1
+        for sym in clean:
+            df = _extract_ticker_df(raw, sym, single_mode=single_mode)
+            if not df.empty:
+                out[sym] = df
+    except Exception:
+        pass
+
+    with _CACHE_LOCK:
+        _CHART_CACHE[cache_key] = (time.monotonic(), {k: v.copy() for k, v in out.items()})
+    return out
+
+
+def clear_chart_cache() -> None:
+    with _CACHE_LOCK:
+        _CHART_CACHE.clear()
+
+
+def compute_technical_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    """Attach EMA9, EMA21, SMA50, Bollinger Bands, RSI14, MACD, ATR14, and VWAP to OHLCV DataFrame."""
+    if df is None or df.empty or "Close" not in df.columns:
+        return pd.DataFrame()
+
+    out = df.copy()
+    close = out["Close"].astype(float)
+    high = out["High"].astype(float) if "High" in out.columns else close
+    low = out["Low"].astype(float) if "Low" in out.columns else close
+    vol = out["Volume"].astype(float) if "Volume" in out.columns else pd.Series(0.0, index=out.index)
+
+    out["EMA9"] = close.ewm(span=9, adjust=False).mean()
+    out["EMA21"] = close.ewm(span=21, adjust=False).mean()
+    out["SMA50"] = close.rolling(window=50, min_periods=10).mean()
+
+    bb_mid = close.rolling(window=20, min_periods=5).mean()
+    bb_std = close.rolling(window=20, min_periods=5).std().fillna(0.0)
+    out["BB_MID"] = bb_mid
+    out["BB_UPPER"] = bb_mid + 2.0 * bb_std
+    out["BB_LOWER"] = bb_mid - 2.0 * bb_std
+
+    delta = close.diff()
+    gain = delta.clip(lower=0.0).rolling(window=14, min_periods=5).mean()
+    loss = (-delta.clip(upper=0.0)).rolling(window=14, min_periods=5).mean()
+    rs = gain / loss.replace(0.0, np.nan)
+    out["RSI14"] = (100.0 - (100.0 / (1.0 + rs))).fillna(50.0)
+
+    ema12 = close.ewm(span=12, adjust=False).mean()
+    ema26 = close.ewm(span=26, adjust=False).mean()
+    out["MACD"] = ema12 - ema26
+    out["MACD_SIGNAL"] = out["MACD"].ewm(span=9, adjust=False).mean()
+    out["MACD_HIST"] = out["MACD"] - out["MACD_SIGNAL"]
+
+    prev_close = close.shift(1).fillna(close)
+    tr = pd.concat(
+        [(high - low).abs(), (high - prev_close).abs(), (low - prev_close).abs()],
+        axis=1,
+    ).max(axis=1)
+    out["ATR14"] = tr.rolling(window=14, min_periods=3).mean().fillna(0.0)
+
+    typical = (high + low + close) / 3.0
+    roll_pv = (typical * vol).rolling(window=20, min_periods=1).sum()
+    roll_v = vol.rolling(window=20, min_periods=1).sum().replace(0.0, np.nan)
+    out["VWAP20"] = (roll_pv / roll_v).fillna(close)
+
+    return out
+
+
+def summarize_chart_signal(df_ind: pd.DataFrame, ticker: str) -> Dict[str, Any]:
+    """Compute a concise technical readout (trend, RSI, MACD, support/resistance, momentum score)."""
+    if df_ind is None or df_ind.empty or len(df_ind) < 3:
+        return {
+            "ticker": ticker,
+            "available": False,
+            "last_close": 0.0,
+            "rsi14": 50.0,
+            "ema9": 0.0,
+            "ema21": 0.0,
+            "macd_hist": 0.0,
+            "atr14": 0.0,
+            "vwap20": 0.0,
+            "support_20": 0.0,
+            "resistance_20": 0.0,
+            "bb_position_pct": 50.0,
+            "rvol": 1.0,
+            "trend": "UNAVAILABLE",
+            "momentum_score": 50,
+            "change_1bar_pct": 0.0,
+        }
+
+    last = df_ind.iloc[-1]
+    prev = df_ind.iloc[-2]
+    last_close = float(last["Close"])
+    prev_close = float(prev["Close"]) if float(prev["Close"]) > 0 else last_close
+    ema9 = float(last.get("EMA9", last_close))
+    ema21 = float(last.get("EMA21", last_close))
+    rsi14 = float(last.get("RSI14", 50.0))
+    macd_hist = float(last.get("MACD_HIST", 0.0))
+    atr14 = float(last.get("ATR14", 0.0))
+    vwap20 = float(last.get("VWAP20", last_close))
+
+    tail20 = df_ind.tail(20)
+    sup20 = float(tail20["Low"].min()) if "Low" in tail20.columns else float(tail20["Close"].min())
+    res20 = float(tail20["High"].max()) if "High" in tail20.columns else float(tail20["Close"].max())
+
+    bb_u = float(last.get("BB_UPPER", last_close))
+    bb_l = float(last.get("BB_LOWER", last_close))
+    bb_span = max(1e-6, bb_u - bb_l)
+    bb_pos = max(0.0, min(100.0, ((last_close - bb_l) / bb_span) * 100.0))
+
+    rvol = 1.0
+    if "Volume" in df_ind.columns:
+        vols = df_ind["Volume"].astype(float).dropna()
+        if len(vols) >= 5 and float(vols.tail(20).mean()) > 0:
+            rvol = round(float(vols.iloc[-1]) / float(vols.tail(20).mean()), 2)
+
+    score = 50
+    if last_close > ema9:
+        score += 10
+    else:
+        score -= 10
+    if ema9 > ema21:
+        score += 15
+    else:
+        score -= 15
+    if macd_hist > 0:
+        score += 10
+    else:
+        score -= 10
+    if last_close > vwap20:
+        score += 8
+    else:
+        score -= 8
+    if 45.0 <= rsi14 <= 70.0:
+        score += 7
+    elif rsi14 > 78.0:
+        score -= 6
+    elif rsi14 < 35.0:
+        score -= 10
+
+    score = int(max(0, min(100, score)))
+    if ema9 > ema21 and last_close > ema9 and macd_hist > 0:
+        trend = "BULLISH_BREAKOUT" if bb_pos >= 80 else "UPTREND"
+    elif ema9 < ema21 and last_close < ema9 and macd_hist < 0:
+        trend = "DOWNTREND"
+    elif ema9 < ema21 or macd_hist < 0:
+        trend = "BEARISH_PULLBACK"
+    else:
+        trend = "CONSOLIDATION"
+
+    return {
+        "ticker": ticker,
+        "available": True,
+        "last_close": round(last_close, 2),
+        "rsi14": round(rsi14, 1),
+        "ema9": round(ema9, 2),
+        "ema21": round(ema21, 2),
+        "macd_hist": round(macd_hist, 4),
+        "atr14": round(atr14, 2),
+        "vwap20": round(vwap20, 2),
+        "support_20": round(sup20, 2),
+        "resistance_20": round(res20, 2),
+        "bb_position_pct": round(bb_pos, 1),
+        "rvol": rvol,
+        "trend": trend,
+        "momentum_score": score,
+        "change_1bar_pct": round(((last_close - prev_close) / prev_close) * 100.0, 2),
+    }
+
+
+def evaluate_position_risk_and_chart(
+    pos: Dict[str, Any],
+    chart_sig: Dict[str, Any],
+    cfg: AutoPilotConfig,
+    high_water_marks: Dict[str, float],
+) -> Dict[str, Any]:
+    """
+    Evaluate an open position against stop-loss, trailing profit-lock, take-profit,
+    options theta cliff, and live chart technicals to maximize profit and minimize loss.
+    """
+    pid = pos["position_id"]
+    sym = str(pos.get("symbol") or "").upper()
+    asset_class = str(pos.get("asset_class") or "Equities")
+    side = str(pos.get("side") or "BUY").upper()
+    entry_px = float(pos.get("entry_price", 0.0) or 0.0)
+    curr_px = float(pos.get("current_price", entry_px) or entry_px)
+    pnl_usd = float(pos.get("unrealized_pnl", 0.0) or 0.0)
+    pnl_pct = float(pos.get("unrealized_pnl_pct", 0.0) or 0.0)
+
+    prev_peak = float(high_water_marks.get(pid, pnl_pct))
+    peak_pnl_pct = round(max(prev_peak, pnl_pct), 2)
+    high_water_marks[pid] = peak_pnl_pct
+
+    should_close = False
+    trigger_type = "HOLD"
+    reason = ""
+
+    rsi14 = float(chart_sig.get("rsi14", 50.0))
+    trend = str(chart_sig.get("trend", "UNAVAILABLE"))
+    macd_hist = float(chart_sig.get("macd_hist", 0.0))
+    ema9 = float(chart_sig.get("ema9", 0.0))
+    ema21 = float(chart_sig.get("ema21", 0.0))
+
+    if asset_class == "Options":
+        opt_meta = pos.get("option_meta") or {}
+        exp_str = str(opt_meta.get("expiration") or "")
+        dte_rem = 999
+        if exp_str:
+            try:
+                dte_rem = (datetime.date.fromisoformat(exp_str) - datetime.date.today()).days
+            except Exception:
+                pass
+
+        stop_level_pct = -abs(cfg.options_stop_loss_pct)
+        target_level_pct = abs(cfg.options_take_profit_pct)
+        trailing_floor_pct = round(peak_pnl_pct - (cfg.trailing_drawdown_pct * 2.0), 2) if peak_pnl_pct >= 25.0 else stop_level_pct
+
+        if pnl_pct >= target_level_pct:
+            should_close = True
+            trigger_type = "TAKE_PROFIT"
+            reason = f"Take-Profit Target Hit (+{pnl_pct:.1f}% option gain >= +{target_level_pct:.0f}%)"
+        elif pnl_pct <= stop_level_pct:
+            should_close = True
+            trigger_type = "STOP_LOSS"
+            reason = f"Options Risk Stop Hit ({pnl_pct:.1f}% <= {stop_level_pct:.0f}%)"
+        elif dte_rem <= cfg.options_dte_exit:
+            should_close = True
+            trigger_type = "THETA_CLIFF"
+            reason = f"Theta Cliff Roll/Exit ({dte_rem} DTE <= {cfg.options_dte_exit})"
+        elif cfg.enable_trailing_stop and peak_pnl_pct >= 25.0 and pnl_pct <= trailing_floor_pct:
+            should_close = True
+            trigger_type = "TRAILING_LOCK"
+            reason = f"Option Trailing Profit Lock (Peak +{peak_pnl_pct:.1f}% -> {pnl_pct:.1f}%)"
+    elif asset_class == "Futures":
+        stop_level_pct = -abs(getattr(cfg, "futures_stop_loss_pct", 25.0))
+        target_level_pct = abs(getattr(cfg, "futures_take_profit_pct", 60.0))
+        fut_trail_act = 20.0
+        fut_trail_dd = 8.0
+        trailing_floor_pct = (
+            round(peak_pnl_pct - fut_trail_dd, 2)
+            if peak_pnl_pct >= fut_trail_act
+            else stop_level_pct
+        )
+
+        if pnl_pct <= stop_level_pct:
+            should_close = True
+            trigger_type = "STOP_LOSS"
+            reason = f"Futures Margin Stop Hit ({pnl_pct:.1f}% <= {stop_level_pct:.1f}%)"
+        elif pnl_pct >= target_level_pct:
+            should_close = True
+            trigger_type = "TAKE_PROFIT"
+            reason = f"Futures Profit-Taking Target Hit (+{pnl_pct:.1f}% >= +{target_level_pct:.0f}%)"
+        elif cfg.enable_trailing_stop and peak_pnl_pct >= fut_trail_act and pnl_pct <= trailing_floor_pct:
+            should_close = True
+            trigger_type = "TRAILING_LOCK"
+            reason = f"Futures Trailing Profit Lock (Peak +{peak_pnl_pct:.1f}% -> {pnl_pct:.1f}%)"
+    else:
+        strat_str = str(pos.get("strategy_type") or "").lower()
+        is_intraday_pos = bool(
+            getattr(cfg, "enable_day_trading_mode", False)
+            and any(tag in strat_str for tag in ("day-trade", "intraday", "orb", "leveraged", "scalp"))
+        )
+        eff_sl_pct = float(getattr(cfg, "intraday_stop_loss_pct", 4.0)) if is_intraday_pos else float(cfg.equity_stop_loss_pct)
+        eff_tp_pct = float(getattr(cfg, "intraday_take_profit_pct", 10.0)) if is_intraday_pos else float(cfg.equity_take_profit_pct)
+        eff_t_act = float(getattr(cfg, "intraday_trailing_activation_pct", 4.0)) if is_intraday_pos else float(cfg.trailing_activation_pct)
+        eff_t_dd = float(getattr(cfg, "intraday_trailing_drawdown_pct", 1.5)) if is_intraday_pos else float(cfg.trailing_drawdown_pct)
+
+        stop_level_pct = -abs(eff_sl_pct)
+        target_level_pct = abs(eff_tp_pct)
+        trailing_floor_pct = (
+            round(peak_pnl_pct - eff_t_dd, 2)
+            if peak_pnl_pct >= eff_t_act
+            else stop_level_pct
+        )
+
+        # Chart alignment check (for BUY vs SELL short)
+        chart_bearish_for_pos = (
+            (side == "BUY" and ema9 > 0 and ema21 > 0 and ema9 < ema21 and macd_hist < 0)
+            or (side == "SELL" and ema9 > 0 and ema21 > 0 and ema9 > ema21 and macd_hist > 0)
+        )
+
+        if pnl_pct <= stop_level_pct:
+            should_close = True
+            trigger_type = "STOP_LOSS"
+            reason = f"Hard Stop-Loss Hit ({pnl_pct:.1f}% <= {stop_level_pct:.1f}%)"
+        elif pnl_pct >= target_level_pct:
+            should_close = True
+            trigger_type = "TAKE_PROFIT"
+            reason = f"Equity Profit-Taking Target Hit (+{pnl_pct:.1f}% >= +{target_level_pct:.0f}%)"
+        elif cfg.enable_trailing_stop and peak_pnl_pct >= eff_t_act and pnl_pct <= trailing_floor_pct:
+            should_close = True
+            trigger_type = "TRAILING_LOCK"
+            reason = f"Trailing Profit Lock (Peak +{peak_pnl_pct:.1f}% -> {pnl_pct:.1f}%)"
+        elif pnl_pct >= cfg.overbought_pnl_pct and (
+            (side == "BUY" and rsi14 >= cfg.overbought_rsi)
+            or (side == "SELL" and rsi14 <= (100.0 - cfg.overbought_rsi))
+        ):
+            should_close = True
+            trigger_type = "OVERBOUGHT_LOCK"
+            reason = f"Extreme RSI Profit Lock (+{pnl_pct:.1f}%, RSI14={rsi14:.1f})"
+        elif cfg.enable_chart_breakdown_exit and pnl_pct <= (-3.0 if is_intraday_pos else -6.0) and chart_bearish_for_pos:
+            should_close = True
+            trigger_type = "CHART_BREAKDOWN"
+            reason = f"Chart Breakdown Exit ({pnl_pct:.1f}%, {trend}, MACD={macd_hist:+.3f})"
+        elif chart_bearish_for_pos and pnl_pct < 0:
+            trigger_type = "RISK_WARNING"
+        elif pnl_pct >= eff_t_act * 0.75:
+            trigger_type = "PROFIT_RUNNING"
+
+    # Compute visual stop & target price levels for Equities (used on charts)
+    if asset_class not in ("Options", "Futures") and entry_px > 0:
+        if side == "BUY":
+            stop_price = round(entry_px * (1.0 - abs(eff_sl_pct) / 100.0), 2)
+            target_price = round(entry_px * (1.0 + abs(eff_tp_pct) / 100.0), 2)
+            trailing_price = (
+                round(entry_px * (1.0 + trailing_floor_pct / 100.0), 2)
+                if peak_pnl_pct >= eff_t_act
+                else None
+            )
+        else:
+            stop_price = round(entry_px * (1.0 + abs(eff_sl_pct) / 100.0), 2)
+            target_price = round(entry_px * (1.0 - abs(eff_tp_pct) / 100.0), 2)
+            trailing_price = (
+                round(entry_px * (1.0 - trailing_floor_pct / 100.0), 2)
+                if peak_pnl_pct >= eff_t_act
+                else None
+            )
+    else:
+        stop_price = pos.get("stop_loss_price")
+        target_price = pos.get("take_profit_price")
+        trailing_price = None
+
+    return {
+        "position_id": pid,
+        "symbol": sym,
+        "display_symbol": pos.get("contract_symbol") or sym,
+        "asset_class": asset_class,
+        "side": side,
+        "quantity": float(pos.get("quantity", 0.0) or 0.0),
+        "entry_price": round(entry_px, 2),
+        "current_price": round(curr_px, 2),
+        "unrealized_pnl": round(pnl_usd, 2),
+        "unrealized_pnl_pct": round(pnl_pct, 2),
+        "peak_pnl_pct": peak_pnl_pct,
+        "trailing_floor_pct": trailing_floor_pct,
+        "dist_to_stop_pct": round(pnl_pct - stop_level_pct, 2),
+        "dist_to_target_pct": round(target_level_pct - pnl_pct, 2),
+        "stop_price": stop_price,
+        "target_price": target_price,
+        "trailing_price": trailing_price,
+        "rsi14": rsi14,
+        "trend": trend,
+        "momentum_score": int(chart_sig.get("momentum_score", 50)),
+        "should_close": should_close,
+        "trigger_type": trigger_type,
+        "close_reason": reason,
+    }
+
+
+class AutoPortfolioManager:
+    """
+    Integrated active portfolio automation & real-time chart monitor.
+    """
+
+    def __init__(
+        self,
+        engine: Optional[PaperTradingEngine] = None,
+        config_path: str = DEFAULT_CONFIG_PATH,
+        state_path: str = DEFAULT_STATE_PATH,
+        log_path: str = DEFAULT_LOG_PATH,
+        ai_cache_path: Optional[str] = None,
+    ):
+        self.engine = engine or get_paper_trading_engine()
+        self.config_path = config_path
+        self.state_path = state_path
+        self.log_path = log_path
+        self.scanner = AlgoOpportunityScanner()
+        resolved_ai_cache = ai_cache_path or (
+            DEFAULT_AI_CACHE_PATH
+            if state_path == DEFAULT_STATE_PATH
+            else os.path.join(os.path.dirname(state_path), "ai_committee_cache.json")
+        )
+        self.ai_committee = AIPortfolioCommittee(cache_path=resolved_ai_cache)
+
+    def get_config(self) -> AutoPilotConfig:
+        return load_auto_pilot_config(self.config_path)
+
+    def update_config(self, cfg: AutoPilotConfig) -> None:
+        save_auto_pilot_config(cfg, self.config_path)
+
+    def _sync_engine_leverage(self, cfg: AutoPilotConfig) -> None:
+        """Apply configured leverage cap to PaperTradingEngine when leverage > 1.0x is enabled."""
+        lev = float(getattr(cfg, "max_leverage_ratio", 1.0) or 1.0)
+        if lev > 1.0 and hasattr(self.engine, "set_leverage_rule"):
+            self.engine.set_leverage_rule(lev)
+
+    def analyze_invested_charts(
+        self,
+        portfolio_state: Optional[Dict[str, Any]] = None,
+        cfg: Optional[AutoPilotConfig] = None,
+        ohlcv_map: Optional[Dict[str, pd.DataFrame]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Batch-fetch intraday charts for all open positions and compute live technical signals,
+        trailing profit locks, and potential gain/loss metrics in one low-latency pass.
+        """
+        cfg = cfg or self.get_config()
+        state = portfolio_state or self.engine.load_portfolio()
+        positions = list(state.get("positions", []))
+        ap_state = load_auto_pilot_state(self.state_path)
+        hwm = dict(ap_state.get("high_water_marks", {}))
+
+        unique_syms = sorted({str(p.get("symbol") or "").strip().upper() for p in positions if p.get("symbol")})
+        if ohlcv_map is None:
+            ohlcv_map = batch_fetch_ohlcv(
+                unique_syms,
+                period=cfg.chart_period,
+                interval=cfg.chart_interval,
+            )
+
+        chart_frames: Dict[str, pd.DataFrame] = {}
+        chart_signals: Dict[str, Dict[str, Any]] = {}
+        mc_pos_specs: List[Dict[str, Any]] = []
+        for sym in unique_syms:
+            raw_df = ohlcv_map.get(sym, pd.DataFrame())
+            ind_df = compute_technical_indicators(raw_df)
+            chart_frames[sym] = ind_df
+            sig = summarize_chart_signal(ind_df, sym)
+            chart_signals[sym] = sig
+            with _CACHE_LOCK:
+                _LAST_SIGNAL_CACHE[sym] = sig
+            if not raw_df.empty and len(raw_df) >= 10:
+                c_list = [float(x) for x in raw_df["Close"].dropna().tolist()][-60:]
+                cal = calibrate_mc_params_from_closes(c_list, bias="LONG", momentum_score=sig["momentum_score"], rsi14=sig["rsi14"])
+                mc_pos_specs.append({"symbol": sym, **cal})
+
+        mc_pos_map: Dict[str, Dict[str, Any]] = {}
+        if mc_pos_specs and cfg.enable_mc_decision_engine:
+            mc_pos_map, _ = run_zero_latency_mc_batch(
+                mc_pos_specs,
+                horizon_days=cfg.mc_horizon_days,
+                n_paths=cfg.mc_paths,
+                stop_loss_pct=cfg.equity_stop_loss_pct,
+                take_profit_pct=cfg.equity_take_profit_pct,
+                min_win_prob_pct=cfg.mc_min_win_prob_pct,
+                max_cvar_95_pct=cfg.mc_max_cvar_95_pct,
+            )
+
+        evaluations: List[Dict[str, Any]] = []
+        for pos in positions:
+            sym = str(pos.get("symbol") or "").strip().upper()
+            sig = chart_signals.get(sym, {"ticker": sym, "available": False})
+            ev = evaluate_position_risk_and_chart(pos, sig, cfg, hwm)
+            mc_m = mc_pos_map.get(sym) or {}
+            ev["mc_prob_profit_pct"] = mc_m.get("mc_prob_profit_pct", 50.0)
+            ev["mc_expected_return_pct"] = mc_m.get("mc_expected_return_pct", 0.0)
+            ev["mc_cvar_95_pct"] = mc_m.get("mc_cvar_95_pct", 0.0)
+            ev["mc_verdict"] = mc_m.get("mc_verdict", "—")
+            evaluations.append(ev)
+
+        ap_state["high_water_marks"] = hwm
+        save_auto_pilot_state(ap_state, self.state_path)
+
+        return {
+            "evaluations": evaluations,
+            "chart_frames": chart_frames,
+            "chart_signals": chart_signals,
+            "high_water_marks": hwm,
+        }
+
+    def scan_opportunities(
+        self,
+        long_candidates: Optional[List[str]] = None,
+        short_candidates: Optional[List[str]] = None,
+        open_equity_symbols: Optional[set] = None,
+        ohlcv_daily_map: Optional[Dict[str, pd.DataFrame]] = None,
+        cfg: Optional[AutoPilotConfig] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Concurrently screen long and short alpha candidates using one batched 6mo daily download,
+        AlgoOpportunityScanner, technical momentum filters, and zero-latency vectorized Monte Carlo paths.
+        """
+        cfg = cfg or self.get_config()
+        longs = list(long_candidates or DEFAULT_LONG_CANDIDATES)
+        if getattr(cfg, "enable_leveraged_etfs", False) and long_candidates is None:
+            longs = list(dict.fromkeys(longs + DEFAULT_LEVERAGED_ETF_CANDIDATES))
+        shorts = list(short_candidates or DEFAULT_SHORT_CANDIDATES)
+        open_syms = open_equity_symbols or set()
+        all_cands = sorted(set(longs + shorts))
+
+        is_live_scan = ohlcv_daily_map is None
+        if ohlcv_daily_map is None:
+            ohlcv_daily_map = batch_fetch_ohlcv(all_cands, period="6mo", interval="1d", ttl_seconds=60.0)
+
+        intraday_map: Dict[str, pd.DataFrame] = {}
+        dts_bridge = DayTraderSkillBridge() if getattr(cfg, "enable_day_trading_mode", False) else None
+        if getattr(cfg, "enable_day_trading_mode", False) and is_live_scan:
+            intraday_map = batch_fetch_ohlcv(all_cands, period="2d", interval="5m", ttl_seconds=15.0)
+
+        opportunities: List[Dict[str, Any]] = []
+        mc_specs: List[Dict[str, Any]] = []
+        mc_stats_update: Dict[str, Dict[str, Any]] = {}
+        for sym in all_cands:
+            df = ohlcv_daily_map.get(sym, pd.DataFrame())
+            if df.empty or len(df) < 20:
+                continue
+            closes = [float(x) for x in df["Close"].dropna().tolist()][-90:]
+            if len(closes) < 20:
+                continue
+
+            scan_res = self.scanner.scan_ticker(sym, prices=closes, allow_synthetic=False)
+            ind_1d = compute_technical_indicators(df)
+            sig_1d = summarize_chart_signal(ind_1d, sym)
+            df_5m = intraday_map.get(sym, pd.DataFrame()) if intraday_map else pd.DataFrame()
+            if getattr(cfg, "enable_day_trading_mode", False) and not df_5m.empty and len(df_5m) >= 15:
+                ind_df = compute_technical_indicators(df_5m)
+                sig = summarize_chart_signal(ind_df, sym)
+                orb_status = "waiting"
+                if dts_bridge and dts_bridge.is_available():
+                    orb_res = dts_bridge.evaluate_intraday_entry_from_df(sym, df_5m, setup="orb", or_minutes=15, interval="5m")
+                    orb_status = str(orb_res.get("status") or "waiting")
+            else:
+                ind_df = ind_1d
+                sig = sig_1d
+                orb_status = "n/a"
+
+            bias = "SHORT" if (sym in shorts and sym not in longs) else "LONG"
+            avg_vol = float(df["Volume"].dropna().tail(20).mean()) if "Volume" in df.columns and not df["Volume"].dropna().empty else 1_000_000.0
+            cal = calibrate_mc_params_from_closes(
+                closes,
+                bias=bias,
+                momentum_score=sig["momentum_score"],
+                rsi14=sig["rsi14"],
+                avg_volume=avg_vol,
+                trend=sig["trend"],
+            )
+            mc_stats_update[sym] = cal
+            mc_specs.append({"symbol": sym, **cal})
+
+            opportunities.append({
+                "ticker": sym,
+                "bias": bias,
+                "already_open": sym in open_syms,
+                "is_leveraged_etf": sym in DEFAULT_LEVERAGED_ETF_CANDIDATES,
+                "orb_status": orb_status,
+                "spot_price": sig["last_close"] if (getattr(cfg, "enable_day_trading_mode", False) and sig.get("last_close", 0.0) > 0) else scan_res["spot_price"],
+                "avg_volume": avg_vol,
+                "committee_verdict": scan_res["committee_verdict"],
+                "pop_cf_pct": scan_res["pop_cf_pct"],
+                "expected_pnl_usd": scan_res["expected_pnl_usd"],
+                "half_kelly_pct": scan_res["half_kelly_allocation_pct"],
+                "cf_var_99_pct": scan_res["cf_var_99_daily_pct"],
+                "rsi14": sig["rsi14"],
+                "trend": sig["trend"],
+                "daily_trend": sig_1d["trend"],
+                "momentum_score": sig["momentum_score"],
+                "rvol": sig["rvol"],
+                "vwap20": sig.get("vwap20", 0.0),
+                "atr14": sig.get("atr14", 0.0),
+                "support_20": sig.get("support_20", 0.0),
+                "resistance_20": sig.get("resistance_20", 0.0),
+                "bb_position_pct": sig.get("bb_position_pct", 50.0),
+                "rationale": scan_res["rationale"],
+            })
+
+        mc_map: Dict[str, Dict[str, Any]] = {}
+        if mc_specs and cfg.enable_mc_decision_engine:
+            eff_sl = float(getattr(cfg, "intraday_stop_loss_pct", 4.0)) if getattr(cfg, "enable_day_trading_mode", False) else float(cfg.equity_stop_loss_pct)
+            eff_tp = float(getattr(cfg, "intraday_take_profit_pct", 10.0)) if getattr(cfg, "enable_day_trading_mode", False) else float(cfg.equity_take_profit_pct)
+            eff_h = 5 if getattr(cfg, "enable_day_trading_mode", False) else int(cfg.mc_horizon_days)
+            mc_map, _ = run_zero_latency_mc_batch(
+                mc_specs,
+                horizon_days=eff_h,
+                n_paths=cfg.mc_paths,
+                stop_loss_pct=eff_sl,
+                take_profit_pct=eff_tp,
+                min_win_prob_pct=cfg.mc_min_win_prob_pct,
+                max_cvar_95_pct=cfg.mc_max_cvar_95_pct,
+            )
+
+        for op in opportunities:
+            m = mc_map.get(op["ticker"]) or {}
+            op["mc_prob_profit_pct"] = m.get("mc_prob_profit_pct", op["pop_cf_pct"])
+            op["mc_expected_return_pct"] = m.get("mc_expected_return_pct", 0.0)
+            op["mc_expected_pnl_usd"] = m.get("mc_expected_pnl_usd", op["expected_pnl_usd"])
+            op["mc_var_95_pct"] = m.get("mc_var_95_pct", -op["cf_var_99_pct"])
+            op["mc_cvar_95_pct"] = m.get("mc_cvar_95_pct", -op["cf_var_99_pct"])
+            op["mc_sharpe_est"] = m.get("mc_sharpe_est", 0.0)
+            op["mc_kelly_pct"] = m.get("mc_kelly_pct", op["half_kelly_pct"])
+            op["mc_verdict"] = m.get("mc_verdict", "MC_DISABLED")
+            op["mc_compute_ms"] = m.get("mc_compute_ms", 0.0)
+
+        if mc_stats_update:
+            ap_state = load_auto_pilot_state(self.state_path)
+            cache = dict(ap_state.get("mc_stats_cache") or {})
+            cache.update(mc_stats_update)
+            ap_state["mc_stats_cache"] = cache
+            save_auto_pilot_state(ap_state, self.state_path)
+
+        opportunities.sort(
+            key=lambda x: (
+                1 if str(x.get("mc_verdict", "")).startswith("MC_STRONG_") else (1 if str(x.get("mc_verdict", "")) in ("MC_BUY", "MC_SELL_SHORT") else 0),
+                1 if x["committee_verdict"] == "APPROVED" else 0,
+                float(x.get("mc_sharpe_est", 0.0)),
+                float(x.get("mc_expected_pnl_usd", x["expected_pnl_usd"])),
+            ),
+            reverse=True,
+        )
+        return opportunities
+
+    def _score_cached_candidates_zero_latency(
+        self,
+        live_spots: Dict[str, float],
+        open_equity_symbols: set,
+        cfg: AutoPilotConfig,
+        ap_state: Dict[str, Any],
+    ) -> Tuple[List[Dict[str, Any]], float]:
+        """Score cached universe candidates using ONLY live spots in <2ms (zero network OHLCV fetch)."""
+        cache = ap_state.get("mc_stats_cache") or {}
+        if not cache or not live_spots:
+            return [], 0.0
+
+        specs: List[Dict[str, Any]] = []
+        meta_by_sym: Dict[str, Dict[str, Any]] = {}
+        for sym, cal in cache.items():
+            sym_u = str(sym).upper()
+            spot = float(live_spots.get(sym_u) or 0.0)
+            if spot <= 0 or sym_u in open_equity_symbols:
+                continue
+            anchor = float(cal.get("anchor_price") or spot)
+            # Subtle intraday dislocation adjustment bounded to +/-2.5 bps/day so drift stays realistic
+            intraday_shift = float(np.clip((spot - anchor) / max(anchor, 1e-4), -0.05, 0.05))
+            bias = str(cal.get("bias", "LONG")).upper()
+            mu_adj = float(cal.get("mu_daily", 0.0003)) + (0.005 * intraday_shift)
+            spec = {
+                "symbol": sym_u,
+                "mu_daily": float(np.clip(mu_adj, -0.008, 0.008)),
+                "sigma_daily": float(cal.get("sigma_daily", 0.018)),
+                "skewness": float(cal.get("skewness", 0.0)),
+                "bias": bias,
+            }
+            specs.append(spec)
+            meta_by_sym[sym_u] = {**cal, "spot_price": round(spot, 2), "bias": bias}
+
+        if not specs:
+            return [], 0.0
+
+        mc_map, mc_ms = run_zero_latency_mc_batch(
+            specs,
+            horizon_days=cfg.mc_horizon_days,
+            n_paths=cfg.mc_paths,
+            stop_loss_pct=cfg.equity_stop_loss_pct,
+            take_profit_pct=cfg.equity_take_profit_pct,
+            min_win_prob_pct=cfg.mc_min_win_prob_pct,
+            max_cvar_95_pct=cfg.mc_max_cvar_95_pct,
+        )
+
+        out: List[Dict[str, Any]] = []
+        for sym_u, m in mc_map.items():
+            c = meta_by_sym[sym_u]
+            out.append({
+                "ticker": sym_u,
+                "bias": c["bias"],
+                "already_open": False,
+                "spot_price": c["spot_price"],
+                "avg_volume": float(c.get("avg_volume") or 1_000_000.0),
+                "committee_verdict": "APPROVED" if m["mc_verdict"] in ("MC_STRONG_BUY", "MC_BUY", "MC_STRONG_SHORT", "MC_SELL_SHORT") else "REJECTED",
+                "pop_cf_pct": m["mc_prob_profit_pct"],
+                "expected_pnl_usd": m["mc_expected_pnl_usd"],
+                "half_kelly_pct": m["mc_kelly_pct"],
+                "cf_var_99_pct": abs(m["mc_cvar_95_pct"]),
+                "rsi14": float(c.get("rsi14", 50.0)),
+                "trend": str(c.get("trend") or "NEUTRAL").upper(),
+                "momentum_score": int(c.get("momentum_score", 50)),
+                "rationale": f"Zero-Latency MC ({m['mc_paths']} paths @ {mc_ms:.2f}ms): Win={m['mc_prob_profit_pct']:.1f}%, EV=${m['mc_expected_pnl_usd']:+,.0f}, Sharpe={m['mc_sharpe_est']:.2f}",
+                **m,
+            })
+
+        out.sort(
+            key=lambda x: (
+                1 if str(x.get("mc_verdict", "")).startswith("MC_STRONG_") else 0,
+                float(x.get("mc_sharpe_est", 0.0)),
+                float(x.get("mc_expected_pnl_usd", 0.0)),
+            ),
+            reverse=True,
+        )
+        return out, mc_ms
+
+    @staticmethod
+    def _audit_opportunities(
+        opportunities: List[Dict[str, Any]],
+        cfg: AutoPilotConfig,
+        ai_committee: Optional[Dict[str, Any]] = None,
+        cand_ai_map: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[List[Tuple[Dict[str, Any], Dict[str, Any]]], List[Dict[str, Any]]]:
+        """Audit candidate opportunities against quantitative, technical, and AI Committee rules."""
+        eligible_pairs: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+        all_audits: List[Dict[str, Any]] = []
+        for op in opportunities:
+            audit = audit_candidate_reasoning(
+                op=op,
+                cfg=cfg,
+                ai_committee=ai_committee,
+                cand_ai_map=cand_ai_map,
+            )
+            all_audits.append(audit)
+            if audit["eligible"]:
+                eligible_pairs.append((op, audit))
+        return eligible_pairs, all_audits
+
+    def _execute_mc_auto_deploy(
+        self,
+        pf_state: Dict[str, Any],
+        opportunities: List[Dict[str, Any]],
+        cfg: AutoPilotConfig,
+        allow_exec: bool,
+        eff_after_hours: bool,
+        cand_ai_map: Optional[Dict[str, Any]] = None,
+        quotes_override: Optional[Dict[str, float]] = None,
+        ai_committee: Optional[Dict[str, Any]] = None,
+        precomputed_audits: Optional[List[Tuple[Dict[str, Any], Dict[str, Any]]]] = None,
+    ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+        """Evaluate MC + Committee rules and execute top market entry if deployable cash/margin permits."""
+        acts, pf_state = self._execute_mc_auto_deploy_batch(
+            pf_state=pf_state,
+            opportunities=opportunities,
+            cfg=cfg,
+            allow_exec=allow_exec,
+            eff_after_hours=eff_after_hours,
+            cand_ai_map=cand_ai_map,
+            quotes_override=quotes_override,
+            ai_committee=ai_committee,
+            precomputed_audits=precomputed_audits,
+            max_entries=1,
+        )
+        return (acts[0] if acts else None), pf_state
+
+    def _execute_mc_auto_deploy_batch(
+        self,
+        pf_state: Dict[str, Any],
+        opportunities: List[Dict[str, Any]],
+        cfg: AutoPilotConfig,
+        allow_exec: bool,
+        eff_after_hours: bool,
+        cand_ai_map: Optional[Dict[str, Any]] = None,
+        quotes_override: Optional[Dict[str, float]] = None,
+        ai_committee: Optional[Dict[str, Any]] = None,
+        precomputed_audits: Optional[List[Tuple[Dict[str, Any], Dict[str, Any]]]] = None,
+        max_entries: Optional[int] = None,
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+        """Execute up to max_entries eligible equity/leveraged-ETF setups using cash or margin buying power."""
+        if not (allow_exec and cfg.auto_deploy_cash):
+            return [], pf_state
+
+        if precomputed_audits is not None:
+            eligible_pairs = precomputed_audits
+        else:
+            eligible_pairs, _ = self._audit_opportunities(
+                opportunities=opportunities,
+                cfg=cfg,
+                ai_committee=ai_committee,
+                cand_ai_map=cand_ai_map,
+            )
+
+        if not eligible_pairs:
+            return [], pf_state
+
+        entry_cap = max(1, int(max_entries if max_entries is not None else getattr(cfg, "max_new_entries_per_cycle", 1)))
+        max_pos = int(getattr(cfg, "max_open_positions", 24))
+        allow_margin = float(getattr(cfg, "max_leverage_ratio", 1.0) or 1.0) > 1.0
+        is_day_trade = bool(getattr(cfg, "enable_day_trading_mode", False))
+        actions_out: List[Dict[str, Any]] = []
+
+        for pick, pick_audit in eligible_pairs:
+            if len(actions_out) >= entry_cap:
+                break
+            if len(pf_state.get("positions", [])) >= max_pos:
+                break
+
+            cash = float(pf_state.get("cash_balance", 0.0) or 0.0)
+            reserved = float(pf_state.get("reserved_cash", 0.0) or 0.0)
+            default_bp = max(0.0, cash - reserved)
+            buying_power = float(pf_state.get("buying_power", default_bp) or 0.0)
+            if buying_power <= (cfg.cash_reserve_usd + cfg.min_deploy_buffer_usd):
+                break
+
+            total_eq = float(pf_state.get("total_equity", 1_000_000.0) or 1_000_000.0)
+            max_deploy_budget = min(buying_power - cfg.cash_reserve_usd, total_eq * cfg.max_deploy_equity_pct)
+            if max_deploy_budget < cfg.min_order_usd:
+                break
+
+            px = float(pick.get("spot_price") or 0.0)
+            if px <= 0:
+                continue
+
+            # Half-Kelly / MC-Kelly sizing clamped cleanly between min_order_usd and max_deploy_budget
+            kelly_frac = max(0.02, min(cfg.max_deploy_equity_pct, float(pick.get("mc_kelly_pct", pick.get("half_kelly_pct", 10.0)) or 10.0) / 100.0))
+            kelly_budget = total_eq * kelly_frac
+            deploy_budget = min(max_deploy_budget, max(cfg.min_order_usd, kelly_budget))
+            qty = int(deploy_budget // px)
+            if qty < 1:
+                continue
+
+            eff_sl_pct = float(getattr(cfg, "intraday_stop_loss_pct", 4.0)) if is_day_trade else float(cfg.equity_stop_loss_pct)
+            eff_tp_pct = float(getattr(cfg, "intraday_take_profit_pct", 10.0)) if is_day_trade else float(cfg.equity_take_profit_pct)
+            eff_dd_pct = float(getattr(cfg, "intraday_trailing_drawdown_pct", 1.5)) if is_day_trade else float(cfg.trailing_drawdown_pct)
+
+            exec_side = "SELL" if str(pick.get("bias", "LONG")).upper() == "SHORT" else "BUY"
+            if exec_side == "BUY":
+                sl_px = round(px * (1.0 - abs(eff_sl_pct) / 100.0), 2)
+                tp_px = round(px * (1.0 + abs(eff_tp_pct) / 100.0), 2)
+            else:
+                sl_px = round(px * (1.0 + abs(eff_sl_pct) / 100.0), 2)
+                tp_px = round(px * (1.0 - abs(eff_tp_pct) / 100.0), 2)
+
+            dts_meta: Dict[str, Any] = {"status": "DISABLED", "bypass_applied": False}
+            if getattr(cfg, "enforce_day_trader_skill", True):
+                dts = DayTraderSkillBridge()
+                if dts.is_available():
+                    dts_res = dts.plan_and_size_trade(
+                        symbol=pick["ticker"],
+                        entry_price=px,
+                        stop_loss_price=sl_px,
+                        take_profit_price=tp_px,
+                        equity_usd=total_eq,
+                        cash_usd=cash,
+                        side=exec_side,
+                        max_risk_per_trade_pct=float(getattr(cfg, "day_trader_max_risk_per_trade_pct", 2.0)),
+                        max_position_pct=max(20.0, float(cfg.max_deploy_equity_pct) * 100.0 + 5.0),
+                        min_reward_risk=float(getattr(cfg, "day_trader_min_rr", 1.5)),
+                        enforce_entry_window=False if eff_after_hours else False,
+                        existing_positions=pf_state.get("positions", []),
+                        allow_margin=allow_margin,
+                        buying_power_usd=buying_power,
+                    )
+                    dts_meta = {
+                        "status": dts_res.get("status"),
+                        "passed": dts_res.get("passed"),
+                        "reward_risk_ratio": dts_res.get("reward_risk_ratio"),
+                        "recommended_shares": dts_res.get("recommended_shares"),
+                        "max_loss_usd": dts_res.get("max_loss_usd"),
+                        "reasons": dts_res.get("reasons", []),
+                        "bypass_applied": False,
+                    }
+                    if not dts_res.get("passed"):
+                        bypass_ok, bypass_reason = _can_bypass_day_trader_block(
+                            dts_res=dts_res,
+                            audit=pick_audit,
+                            deploy_budget=qty * px,
+                            total_eq=total_eq,
+                            buying_power=buying_power,
+                            cfg=cfg,
+                        )
+                        if not bypass_ok:
+                            actions_out.append({
+                                "action": "DAY_TRADER_SKILL_BLOCK",
+                                "symbol": pick["ticker"],
+                                "qty": 0,
+                                "price": px,
+                                "mc_verdict": pick.get("mc_verdict"),
+                                "mc_compute_ms": pick.get("mc_compute_ms", 0.0),
+                                "day_trader_skill": dts_meta,
+                                "reasoning_audit": pick_audit,
+                                "ok": False,
+                                "msg": f"Blocked by day-trader-skill ({'; '.join(dts_res.get('reasons') or ['Risk limit'])}). Bypass denied: {bypass_reason}",
+                            })
+                            continue
+                        dts_meta["status"] = "BYPASSED_SOLID_REASONING"
+                        dts_meta["bypass_applied"] = True
+                        dts_meta["bypass_reason"] = bypass_reason
+                        dts_meta["original_block_reasons"] = list(dts_res.get("reasons") or [])
+                    else:
+                        rec_qty = int(dts_res.get("recommended_shares") or 0)
+                        if rec_qty >= 1:
+                            qty = min(qty, rec_qty)
+
+            if is_day_trade:
+                strat_label = "Day-Trade ORB Leveraged" if pick.get("is_leveraged_etf") else "Day-Trade Intraday Momentum"
+            else:
+                strat_label = "Zero-Latency MC Auto-Pilot" if cfg.enable_mc_decision_engine else "Integrated Auto-Pilot Alpha"
+
+            action_name = "OPEN_SHORT" if exec_side == "SELL" else "OPEN_LONG"
+            ok, msg, _ = self.engine.execute_trade(
+                symbol=pick["ticker"],
+                asset_class="Equities",
+                side=exec_side,
+                quantity=qty,
+                price=px,
+                strategy_type=strat_label,
+                stop_loss_price=sl_px,
+                take_profit_price=tp_px,
+                average_daily_volume=float(pick.get("avg_volume") or 1_000_000.0),
+                queue_if_closed=not bool(eff_after_hours),
+                thesis=(
+                    f"AutoPilot {pick.get('mc_verdict', 'APPROVED')} (MC Win={pick.get('mc_prob_profit_pct', pick.get('pop_cf_pct'))}%, "
+                    f"MC EV=${pick.get('mc_expected_pnl_usd', pick.get('expected_pnl_usd')):,.2f}, CVaR95={pick.get('mc_cvar_95_pct', 0):.1f}%, "
+                    f"Sharpe={pick.get('mc_sharpe_est', 0):.2f}, Trend={pick_audit.get('trend')}, Mom={pick_audit.get('momentum_score')}, "
+                    f"ORB={pick.get('orb_status', 'n/a')}, DTS={dts_meta.get('status')} R:R={dts_meta.get('reward_risk_ratio', 'N/A')})"
+                ),
+                invalidation_condition=f"Stop-loss -{eff_sl_pct:.1f}% (${sl_px:,.2f}) or trailing lock -{eff_dd_pct:.1f}%.",
+                review_date=(datetime.date.today() + datetime.timedelta(days=14 if is_day_trade else 60)).isoformat(),
+                enforce_journal_gate=True,
+            )
+            act_rec = {
+                "action": action_name,
+                "symbol": pick["ticker"],
+                "asset_class": "Equities",
+                "strategy_type": strat_label,
+                "qty": qty,
+                "price": px,
+                "mc_verdict": pick.get("mc_verdict"),
+                "mc_compute_ms": pick.get("mc_compute_ms", 0.0),
+                "day_trader_skill": dts_meta,
+                "reasoning_audit": pick_audit,
+                "ok": ok,
+                "msg": msg,
+            }
+            if ok:
+                pf_state = self.engine.mark_to_market(quotes=quotes_override)
+                if (
+                    quotes_override is None
+                    and cfg.mirror_to_alpaca
+                    and self._is_live_portfolio_engine()
+                ):
+                    ap_ok, ap_msg = self._mirror_open_to_alpaca(
+                        symbol=pick["ticker"],
+                        side=exec_side,
+                        spot_price=px,
+                        stop_loss_price=sl_px,
+                        take_profit_price=tp_px,
+                        cfg=cfg,
+                    )
+                    act_rec["alpaca_mirror"] = {"ok": ap_ok, "msg": ap_msg}
+            actions_out.append(act_rec)
+        return actions_out, pf_state
+
+    def _deploy_derivatives_setups(
+        self,
+        pf_state: Dict[str, Any],
+        opportunities: List[Dict[str, Any]],
+        cfg: AutoPilotConfig,
+        allow_exec: bool,
+        eff_after_hours: bool,
+        quotes_override: Optional[Dict[str, float]] = None,
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+        """
+        Deploy excess cash/margin into APPROVED high-convexity Derivatives setups:
+        1. Liquid Equity/Index Options (Calls on bullish momentum/ORB; Puts on bearish breakdowns).
+        2. Liquid CME/COMEX/NYMEX Futures (when enable_futures_auto_deploy=True).
+        """
+        if not (allow_exec and cfg.auto_deploy_cash and getattr(cfg, "enable_derivatives_auto_deploy", False)):
+            return [], pf_state
+        if quotes_override is not None:
+            # Skip live option-chain/futures network lookups during deterministic unit tests
+            return [], pf_state
+
+        max_pos = int(getattr(cfg, "max_open_positions", 24))
+        if len(pf_state.get("positions", [])) >= max_pos:
+            return [], pf_state
+
+        actions_out: List[Dict[str, Any]] = []
+        total_eq = float(pf_state.get("total_equity", 1_000_000.0) or 1_000_000.0)
+        deriv_pct = float(getattr(cfg, "derivatives_budget_pct", 0.05) or 0.05)
+
+        # 1. Options Deployment (1 bullish/bearish high-convexity contract per cycle max)
+        open_opt_keys = {
+            (
+                str((p.get("option_meta") or {}).get("underlying") or p.get("symbol") or "").upper(),
+                str((p.get("option_meta") or {}).get("option_type") or "").lower(),
+            )
+            for p in pf_state.get("positions", [])
+            if p.get("asset_class") == "Options"
+        }
+
+        opt_cands: List[Tuple[str, str, Dict[str, Any]]] = []
+        for op in opportunities:
+            sym = str(op.get("ticker") or "").upper()
+            if not sym or op.get("is_leveraged_etf"):
+                continue
+            trend = str(op.get("trend") or "").upper()
+            mom = int(op.get("momentum_score", 50) or 50)
+            rsi = float(op.get("rsi14", 50.0) or 50.0)
+            bias = str(op.get("bias") or "LONG").upper()
+            if bias == "LONG" and trend in ("UPTREND", "BULLISH_BREAKOUT") and mom >= 70 and 40.0 <= rsi <= 72.0:
+                if (sym, "call") not in open_opt_keys:
+                    opt_cands.append((sym, "call", op))
+            elif bias == "SHORT" and getattr(cfg, "allow_short_auto_deploy", False) and trend in ("DOWNTREND", "BEARISH_PULLBACK") and mom <= 30 and 20.0 <= rsi <= 60.0:
+                if (sym, "put") not in open_opt_keys:
+                    opt_cands.append((sym, "put", op))
+
+        if opt_cands and len(pf_state.get("positions", [])) < max_pos:
+            try:
+                from agents.options_greek_agent import OptionsGreekStrategist
+                from tools.multi_asset_data import MultiAssetDataEngine
+
+                mad = MultiAssetDataEngine(cache_ttl_seconds=30)
+                ogs = OptionsGreekStrategist()
+                today = datetime.date.today()
+                min_dte = max(
+                    int(getattr(cfg, "options_min_dte", 7)),
+                    int(getattr(cfg, "options_dte_exit", 10)) + 4,
+                )
+                max_dte = max(min_dte + 7, int(getattr(cfg, "options_max_dte", 35)))
+
+                for sym, opt_type, op in opt_cands[:3]:
+                    cash = float(pf_state.get("cash_balance", 0.0) or 0.0)
+                    reserved = float(pf_state.get("reserved_cash", 0.0) or 0.0)
+                    buying_power = float(pf_state.get("buying_power", max(0.0, cash - reserved)) or 0.0)
+                    opt_budget = min(buying_power - cfg.cash_reserve_usd, total_eq * deriv_pct)
+                    if opt_budget < 1500.0:
+                        break
+                    try:
+                        ch = mad.get_options_chain(sym)
+                        exps = ch.get("available_expirations") or []
+                        chosen_exp = None
+                        for e in exps:
+                            dte = (datetime.date.fromisoformat(e) - today).days
+                            if min_dte <= dte <= max_dte:
+                                chosen_exp = e
+                                break
+                        if not chosen_exp:
+                            continue
+                        if chosen_exp != ch.get("selected_expiration"):
+                            ch = mad.get_options_chain(sym, expiration=chosen_exp)
+                        spot = float(ch.get("underlying_price") or op.get("spot_price") or 0.0)
+                        raw_contracts = ch.get("calls", []) if opt_type == "call" else ch.get("puts", [])
+                        liquid = [
+                            c for c in raw_contracts
+                            if (c.get("open_interest") or 0) >= 100
+                            and float(c.get("mid") or 0.0) >= 0.50
+                            and (float(c.get("spread") or 0.0) / max(0.01, float(c.get("mid") or 1.0))) <= 0.18
+                        ]
+                        liquid.sort(key=lambda c: abs(float(c["strike"]) - spot))
+                        dte = max(1, (datetime.date.fromisoformat(chosen_exp) - today).days)
+                        picked_contract = None
+                        picked_greeks = None
+                        for c in liquid[:4]:
+                            iv = max(0.15, float(c.get("implied_volatility") or 0.45))
+                            an = ogs.analyze_contract(
+                                underlying_ticker=sym,
+                                spot_price=spot,
+                                strike_price=float(c["strike"]),
+                                time_to_expiry_years=dte / 365.0,
+                                volatility=iv,
+                                option_type=opt_type,
+                                market_premium=float(c["mid"]),
+                            )
+                            gr = an["greeks"]
+                            crit_flags = [rf for rf in (an.get("red_flags") or []) if rf.get("severity") == "CRITICAL"]
+                            if not crit_flags and 0.35 <= abs(float(gr.get("delta", 0.0))) <= 0.65:
+                                picked_contract = c
+                                picked_greeks = an
+                                break
+                        if not picked_contract or not picked_greeks:
+                            continue
+
+                        mid_px = float(picked_contract["mid"])
+                        contracts_qty = int(opt_budget // (mid_px * 100.0))
+                        if contracts_qty < 1:
+                            continue
+                        contracts_qty = min(contracts_qty, 50)
+                        sl_opt = round(mid_px * (1.0 - abs(cfg.options_stop_loss_pct) / 100.0), 2)
+                        tp_opt = round(mid_px * (1.0 + abs(cfg.options_take_profit_pct) / 100.0), 2)
+                        gr = picked_greeks["greeks"]
+                        ok_opt, msg_opt, _ = self.engine.execute_trade(
+                            symbol=sym,
+                            asset_class="Options",
+                            side="BUY",
+                            quantity=contracts_qty,
+                            price=mid_px,
+                            multiplier=100.0,
+                            strategy_type=f"Derivatives Convex {opt_type.title()}",
+                            stop_loss_price=sl_opt,
+                            take_profit_price=tp_opt,
+                            routing_venue="CBOE",
+                            queue_if_closed=not bool(eff_after_hours),
+                            contract_symbol=picked_contract["contract_symbol"],
+                            option_meta={
+                                "underlying": sym,
+                                "expiration": chosen_exp,
+                                "option_type": opt_type,
+                                "strike": float(picked_contract["strike"]),
+                                "volatility": float(picked_contract.get("implied_volatility") or 0.45),
+                                "dte_at_entry": dte,
+                            },
+                            thesis=(
+                                f"AutoPilot Derivatives {picked_contract['contract_symbol']} ({dte} DTE, "
+                                f"Delta={gr['delta']:+.2f}, Theta=${gr['theta_daily']:.2f}/d, "
+                                f"5m Trend={op.get('trend')}, Mom={op.get('momentum_score')}, ORB={op.get('orb_status', 'n/a')})"
+                            ),
+                            invalidation_condition=f"Options stop -{cfg.options_stop_loss_pct:.0f}% (${sl_opt:.2f}) or DTE <= {cfg.options_dte_exit}.",
+                            review_date=(today + datetime.timedelta(days=min(dte, 14))).isoformat(),
+                            enforce_journal_gate=True,
+                        )
+                        act_opt = {
+                            "action": "OPEN_OPTION",
+                            "symbol": sym,
+                            "contract_symbol": picked_contract["contract_symbol"],
+                            "asset_class": "Options",
+                            "qty": contracts_qty,
+                            "price": mid_px,
+                            "delta": gr["delta"],
+                            "ok": ok_opt,
+                            "msg": msg_opt,
+                        }
+                        if ok_opt:
+                            pf_state = self.engine.mark_to_market(quotes=quotes_override)
+                            if (
+                                quotes_override is None
+                                and cfg.mirror_to_alpaca
+                                and self._is_live_portfolio_engine()
+                            ):
+                                ap_ok, ap_msg = self._mirror_option_open_to_alpaca(
+                                    contract_symbol=picked_contract["contract_symbol"],
+                                    side="BUY",
+                                    mid_price=mid_px,
+                                    cfg=cfg,
+                                )
+                                act_opt["alpaca_mirror"] = {"ok": ap_ok, "msg": ap_msg}
+                        actions_out.append(act_opt)
+                        if ok_opt:
+                            break
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+
+        # 2. Futures Deployment (when enable_futures_auto_deploy=True)
+        if getattr(cfg, "enable_futures_auto_deploy", False) and len(pf_state.get("positions", [])) < max_pos:
+            try:
+                from tools.multi_asset_data import ASSET_SPECIFICATIONS, MultiAssetDataEngine
+
+                open_fut_syms = {
+                    str(p.get("symbol") or "").upper()
+                    for p in pf_state.get("positions", [])
+                    if p.get("asset_class") == "Futures"
+                }
+                cand_futs = [f for f in DEFAULT_FUTURES_CANDIDATES if f not in open_fut_syms]
+                if cand_futs:
+                    mad = MultiAssetDataEngine(cache_ttl_seconds=30)
+                    f_quotes = mad.get_futures_quotes(cand_futs, force_refresh=True)
+                    f_5m = batch_fetch_ohlcv(cand_futs, period="2d", interval="5m", ttl_seconds=15.0)
+                    f_1d = batch_fetch_ohlcv(cand_futs, period="6mo", interval="1d", ttl_seconds=60.0)
+
+                    best_fut = None
+                    best_score = -1.0
+                    for fq in f_quotes:
+                        sym = str(fq.get("symbol") or "").upper()
+                        df5 = f_5m.get(sym, pd.DataFrame())
+                        df1 = f_1d.get(sym, pd.DataFrame())
+                        if df5.empty or df1.empty or len(df1) < 20:
+                            continue
+                        sig5 = summarize_chart_signal(compute_technical_indicators(df5), sym)
+                        trend5 = str(sig5.get("trend") or "")
+                        mom5 = int(sig5.get("momentum_score", 50))
+                        rsi5 = float(sig5.get("rsi14", 50.0))
+                        side = None
+                        if trend5 in ("UPTREND", "BULLISH_BREAKOUT") and mom5 >= 75 and rsi5 <= 76.0:
+                            side = "BUY"
+                        elif getattr(cfg, "allow_short_auto_deploy", False) and trend5 in ("DOWNTREND", "BEARISH_PULLBACK") and mom5 <= 25 and rsi5 >= 24.0:
+                            side = "SELL"
+                        if not side:
+                            continue
+
+                        closes_1d = [float(x) for x in df1["Close"].dropna().tolist()][-90:]
+                        cal = calibrate_mc_params_from_closes(
+                            closes_1d,
+                            bias="LONG" if side == "BUY" else "SHORT",
+                            momentum_score=mom5,
+                            rsi14=rsi5,
+                            trend=trend5,
+                        )
+                        mc_res, _ = run_zero_latency_mc_batch(
+                            [{"symbol": sym, **cal}],
+                            horizon_days=5,
+                            n_paths=1000,
+                            stop_loss_pct=3.0,
+                            take_profit_pct=7.5,
+                            min_win_prob_pct=48.0,
+                            max_cvar_95_pct=15.0,
+                        )
+                        m_info = mc_res.get(sym) or {}
+                        ev_usd = float(m_info.get("mc_expected_pnl_usd", 0.0))
+                        if ev_usd > 0 and (mom5 + ev_usd / 100.0) > best_score:
+                            best_score = mom5 + ev_usd / 100.0
+                            best_fut = (fq, side, sig5, m_info)
+
+                    if best_fut:
+                        fq, side, sig5, m_info = best_fut
+                        sym = str(fq["symbol"]).upper()
+                        spec = ASSET_SPECIFICATIONS.get(sym, {})
+                        init_mgn = float(fq.get("initial_margin") or spec.get("initial_margin") or 10000.0)
+                        maint_mgn = float(spec.get("maintenance_margin") or (init_mgn * 0.90))
+                        mult = float(fq.get("multiplier") or spec.get("multiplier") or 1.0)
+                        last_px = float(fq.get("last_price") or 0.0)
+                        cash = float(pf_state.get("cash_balance", 0.0) or 0.0)
+                        reserved = float(pf_state.get("reserved_cash", 0.0) or 0.0)
+                        buying_power = float(pf_state.get("buying_power", max(0.0, cash - reserved)) or 0.0)
+                        fut_budget = min(buying_power - cfg.cash_reserve_usd, total_eq * deriv_pct)
+                        n_contracts = int(fut_budget // init_mgn)
+                        n_contracts = max(0, min(n_contracts, 3))
+                        if n_contracts >= 1 and last_px > 0:
+                            lev = float(fq.get("leverage_ratio") or 10.0)
+                            px_sl_pct = min(0.05, (abs(getattr(cfg, "futures_stop_loss_pct", 25.0)) / 100.0) / max(1.0, lev))
+                            px_tp_pct = min(0.12, (abs(getattr(cfg, "futures_take_profit_pct", 60.0)) / 100.0) / max(1.0, lev))
+                            sl_f = round(last_px * (1.0 - px_sl_pct if side == "BUY" else 1.0 + px_sl_pct), 2)
+                            tp_f = round(last_px * (1.0 + px_tp_pct if side == "BUY" else 1.0 - px_tp_pct), 2)
+                            ok_f, msg_f, _ = self.engine.execute_trade(
+                                symbol=sym,
+                                asset_class="Futures",
+                                side=side,
+                                quantity=n_contracts,
+                                price=last_px,
+                                multiplier=mult,
+                                margin_per_unit=init_mgn,
+                                maintenance_margin_per_unit=maint_mgn,
+                                strategy_type=f"Leveraged Futures {side}",
+                                stop_loss_price=sl_f,
+                                take_profit_price=tp_f,
+                                routing_venue=str(spec.get("exchange") or "CME"),
+                                queue_if_closed=False,
+                                thesis=(
+                                    f"AutoPilot Leveraged Futures {side} {n_contracts}x {sym} ({fq.get('name', sym)}, "
+                                    f"Lev={lev:.1f}x, 5m Trend={sig5['trend']}, Mom={sig5['momentum_score']}, "
+                                    f"MC EV=${m_info.get('mc_expected_pnl_usd', 0):,.2f})"
+                                ),
+                                invalidation_condition=f"Futures margin stop -{getattr(cfg, 'futures_stop_loss_pct', 25.0):.0f}% (${sl_f:,.2f}).",
+                                review_date=(datetime.date.today() + datetime.timedelta(days=7)).isoformat(),
+                                enforce_journal_gate=True,
+                            )
+                            actions_out.append({
+                                "action": "OPEN_FUTURES",
+                                "symbol": sym,
+                                "asset_class": "Futures",
+                                "side": side,
+                                "qty": n_contracts,
+                                "price": last_px,
+                                "initial_margin": init_mgn,
+                                "leverage_ratio": lev,
+                                "ok": ok_f,
+                                "msg": msg_f,
+                            })
+                            if ok_f:
+                                pf_state = self.engine.mark_to_market(quotes=quotes_override)
+            except Exception:
+                pass
+
+        return actions_out, pf_state
+
+    def _is_live_portfolio_engine(self) -> bool:
+        try:
+            return os.path.abspath(self.engine.portfolio_file) == os.path.abspath(PORTFOLIO_FILE)
+        except Exception:
+            return False
+
+    @staticmethod
+    def _mirror_open_to_alpaca(
+        symbol: str,
+        side: str,
+        spot_price: float,
+        stop_loss_price: float,
+        take_profit_price: float,
+        cfg: AutoPilotConfig,
+    ) -> Tuple[bool, str]:
+        """Mirror an equity entry onto the user's Alpaca Paper account with optional bracket stops."""
+        ap = AlpacaBrokerClient(is_paper=True)
+        if not ap.is_configured or spot_price <= 0:
+            return False, "Alpaca Paper API not configured."
+        sym = symbol.strip().upper()
+        try:
+            held_syms = {str(p.get("symbol") or "").upper() for p in ap.get_positions()}
+            open_syms = {str(o.get("symbol") or "").upper() for o in ap.get_orders(status="open")}
+            if sym in held_syms or sym in open_syms:
+                return False, f"Alpaca already holds or has an open order for {sym}."
+            acct = ap.get_account()
+            acct_eq = float(acct.get("equity_usd") or 0.0)
+            acct_cash = float(acct.get("cash_usd") or 0.0)
+            acct_bp = float(acct.get("buying_power_usd") or acct_cash)
+            eff_funds = acct_bp if float(getattr(cfg, "max_leverage_ratio", 1.0) or 1.0) > 1.0 else acct_cash
+            if acct_eq <= 0 or eff_funds < spot_price:
+                return False, f"Insufficient Alpaca Paper funds (${eff_funds:,.2f}) for {sym}."
+            budget = min(eff_funds * 0.85, acct_eq * float(cfg.max_deploy_equity_pct))
+            ap_qty = int(budget // spot_price)
+            if ap_qty < 1:
+                ap_qty = 1
+            if cfg.use_alpaca_bracket_orders:
+                ok, msg, _ = ap.submit_order(
+                    symbol=sym,
+                    quantity=ap_qty,
+                    side=side,
+                    order_type="market",
+                    time_in_force="day",
+                    order_class="bracket",
+                    take_profit_price=take_profit_price,
+                    stop_loss_price=stop_loss_price,
+                )
+                if ok:
+                    return True, msg
+            return ap.submit_order(
+                symbol=sym,
+                quantity=ap_qty,
+                side=side,
+                order_type="market",
+                time_in_force="day",
+            )[:2]
+        except Exception as exc:
+            return False, f"Alpaca mirror error: {exc}"
+
+    @staticmethod
+    def _mirror_option_open_to_alpaca(
+        contract_symbol: str,
+        side: str,
+        mid_price: float,
+        cfg: AutoPilotConfig,
+    ) -> Tuple[bool, str]:
+        """Mirror a single-leg OCC options order onto the user's Alpaca Paper account."""
+        ap = AlpacaBrokerClient(is_paper=True)
+        cc = (contract_symbol or "").strip().upper()
+        if not ap.is_configured or not cc or mid_price <= 0:
+            return False, "Alpaca Paper API not configured or invalid option contract."
+        try:
+            held_syms = {str(p.get("symbol") or "").upper() for p in ap.get_positions()}
+            open_syms = {str(o.get("symbol") or "").upper() for o in ap.get_orders(status="open")}
+            if cc in held_syms or cc in open_syms:
+                return False, f"Alpaca already holds or has an open order for {cc}."
+            acct = ap.get_account()
+            acct_eq = float(acct.get("equity_usd") or 0.0)
+            acct_cash = float(acct.get("cash_usd") or 0.0)
+            acct_bp = float(acct.get("buying_power_usd") or acct_cash)
+            eff_funds = min(acct_bp, max(acct_cash, acct_bp * 0.5))
+            if acct_eq <= 0 or eff_funds < (mid_price * 100.0):
+                return False, f"Insufficient Alpaca Paper funds (${eff_funds:,.2f}) for {cc}."
+            deriv_pct = float(getattr(cfg, "derivatives_budget_pct", 0.05) or 0.05)
+            budget = min(eff_funds * 0.85, acct_eq * deriv_pct)
+            ap_qty = int(budget // (mid_price * 100.0))
+            ap_qty = max(1, min(ap_qty, 10))
+            return ap.submit_order(
+                symbol=cc,
+                quantity=ap_qty,
+                side=side,
+                order_type="market",
+                asset_class="Options",
+                time_in_force="day",
+            )[:2]
+        except Exception as exc:
+            return False, f"Alpaca option mirror error: {exc}"
+
+    @staticmethod
+    def _mirror_close_to_alpaca(symbol: str) -> Tuple[bool, str]:
+        """Close an equity position on Alpaca Paper if currently open there."""
+        ap = AlpacaBrokerClient(is_paper=True)
+        if not ap.is_configured:
+            return False, "Alpaca Paper API not configured."
+        sym = symbol.strip().upper()
+        try:
+            held_syms = {str(p.get("symbol") or "").upper() for p in ap.get_positions()}
+            if sym not in held_syms:
+                return False, f"{sym} not open on Alpaca."
+            ok, msg, _ = ap.close_position(sym)
+            return ok, msg
+        except Exception as exc:
+            return False, f"Alpaca close mirror error: {exc}"
+
+    def run_cycle(
+        self,
+        execute_trades: bool = True,
+        force_after_hours: Optional[bool] = None,
+        min_cooldown_seconds: float = 0.0,
+        quotes_override: Optional[Dict[str, float]] = None,
+        intraday_ohlcv_override: Optional[Dict[str, pd.DataFrame]] = None,
+        daily_ohlcv_override: Optional[Dict[str, pd.DataFrame]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Run a full mark-to-market -> chart risk evaluation -> exit -> deploy cycle.
+        Protected by a thread lock and optional cooldown to avoid duplicate executions.
+        """
+        with _CYCLE_LOCK:
+            cfg = self.get_config()
+            self._sync_engine_leverage(cfg)
+            ap_state = load_auto_pilot_state(self.state_path)
+            now_epoch = time.time()
+
+            if min_cooldown_seconds > 0 and (now_epoch - float(ap_state.get("last_cycle_ts", 0.0))) < min_cooldown_seconds:
+                cached_summary = ap_state.get("last_summary")
+                if isinstance(cached_summary, dict):
+                    return {**cached_summary, "cooldown_skipped": True}
+
+            now_et = datetime.datetime.now(ZoneInfo("America/New_York"))
+            market_open = is_us_market_open(now_et)
+            allow_exec = execute_trades and (
+                market_open
+                or (force_after_hours if force_after_hours is not None else cfg.allow_after_hours_paper)
+            )
+
+            t0 = time.perf_counter()
+            pf_state = self.engine.mark_to_market(quotes=quotes_override)
+            chart_analysis = self.analyze_invested_charts(
+                portfolio_state=pf_state,
+                cfg=cfg,
+                ohlcv_map=intraday_ohlcv_override,
+            )
+
+            actions: List[Dict[str, Any]] = []
+            if allow_exec:
+                for ev in chart_analysis["evaluations"]:
+                    if ev["should_close"]:
+                        ok, msg, _ = self.engine.close_position(ev["position_id"], reason=ev["close_reason"])
+                        act_close = {
+                            "action": "CLOSE",
+                            "trigger_type": ev["trigger_type"],
+                            "position_id": ev["position_id"],
+                            "symbol": ev["symbol"],
+                            "ok": ok,
+                            "reason": ev["close_reason"],
+                            "msg": msg,
+                        }
+                        if ok and ev.get("asset_class") in ("Equities", "Options") and quotes_override is None and cfg.mirror_to_alpaca and self._is_live_portfolio_engine():
+                            mirror_sym = ev.get("display_symbol") if ev.get("asset_class") == "Options" else ev["symbol"]
+                            ap_ok, ap_msg = self._mirror_close_to_alpaca(mirror_sym)
+                            act_close["alpaca_mirror"] = {"ok": ap_ok, "msg": ap_msg}
+                        actions.append(act_close)
+                if actions:
+                    pf_state = self.engine.mark_to_market(quotes=quotes_override)
+
+            cash = float(pf_state.get("cash_balance", 0.0) or 0.0)
+            total_eq = float(pf_state.get("total_equity", 1_000_000.0) or 1_000_000.0)
+            open_eq_syms = {
+                str(p.get("symbol") or "").upper()
+                for p in pf_state.get("positions", [])
+                if p.get("asset_class") == "Equities"
+            }
+
+            opportunities = self.scan_opportunities(
+                open_equity_symbols=open_eq_syms,
+                ohlcv_daily_map=daily_ohlcv_override,
+                cfg=cfg,
+            )
+
+            # Evaluate deterministic quant agents (<10ms) and trigger non-blocking AI Committee cache refresh
+            spot_map = {
+                str(p.get("symbol") or "").upper(): float(p.get("current_price") or 0.0)
+                for p in pf_state.get("positions", [])
+                if p.get("asset_class") != "Options" and float(p.get("current_price") or 0.0) > 0
+            }
+            quant_committee = self.ai_committee.evaluate_quant_agents(pf_state, spot_prices=spot_map)
+            if quotes_override is None:
+                ai_committee_verdicts = self.ai_committee.trigger_async_review_if_stale(
+                    chart_analysis["evaluations"],
+                    opportunities,
+                    quant_committee,
+                )
+            else:
+                from tools.ai_portfolio_committee import load_ai_committee_cache
+                ai_committee_verdicts = load_ai_committee_cache(self.ai_committee.cache_path)
+
+            cand_ai_map = ai_committee_verdicts.get("candidate_verdicts") or {}
+            eff_after_hours = bool(force_after_hours if force_after_hours is not None else cfg.allow_after_hours_paper)
+            eligible_pairs, reasoning_audits = self._audit_opportunities(
+                opportunities=opportunities,
+                cfg=cfg,
+                ai_committee=ai_committee_verdicts,
+                cand_ai_map=cand_ai_map,
+            )
+            deploy_acts, pf_state = self._execute_mc_auto_deploy_batch(
+                pf_state=pf_state,
+                opportunities=opportunities,
+                cfg=cfg,
+                allow_exec=allow_exec,
+                eff_after_hours=eff_after_hours,
+                cand_ai_map=cand_ai_map,
+                quotes_override=quotes_override,
+                ai_committee=ai_committee_verdicts,
+                precomputed_audits=eligible_pairs,
+            )
+            if deploy_acts:
+                actions.extend(deploy_acts)
+
+            deriv_acts, pf_state = self._deploy_derivatives_setups(
+                pf_state=pf_state,
+                opportunities=opportunities,
+                cfg=cfg,
+                allow_exec=allow_exec,
+                eff_after_hours=eff_after_hours,
+                quotes_override=quotes_override,
+            )
+            if deriv_acts:
+                actions.extend(deriv_acts)
+
+            mc_compute_ms = max([float(op.get("mc_compute_ms") or 0.0) for op in opportunities] or [0.0])
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            summary = {
+                "timestamp_et": now_et.isoformat(),
+                "market_open": market_open,
+                "execution_enabled": allow_exec,
+                "latency_ms": elapsed_ms,
+                "mc_compute_ms": mc_compute_ms,
+                "total_equity": pf_state["total_equity"],
+                "cash_balance": pf_state["cash_balance"],
+                "buying_power": pf_state.get("buying_power", pf_state["cash_balance"]),
+                "total_invested": pf_state["total_invested"],
+                "gross_exposure": pf_state.get("gross_exposure", 0.0),
+                "net_exposure": pf_state.get("net_exposure", 0.0),
+                "leverage_ratio": pf_state.get("leverage_ratio", 0.0),
+                "unrealized_pnl": pf_state["total_unrealized_pnl"],
+                "realized_pnl": pf_state["total_realized_pnl"],
+                "portfolio_return_pct": pf_state["portfolio_return_pct"],
+                "open_positions": len(pf_state.get("positions", [])),
+                "actions_taken": actions,
+                "reasoning_audits": reasoning_audits[:10],
+                "evaluations": chart_analysis["evaluations"],
+                "top_opportunities": opportunities[:10],
+            }
+
+            latest_state = load_auto_pilot_state(self.state_path)
+            ap_state["mc_stats_cache"] = latest_state.get("mc_stats_cache", ap_state.get("mc_stats_cache", {}))
+            ap_state["last_cycle_ts"] = now_epoch
+            ap_state["last_summary"] = {
+                k: v for k, v in summary.items() if k not in ("evaluations", "top_opportunities")
+            }
+            save_auto_pilot_state(ap_state, self.state_path)
+            _append_log_record(
+                {k: v for k, v in summary.items() if k not in ("evaluations", "top_opportunities")},
+                log_path=self.log_path,
+            )
+
+            return {
+                **summary,
+                "chart_frames": chart_analysis["chart_frames"],
+                "chart_signals": chart_analysis["chart_signals"],
+                "opportunities": opportunities,
+                "portfolio_state": pf_state,
+                "quant_committee": quant_committee,
+                "ai_committee": ai_committee_verdicts,
+            }
+
+    @staticmethod
+    def fetch_fast_spots(symbols: List[str]) -> Dict[str, float]:
+        """
+        Fetch latest spot prices with Tier 2 WebSocket + Alpaca Data Snapshot priority:
+        1. Alpaca IEX WebSocket stream cache (<1ms when streaming live market ticks)
+        2. Alpaca Data v2 batched snapshots (~250ms single HTTP call for all US equities)
+        3. Concurrent persistent yf.Ticker pool fallback for futures/international/missing symbols
+        """
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        clean = sorted({str(s).strip().upper() for s in symbols if str(s).strip()})
+        if not clean:
+            return {}
+
+        out: Dict[str, float] = {}
+
+        # 1. Millisecond WebSocket stream cache
+        try:
+            stream = get_alpaca_stream()
+            if stream.is_connected:
+                out.update(stream.get_fresh_prices(clean, max_age_seconds=5.0))
+        except Exception:
+            pass
+
+        # 2. Alpaca Data v2 REST snapshots (~250ms batch) for remaining US equity symbols
+        missing = [s for s in clean if s not in out]
+        us_missing = [s for s in missing if "=" not in s and "." not in s]
+        if us_missing:
+            try:
+                ap = AlpacaBrokerClient(is_paper=True)
+                if ap.is_configured:
+                    out.update(ap.get_latest_snapshots(us_missing))
+            except Exception:
+                pass
+
+        remaining = [s for s in clean if s not in out]
+        if not remaining:
+            return out
+
+        def _get_one(sym: str) -> Tuple[str, Optional[float]]:
+            try:
+                with _CACHE_LOCK:
+                    t_obj = _TICKER_POOL.get(sym)
+                    if t_obj is None:
+                        t_obj = yf.Ticker(sym)
+                        _TICKER_POOL[sym] = t_obj
+                fi = getattr(t_obj, "fast_info", None)
+                if fi is not None:
+                    px = (
+                        getattr(fi, "last_price", None)
+                        or getattr(fi, "regularMarketPrice", None)
+                        or getattr(fi, "previous_close", None)
+                    )
+                    if px is not None and float(px) > 0:
+                        return sym, float(px)
+            except Exception:
+                pass
+            return sym, None
+
+        with ThreadPoolExecutor(max_workers=min(12, len(remaining))) as pool:
+            futs = [pool.submit(_get_one, sym) for sym in remaining]
+            for fut in as_completed(futs):
+                try:
+                    sym, px = fut.result()
+                    if px is not None and px > 0:
+                        out[sym] = px
+                except Exception:
+                    pass
+        return out
+
+    @staticmethod
+    def _build_fast_mtm_quotes(
+        positions: List[Dict[str, Any]],
+        spot_prices: Dict[str, float],
+        option_chain_ttl: float = 45.0,
+    ) -> Dict[str, float]:
+        """
+        Build a complete quotes map for PaperTradingEngine.mark_to_market(quotes=...):
+        - Equities/ETFs/Futures/Crypto use instant spot_prices.
+        - Options use cached option mark if < option_chain_ttl old, or instant Black-Scholes
+          repricing from the live underlying spot price (<1ms) so options react immediately
+          to underlying spikes without waiting for slow option_chain REST calls.
+        """
+        quotes: Dict[str, float] = {}
+        now_mono = time.monotonic()
+
+        for pos in positions:
+            pid = pos.get("position_id", "")
+            asset_class = str(pos.get("asset_class") or "Equities")
+            sym = str(pos.get("symbol") or "").strip().upper()
+            if not sym:
+                continue
+
+            if asset_class != "Options":
+                lookup_sym = f"{sym}=F" if (asset_class == "Futures" and "=" not in sym) else sym
+                if lookup_sym in spot_prices:
+                    quotes[sym] = spot_prices[lookup_sym]
+                elif sym in spot_prices:
+                    quotes[sym] = spot_prices[sym]
+                continue
+
+            # Options: prefer fresh cached option mark if very recent, else fast BSM from live underlying spot
+            with _CACHE_LOCK:
+                cached_opt = _OPTION_MARK_CACHE.get(pid)
+            if cached_opt and (now_mono - cached_opt[0]) < option_chain_ttl:
+                quotes[pid] = cached_opt[1]
+                continue
+
+            opt_meta = pos.get("option_meta") or {}
+            underlying = str(opt_meta.get("underlying") or sym).strip().upper()
+            expiry = str(opt_meta.get("expiration") or "").strip()
+            opt_type = str(opt_meta.get("option_type") or "").strip().lower()
+            strike = opt_meta.get("strike")
+            spot_u = spot_prices.get(underlying, 0.0)
+            if spot_u > 0 and expiry and strike is not None and opt_type in ("call", "put"):
+                try:
+                    from tools.calc.derivatives_math import BlackScholesEngine
+                    exp_dt = datetime.date.fromisoformat(expiry)
+                    rem_days = max(1, (exp_dt - datetime.date.today()).days)
+                    vol_u = float(opt_meta.get("volatility") or 0.35)
+                    rf_u = float(opt_meta.get("risk_free_rate") or 0.045)
+                    bsm_res = BlackScholesEngine.price_and_greeks(
+                        spot=spot_u,
+                        strike=float(strike),
+                        time_to_expiry=rem_days / 365.0,
+                        risk_free_rate=rf_u,
+                        volatility=vol_u,
+                        option_type=opt_type,
+                    )
+                    bsm_px = float(bsm_res.get("price") or 0.0)
+                    if bsm_px > 0 and pid:
+                        quotes[pid] = float(bsm_px)
+                        continue
+                except Exception:
+                    pass
+
+            # Fallback to current stored option price (never contaminate with underlying spot)
+            fallback_opt = float(pos.get("current_price", pos.get("entry_price", 0.0)) or 0.0)
+            if pid and fallback_opt > 0:
+                quotes[pid] = fallback_opt
+
+        return quotes
+
+    def run_fast_tick(
+        self,
+        execute_trades: bool = True,
+        force_after_hours: Optional[bool] = None,
+        quotes_override: Optional[Dict[str, float]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Ultra-low-latency Fast Risk Tick (<500ms warm):
+        1. Fetch only open-position spot quotes concurrently.
+        2. Re-price options instantaneously from live underlying spot via Black-Scholes.
+        3. Evaluate Stop-Loss, Trailing Profit Lock, Take-Profit, RSI Lock, and Theta Cliff.
+        4. Execute immediate protective closes if triggered.
+        Does NOT run slow 25-ticker opportunity scans or 5-day OHLCV chart downloads.
+        """
+        with _CYCLE_LOCK:
+            t0 = time.perf_counter()
+            cfg = self.get_config()
+            self._sync_engine_leverage(cfg)
+            now_et = datetime.datetime.now(ZoneInfo("America/New_York"))
+            market_open = is_us_market_open(now_et)
+            allow_exec = execute_trades and (
+                market_open
+                or (force_after_hours if force_after_hours is not None else cfg.allow_after_hours_paper)
+            )
+
+            pre_state = self.engine.load_portfolio()
+            positions = list(pre_state.get("positions", []))
+            ap_state = load_auto_pilot_state(self.state_path)
+
+            if quotes_override is not None:
+                fast_quotes = dict(quotes_override)
+                live_spots = {str(k).upper(): float(v) for k, v in quotes_override.items() if float(v or 0.0) > 0}
+            else:
+                spot_syms: List[str] = []
+                for pos in positions:
+                    ac = str(pos.get("asset_class") or "Equities")
+                    sym = str(pos.get("symbol") or "").strip().upper()
+                    if not sym:
+                        continue
+                    if ac == "Options":
+                        u = str((pos.get("option_meta") or {}).get("underlying") or sym).strip().upper()
+                        spot_syms.append(u)
+                    elif ac == "Futures" and "=" not in sym:
+                        spot_syms.append(f"{sym}=F")
+                    else:
+                        spot_syms.append(sym)
+                if allow_exec and cfg.auto_deploy_cash and cfg.enable_mc_decision_engine and cfg.mc_fast_tick_invest:
+                    for c_sym in list((ap_state.get("mc_stats_cache") or {}).keys())[:10]:
+                        spot_syms.append(str(c_sym).upper())
+                live_spots = self.fetch_fast_spots(spot_syms)
+                fast_quotes = self._build_fast_mtm_quotes(positions, live_spots)
+
+            pf_state = self.engine.mark_to_market(quotes=fast_quotes)
+            hwm = dict(ap_state.get("high_water_marks", {}))
+
+            evaluations: List[Dict[str, Any]] = []
+            for pos in pf_state.get("positions", []):
+                sym = str(pos.get("symbol") or "").strip().upper()
+                with _CACHE_LOCK:
+                    cached_sig = dict(_LAST_SIGNAL_CACHE.get(sym, {"ticker": sym, "available": False}))
+                ev = evaluate_position_risk_and_chart(pos, cached_sig, cfg, hwm)
+                evaluations.append(ev)
+
+            actions: List[Dict[str, Any]] = []
+            if allow_exec:
+                for ev in evaluations:
+                    if ev["should_close"]:
+                        exit_px = float(ev.get("current_price") or 0.0) or None
+                        ok, msg, _ = self.engine.close_position(
+                            ev["position_id"],
+                            exit_price=exit_px,
+                            reason=ev["close_reason"],
+                        )
+                        act_close = {
+                            "action": "CLOSE",
+                            "trigger_type": ev["trigger_type"],
+                            "position_id": ev["position_id"],
+                            "symbol": ev["symbol"],
+                            "ok": ok,
+                            "reason": ev["close_reason"],
+                            "msg": msg,
+                        }
+                        if ok and ev.get("asset_class") in ("Equities", "Options") and quotes_override is None and cfg.mirror_to_alpaca and self._is_live_portfolio_engine():
+                            mirror_sym = ev.get("display_symbol") if ev.get("asset_class") == "Options" else ev["symbol"]
+                            ap_ok, ap_msg = self._mirror_close_to_alpaca(mirror_sym)
+                            act_close["alpaca_mirror"] = {"ok": ap_ok, "msg": ap_msg}
+                        actions.append(act_close)
+                if actions:
+                    pf_state = self.engine.mark_to_market(quotes=fast_quotes)
+
+            mc_opps: List[Dict[str, Any]] = []
+            mc_compute_ms = 0.0
+            if cfg.enable_mc_decision_engine and cfg.mc_fast_tick_invest and live_spots:
+                open_eq_syms = {
+                    str(p.get("symbol") or "").upper()
+                    for p in pf_state.get("positions", [])
+                    if p.get("asset_class") == "Equities"
+                }
+                mc_opps, mc_compute_ms = self._score_cached_candidates_zero_latency(
+                    live_spots=live_spots,
+                    open_equity_symbols=open_eq_syms,
+                    cfg=cfg,
+                    ap_state=ap_state,
+                )
+                eff_after_hours = bool(force_after_hours if force_after_hours is not None else cfg.allow_after_hours_paper)
+                from tools.ai_portfolio_committee import load_ai_committee_cache
+                ai_cache = load_ai_committee_cache(self.ai_committee.cache_path)
+                deploy_act, pf_state = self._execute_mc_auto_deploy(
+                    pf_state=pf_state,
+                    opportunities=mc_opps,
+                    cfg=cfg,
+                    allow_exec=allow_exec,
+                    eff_after_hours=eff_after_hours,
+                    cand_ai_map=ai_cache.get("candidate_verdicts") or {},
+                    quotes_override=fast_quotes,
+                    ai_committee=ai_cache,
+                )
+                if deploy_act:
+                    actions.append(deploy_act)
+
+            ap_state["high_water_marks"] = hwm
+            save_auto_pilot_state(ap_state, self.state_path)
+
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            result = {
+                "mode": "FAST_TICK",
+                "timestamp_et": now_et.isoformat(),
+                "market_open": market_open,
+                "execution_enabled": allow_exec,
+                "latency_ms": elapsed_ms,
+                "mc_compute_ms": mc_compute_ms,
+                "mc_top_candidates": mc_opps[:5],
+                "total_equity": pf_state["total_equity"],
+                "cash_balance": pf_state["cash_balance"],
+                "total_invested": pf_state["total_invested"],
+                "unrealized_pnl": pf_state["total_unrealized_pnl"],
+                "realized_pnl": pf_state["total_realized_pnl"],
+                "portfolio_return_pct": pf_state["portfolio_return_pct"],
+                "open_positions": len(pf_state.get("positions", [])),
+                "actions_taken": actions,
+                "evaluations": evaluations,
+            }
+            if actions:
+                _append_log_record(
+                    {k: v for k, v in result.items() if k != "evaluations"},
+                    log_path=self.log_path,
+                )
+            return result
+
+    def run_slow_scan(
+        self,
+        execute_trades: bool = True,
+        force_after_hours: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """
+        Full 60s refresh: updates option-chain marks cache, refreshes intraday charts/signals,
+        runs 25-ticker opportunity scanner, and deploys excess cash into top APPROVED setups.
+        """
+        res = self.run_cycle(
+            execute_trades=execute_trades,
+            force_after_hours=force_after_hours,
+            min_cooldown_seconds=0.0,
+        )
+        # Seed _OPTION_MARK_CACHE from fresh MTM option marks
+        pf_state = res.get("portfolio_state") or self.engine.load_portfolio()
+        now_mono = time.monotonic()
+        with _CACHE_LOCK:
+            for pos in pf_state.get("positions", []):
+                if pos.get("asset_class") == "Options" and float(pos.get("current_price") or 0.0) > 0:
+                    _OPTION_MARK_CACHE[pos["position_id"]] = (now_mono, float(pos["current_price"]))
+        return res

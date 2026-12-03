@@ -109,8 +109,10 @@ def test_crypto_tca_maker_vs_taker():
 # 2. ALPACA BROKER CLIENT TESTS
 # =============================================================================
 
-def test_alpaca_simulation_mode_account():
-    client = AlpacaBrokerClient(is_paper=True)
+def test_alpaca_simulation_mode_account(monkeypatch):
+    monkeypatch.delenv("APCA_API_KEY_ID", raising=False)
+    monkeypatch.delenv("APCA_API_SECRET_KEY", raising=False)
+    client = AlpacaBrokerClient(is_paper=True, api_key="", secret_key="")
     assert client.is_configured is False
     acct = client.get_account()
     assert acct["status"] == "SIMULATED_ACTIVE"
@@ -119,8 +121,10 @@ def test_alpaca_simulation_mode_account():
     assert acct["buying_power_usd"] == 2000000.0
 
 
-def test_alpaca_simulation_order_execution():
-    client = AlpacaBrokerClient(is_paper=True)
+def test_alpaca_simulation_order_execution(monkeypatch):
+    monkeypatch.delenv("APCA_API_KEY_ID", raising=False)
+    monkeypatch.delenv("APCA_API_SECRET_KEY", raising=False)
+    client = AlpacaBrokerClient(is_paper=True, api_key="", secret_key="")
     ok, msg, res = client.submit_order(
         symbol="AAPL",
         quantity=50.0,

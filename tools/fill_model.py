@@ -90,6 +90,76 @@ class RealisticFillModel:
         return True, f"Market Open: Regular trading session active ({now_et.strftime('%H:%M:%S %Z')})."
 
     @classmethod
+    def compute_us_market_session_info(
+        cls,
+        current_time: Optional[datetime.datetime] = None,
+    ) -> Dict[str, Any]:
+        """Return structured US Equities/Options session clock and next open status."""
+        if current_time is None:
+            now_utc = datetime.datetime.now(datetime.timezone.utc)
+        elif current_time.tzinfo is None:
+            now_utc = current_time.replace(tzinfo=datetime.timezone.utc)
+        else:
+            now_utc = current_time.astimezone(datetime.timezone.utc)
+
+        now_et = now_utc.astimezone(ET_TZ)
+        wd = now_et.weekday()
+        tod = now_et.time()
+
+        if wd >= 5:
+            session_state = "WEEKEND"
+            days_ahead = (7 - wd) % 7
+            next_open_dt = (now_et + datetime.timedelta(days=days_ahead)).replace(
+                hour=9, minute=30, second=0, microsecond=0
+            )
+            is_open = False
+        elif tod < cls.MARKET_OPEN_TIME:
+            session_state = "PRE_MARKET"
+            next_open_dt = now_et.replace(hour=9, minute=30, second=0, microsecond=0)
+            is_open = False
+        elif tod >= cls.MARKET_CLOSE_TIME:
+            session_state = "AFTER_HOURS"
+            days_ahead = 3 if wd == 4 else 1
+            next_open_dt = (now_et + datetime.timedelta(days=days_ahead)).replace(
+                hour=9, minute=30, second=0, microsecond=0
+            )
+            is_open = False
+        else:
+            session_state = "OPEN"
+            next_open_dt = now_et
+            is_open = True
+
+        return {
+            "is_open": is_open,
+            "session_state": session_state,
+            "et_time_str": now_et.strftime("%Y-%m-%d %H:%M:%S %Z"),
+            "next_open_et": next_open_dt.strftime("%Y-%m-%d %H:%M %Z"),
+        }
+
+    @classmethod
+    def evaluate_stop_crossing(
+        cls,
+        side: str,
+        stop_price: float,
+        market_price: float,
+    ) -> Tuple[bool, str]:
+        """
+        Stop orders trigger only when market reaches or crosses the stop threshold:
+        - BUY stop (breakout / short cover): triggers if market_price >= stop_price.
+        - SELL stop (stop-loss / breakdown): triggers if market_price <= stop_price.
+        """
+        clean_side = (side or "SELL").strip().upper()
+        s_px = float(stop_price)
+        m_px = float(market_price)
+        if clean_side == "BUY":
+            if m_px >= s_px:
+                return True, f"Triggered: BUY stop ${s_px:,.2f} crossed at market ${m_px:,.2f}."
+            return False, f"Working: BUY stop ${s_px:,.2f} waiting (market ${m_px:,.2f} < stop)."
+        if m_px <= s_px:
+            return True, f"Triggered: SELL stop ${s_px:,.2f} crossed at market ${m_px:,.2f}."
+        return False, f"Working: SELL stop ${s_px:,.2f} waiting (market ${m_px:,.2f} > stop)."
+
+    @classmethod
     def check_quote_freshness(
         cls,
         quote_timestamp: Optional[Union[float, int, str, datetime.datetime]],
