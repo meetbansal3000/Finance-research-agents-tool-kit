@@ -51,13 +51,18 @@ D:\AI-Workspace\finance agents for research\
 ├── requirements.txt           # Pinned Python dependency lockfile
 ├── research_playbook_v2.md    # Master research workflows and standing rules
 ├── watchlist.txt              # Active research coverage watchlist
+├── dashboard.py               # Meridian Streamlit Enterprise Workstation & Financial Copilot
+├── agents_and_skills_catalog.xlsx # Master catalog of agents, skills, tools, and integrations
 ├── agents\
 │   ├── analyst.md             # Analyst agent specification & playbook workflow rules
 │   ├── analyst.py             # Analyst agent execution & error correction engine
 │   ├── verifier.md            # Verifier agent specification & audit rules
 │   ├── verifier.py            # Automated verification & re-fetch engine
 │   ├── skeptic.md             # Skeptic agent specification & thesis destruction rules
-│   └── skeptic.py             # Skeptic agent stress-testing engine
+│   ├── skeptic.py             # Skeptic agent stress-testing engine
+│   └── cross_asset_risk_officer.py # Cross-asset VaR & committee risk officer
+├── connectors\
+│   └── mcp_server.py          # JSON-RPC 2.0 / MCP Server exposing 12 research & quant tools
 ├── library\                   # Document store directory
 │   ├── filings\               # Ingested regulatory filings (10-K, 10-Q, 20-F)
 │   ├── transcripts\           # Earnings call transcripts
@@ -68,18 +73,30 @@ D:\AI-Workspace\finance agents for research\
 ├── reports\                   # Saved verified research reports & sidecar audits
 │   └── TICKER_YYYY-MM-DD\     # Automated pipeline dossier outputs
 ├── run_research.py            # Upgrade 4: End-to-end autonomous research orchestrator
-├── scripts\                   # Utility and live-extraction scripts
+├── scripts\                   # Utility, daemon, and catalog generation scripts
+│   ├── fast_risk_daemon.py    # Background Auto-Pilot & risk monitoring daemon
+│   ├── generate_agents_skills_catalog.py # Generates agents_and_skills_catalog.xlsx
 │   └── test_queries.py
 ├── tools\
 │   ├── ledger.py              # Immutable Provenance Ledger system with SHA-256 integrity
 │   ├── filing.py              # Audited filing extractor (SEC 10-K, NSE/BSE)
 │   ├── knowledge.py           # Upgrade 5: Chroma-powered local knowledge base engine
 │   ├── data_layer.py          # Upgrade 6: Multi-source fallback data layer & disk cache
+│   ├── quant_ai_builder.py    # AI-driven portfolio construction & conviction view builder
+│   ├── quant_lab_ui.py        # Modular Streamlit UI for Quant Lab
+│   ├── auto_portfolio_manager.py # Low-latency Auto-Pilot & live chart signal monitor
+│   ├── alpaca_committee_investor.py # 6-gate committee-gated Alpaca Paper investor
+│   ├── day_trader_skill.py    # Zero-modification bridge to day-trader-skill
+│   ├── risk_sentry.py         # Continuous autonomous Portfolio Risk Sentry
 │   └── calc\                  # Tested deterministic financial calculation toolkit
 │       ├── __init__.py
 │       ├── metrics.py         # YoY, CAGR, Margins, ROIC, ROE, FCF, Net Debt/EBITDA, EV
 │       ├── dcf.py             # Customizable DCF & Reverse DCF (implied growth)
-│       └── fx.py              # Timestamped multi-currency conversion with quote dates
+│       ├── fx.py              # Timestamped multi-currency conversion with quote dates
+│       ├── markowitz_opt.py   # Markowitz Efficient Frontier & Ledoit-Wolf shrinkage engine
+│       └── ma_crossover.py    # Strict no-lookahead 50/200 MA Crossover backtest engine
+├── views\                     # Modular Streamlit workstation tabs
+│   └── auto_portfolio_tab.py  # Integrated Live Auto-Pilot & Invested Chart Monitor tab
 └── tests\
     ├── test_calc.py           # Unit test suite for calculation tools
     ├── test_verifier.py       # Unit test suite for Verifier agent & ledger
@@ -87,7 +104,12 @@ D:\AI-Workspace\finance agents for research\
     ├── test_skeptic.py        # Unit test suite for Skeptic agent stress testing
     ├── test_pipeline.py       # Integration tests for run_research.py & correction round
     ├── test_knowledge.py      # Test suite for local knowledge base & evaluation queries
-    └── test_data_layer.py     # Test suite for multi-source fallback & disk caching
+    ├── test_data_layer.py     # Test suite for multi-source fallback & disk caching
+    ├── test_quant_lab.py      # Unit test suite for Markowitz, MA Crossover & AI Builder
+    ├── test_auto_portfolio_manager.py # Unit test suite for Auto-Pilot manager
+    ├── test_alpaca_committee_investor.py # Unit test suite for 6-gate Alpaca Committee
+    ├── test_day_trader_skill.py # Unit test suite for Day Trader Skill bridge
+    └── test_risk_sentry.py    # Unit test suite for Portfolio Risk Sentry
 ```
 
 ---
@@ -316,4 +338,81 @@ Upgrade 10 implements **Workflow 9** (Fundamental Screener) and historical portf
 ```powershell
 .\.venv\Scripts\python.exe tools/backtest.py
 ```
+
+---
+
+## 📈 Quant Lab (`/tools/calc/` & `/tools/quant_lab_ui.py`)
+
+The **Quant Lab** provides deterministic portfolio optimization, systematic trend-following backtesting, and AI-assisted portfolio construction both in the Streamlit workstation (`tools/quant_lab_ui.py`) and via programmatic/MCP interfaces:
+
+1. **Markowitz Efficient Frontier (`tools/calc/markowitz_opt.py`)**:
+   - Implements `ledoit_wolf_covariance` (Ledoit & Wolf 2004 analytical shrinkage toward a scaled identity target) alongside sample covariance estimation.
+   - `run_markowitz_optimization` computes bounded-simplex vectorized Monte Carlo simulations, analytical SLSQP efficient frontier points, minimum-volatility and maximum-Sharpe portfolios, and optional Black-Litterman-style agent conviction view blending.
+2. **50/200 MA Crossover Backtest (`tools/calc/ma_crossover.py`)**:
+   - `run_ma_crossover_backtest` enforces strict `t-1 -> t` signal execution (zero look-ahead bias), post-warmup trimming, warmup-aligned Buy-and-Hold benchmarking, and exact multiplicative transaction costs (`cost_bps_per_side`).
+   - Computes institutional telemetry: Total Return, CAGR, Annualized Volatility, Sharpe, Sortino, Calmar, Max Drawdown & Duration, Win Rate, Profit Factor, and Market Exposure.
+3. **AI Portfolio Builder (`tools/quant_ai_builder.py`)**:
+   - `generate_ai_conviction_views` blends annualized drift, 50/200 MA crossover regime signals (Golden Cross / Death Cross), and 60-day momentum tilts.
+   - `ai_construct_portfolio` bridges Markowitz optimization, `PortfolioRiskSentry` pre-trade auditing, and optional `PaperTradingEngine` order execution across curated baskets (`SUGGESTED_BASKETS`) and `POPULAR_COMPANIES`.
+4. **Modular Quant Lab UI (`tools/quant_lab_ui.py`)**:
+   - `render_quant_lab` delivers a two-tab Streamlit interface (**Markowitz Efficient Frontier & AI Builder** and **50/200 MA Crossover Backtest**) with interactive Plotly visualizations.
+
+---
+
+## 🤖 Financial Copilot, Auto-Pilot, Alpaca Committee & Risk Sentry
+
+### 1. Financial Copilot (`dashboard.py`)
+- Interactive conversational research module inside `dashboard.py` backed by **NVIDIA NIM** and **Vercel Gateway** models with zero-hallucination tool execution (live quotes, financial metrics, Markowitz portfolio construction, and MA crossover backtesting).
+
+### 2. Auto-Pilot & Live Chart Monitor (`tools/auto_portfolio_manager.py`, `views/auto_portfolio_tab.py`)
+- Low-latency automated portfolio manager and background daemon (`scripts/fast_risk_daemon.py`):
+  - Batched multi-ticker OHLCV fetching with short TTL memory caching.
+  - Technical chart monitoring per invested position (EMA 9/21, Bollinger Bands, RSI-14, MACD, ATR, VWAP, Support/Resistance, and High-Water Mark trailing stops).
+  - Potential gain/loss evaluation (Hard Stop, Trailing Profit Lock, Overbought Exit, Take-Profit Target, Options Theta Cliff, and Chart Breakdown Alerts) plus batched `AlgoOpportunityScanner` deployment.
+
+### 3. Alpaca Committee Investor (`tools/alpaca_committee_investor.py`)
+- Institutional **6-gate** workflow before dispatching integer-share bracket orders (TP/SL) to Alpaca Paper (`https://paper-api.alpaca.markets`):
+  1. **Audited Research Dossier Gate**: Verifies `PASS` / `PASS WITH FLAGS` status, positive DCF, Margin of Safety, and Skeptic verdict.
+  2. **ConvictionPipeline / WatchlistScreener Gate**: Enforces minimum conviction score and constructive stance.
+  3. **cuOpt `PortfolioQPOptimizer`**: Computes PSD-validated Markowitz / GMV weights with concentration caps and cash reserve.
+  4. **`CrossAssetRiskOfficer` Gate**: Requires 1-Day 99% Parametric VaR `< 4.0%` and zero `CRITICAL` risk flags.
+  5. **`ProvenanceLedger` Receipt**: Records deterministic `[LEDGER_XXXX]` HMAC-SHA256 audit trails across every gate and order.
+  6. **`AlpacaBrokerClient` Bracket Orders**: Cancels un-audited/rejected open orders and submits TP/SL bracket orders.
+
+### 4. Day Trader Skill (`tools/day_trader_skill.py`)
+- `DayTraderSkillBridge` provides a zero-modification integration bridge to `day-trader-skill` (`trader-entry/entry.py`, `trader-budget/size.py`, `trader-risk/check.py`, and its 11-module `SKILL.md` discipline), feeding intraday ORB/level entry timing, risk-per-trade share sizing, and hard `PASS/BLOCK` risk gates into Auto-Pilot and Alpaca Committee.
+
+### 5. Portfolio Risk Sentry (`tools/risk_sentry.py`)
+- `PortfolioRiskSentry` performs continuous autonomous risk surveillance over the live paper portfolio:
+  - Marks open positions to market using live quotes and audits `PaperTradingEngine` & `ProvenanceLedger` state.
+  - Computes empirical moments (Drift, Volatility, Skewness, Kurtosis), 95% & 99% Cornish-Fisher VaR, and tail asymmetry, flagging downside panic regimes (`Skewness < -0.60`, `Excess Kurtosis > 3.0`).
+  - Dispatches structured alerts (`CRITICAL`, `WARNING`, `ADVISORY`) to `alerts/risk_alerts.jsonl` with HMAC-SHA256 provenance logging.
+
+---
+
+## 🔌 Model Context Protocol (MCP) Server (`connectors/mcp_server.py`)
+
+`connectors/mcp_server.py` exposes a JSON-RPC 2.0 / MCP stdio server connecting the research workstation, quantitative engines, and `$1,000,000` paper trading portfolio to external AI clients. It registers **12 MCP tools** (10 core market/options/paper-trading/committee tools plus 2 Quant Lab tools):
+
+| Tool Name | Capability |
+| :--- | :--- |
+| `resolve_ticker` | Resolves company names or symbols to official tickers, live quotes, ATM strikes, and IV |
+| `get_live_quote` | Fetches real-time quote data for equities, ETFs, crypto, and commodities/futures |
+| `get_options_chain` | Retrieves live options expirations, strikes, bid/ask, OI, volume, PCR, and IV |
+| `calculate_options_greeks` | Computes Black-Scholes fair value and first/second-order Greeks |
+| `analyze_options_strategy` | Evaluates multi-leg options strategies (payoff curve, max profit/loss, breakevens) |
+| `simulate_econometric_probability` | Runs log-normal PDF/CDF cones, barrier hitting-time, POP, and Cornish-Fisher VaR/CVaR |
+| `execute_paper_trade` | Executes paper orders across Equities, Options, Futures, Crypto, and Fixed Income with HMAC receipt |
+| `get_paper_portfolio` | Retrieves real-time paper portfolio equity, cash, open positions, and realized/unrealized P&L |
+| `close_paper_position` | Closes an open paper position at specified or live market price and realizes P&L |
+| `run_multi_asset_committee` | Convenes the 5-Desk Multi-Asset Investment Committee for stress tests and CRO signoff |
+| `run_markowitz_optimization` | Runs Markowitz optimization with Ledoit-Wolf shrinkage, SLSQP frontier, AI views, and RiskSentry audit |
+| `run_ma_crossover_backtest` | Runs strict no-lookahead MA Crossover backtest with transaction costs and benchmark metrics |
+
+---
+
+## 📋 Agents & Skills Catalog (`agents_and_skills_catalog.xlsx`)
+
+The master workbook `agents_and_skills_catalog.xlsx` (generated and updated via `scripts/generate_agents_skills_catalog.py`) provides a structured inventory of the ecosystem's autonomous research agents, NVIDIA GPU & acceleration skills, global platform/system skills, built-in workflow skills, connected tool bridges, trigger mechanisms, and integration paths.
+
 
