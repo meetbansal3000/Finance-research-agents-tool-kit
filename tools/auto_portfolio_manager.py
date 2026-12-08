@@ -31,6 +31,7 @@ from tools.alpaca_stream import get_alpaca_stream
 from tools.broker_client import AlpacaBrokerClient
 from tools.calc.walk_forward_backtest import AlgoOpportunityScanner
 from tools.day_trader_skill import DayTraderSkillBridge
+from tools.gs_quant_bridge import GsQuantBridge
 from tools.paper_trading import PORTFOLIO_FILE, PaperTradingEngine, get_paper_trading_engine
 
 PROJECT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -38,14 +39,30 @@ DEFAULT_CONFIG_PATH = os.path.join(PROJECT_DIR, "journal", "auto_pilot_config.js
 DEFAULT_STATE_PATH = os.path.join(PROJECT_DIR, "journal", "auto_pilot_state.json")
 DEFAULT_LOG_PATH = os.path.join(PROJECT_DIR, "journal", "auto_pilot_log.jsonl")
 DEFAULT_DAEMON_STATUS_PATH = os.path.join(PROJECT_DIR, "journal", "fast_daemon_status.json")
+DEFAULT_DYNAMIC_WATCHLIST_PATH = os.path.join(PROJECT_DIR, "journal", "dynamic_watchlist.json")
 SIDECAR_LOG_PATH = r"C:\Users\HP\.gemini\config\sidecars\us-market-portfolio-manager\management_log.jsonl"
 
+CORE_BENCHMARK_SYMBOLS = {"SPY", "QQQ", "IWM", "GLD", "TLT"}
+
 DEFAULT_LONG_CANDIDATES = [
-    "MU", "NVDA", "APP", "META", "AVGO", "MSFT", "GOOGL",
-    "AMZN", "TSM", "AMD", "PLTR", "TSLA", "GLD", "XBI", "XLF", "AAPL", "QQQ", "SPY",
+    # Tech, AI & Semiconductors
+    "MU", "NVDA", "APP", "META", "AVGO", "MSFT", "GOOGL", "AMZN", "TSM", "AMD",
+    "PLTR", "TSLA", "AAPL", "ARM", "MRVL", "QCOM", "AMAT", "LRCX", "KLAC", "ANET",
+    "CRM", "ADBE", "PANW", "CRWD", "NOW", "SNOW", "NFLX",
+    # Financials, Payments & Fintech
+    "JPM", "GS", "MS", "V", "MA", "BLK", "HOOD", "SOFI", "XLF",
+    # Healthcare & Biotech
+    "UNH", "LLY", "NVO", "ISRG", "REGN", "VRTX", "XBI", "XLV",
+    # Energy, Industrials & Defense
+    "XOM", "CVX", "CAT", "GE", "LMT", "RTX", "BA", "XLE", "XLI",
+    # Consumer & Mobility
+    "COST", "WMT", "HD", "UBER", "ABNB", "SHOP",
+    # Broad Index, Sector & Macro ETFs
+    "SPY", "QQQ", "IWM", "DIA", "SMH", "XLK", "GLD", "SLV", "TLT", "USO",
 ]
 DEFAULT_SHORT_CANDIDATES = [
     "MRNA", "ORCL", "ENPH", "COIN", "MSTR", "RIVN", "LCID", "PLUG",
+    "SNAP", "CHWY", "BYND", "PTON", "AMC", "GME", "CVNA", "UPST",
 ]
 DEFAULT_LEVERAGED_ETF_CANDIDATES = [
     "TQQQ", "SQQQ", "SOXL", "SOXS", "UPRO", "NVDL",
@@ -551,6 +568,12 @@ class AutoPilotConfig:
     enable_derivatives_auto_deploy: bool = False
     enable_futures_auto_deploy: bool = False
     enable_leveraged_etfs: bool = False
+    enable_dynamic_watchlist: bool = True
+    watchlist_max_long_candidates: int = 45
+    watchlist_max_short_candidates: int = 18
+    watchlist_refresh_minutes: int = 30
+    enable_vol_adjusted_limits: bool = True
+    target_annual_vol_pct: float = 25.0
     max_leverage_ratio: float = 1.0
     max_new_entries_per_cycle: int = 1
     max_open_positions: int = 24
@@ -690,6 +713,93 @@ def audit_candidate_reasoning(
     }
 
 
+def compute_ticker_risk_adjusted_limit(
+    op: Dict[str, Any],
+    cfg: AutoPilotConfig,
+) -> Dict[str, Any]:
+    """
+    Dynamically scale per-ticker equity and derivatives allocation limits using:
+    - Annualized volatility (GsQuant vol or ATR-implied vol vs target_annual_vol_pct)
+    - Tail risk (95% CVaR)
+    - Risk-adjusted edge (Monte Carlo Sharpe & win probability)
+    - Dollar-volume liquidity & beta / leveraged-ETF haircut
+    """
+    base_eq = float(getattr(cfg, "max_deploy_equity_pct", 0.15) or 0.15)
+    base_deriv = float(getattr(cfg, "derivatives_budget_pct", 0.05) or 0.05)
+    sym = str(op.get("ticker") or "").upper()
+
+    if not getattr(cfg, "enable_vol_adjusted_limits", True):
+        return {
+            "ticker": sym,
+            "equity_limit_pct": base_eq,
+            "derivatives_limit_pct": base_deriv,
+            "risk_multiplier": 1.0,
+            "ann_vol_pct": float(op.get("gs_vol_pct") or 25.0),
+        }
+
+    spot = float(op.get("spot_price") or 0.0)
+    atr14 = float(op.get("atr14") or 0.0)
+    gs_vol = float(op.get("gs_vol_pct") or 0.0)
+    if gs_vol > 0:
+        ann_vol = gs_vol
+    elif atr14 > 0 and spot > 0:
+        ann_vol = (atr14 / spot) * np.sqrt(252.0) * 100.0
+    else:
+        ann_vol = 25.0
+
+    target_vol = max(10.0, float(getattr(cfg, "target_annual_vol_pct", 25.0) or 25.0))
+    vol_factor = float(np.clip(target_vol / max(10.0, ann_vol), 0.35, 1.35))
+
+    cvar_95 = abs(float(op.get("mc_cvar_95_pct", op.get("cf_var_99_pct", 12.0)) or 12.0))
+    tail_factor = float(np.clip(15.0 / cvar_95, 0.45, 1.0)) if cvar_95 > 15.0 else 1.0
+
+    sharpe = float(op.get("mc_sharpe_est", op.get("gs_sharpe", 0.35)) or 0.35)
+    win_prob = float(op.get("mc_prob_profit_pct", op.get("pop_cf_pct", 55.0)) or 55.0)
+    if sharpe >= 0.75 and win_prob >= 60.0:
+        edge_factor = 1.15
+    elif sharpe < 0.15:
+        edge_factor = 0.80
+    else:
+        edge_factor = 1.0
+
+    avg_vol = float(op.get("avg_volume") or 1_000_000.0)
+    dollar_vol = avg_vol * max(1.0, spot)
+    if dollar_vol >= 200_000_000.0:
+        liq_factor = 1.0
+    elif dollar_vol >= 50_000_000.0:
+        liq_factor = 0.85
+    else:
+        liq_factor = 0.65
+
+    beta = abs(float(op.get("gs_beta") or 1.0))
+    if op.get("is_leveraged_etf"):
+        beta_factor = 0.55
+    elif beta > 1.5:
+        beta_factor = 0.80
+    else:
+        beta_factor = 1.0
+
+    mult = float(np.clip(vol_factor * tail_factor * edge_factor * liq_factor * beta_factor, 0.25, 1.40))
+    eq_lim = round(float(np.clip(base_eq * mult, 0.03, 0.22)), 4)
+    deriv_lim = round(float(np.clip(base_deriv * mult, 0.015, 0.12)), 4)
+
+    return {
+        "ticker": sym,
+        "equity_limit_pct": eq_lim,
+        "derivatives_limit_pct": deriv_lim,
+        "risk_multiplier": round(mult, 3),
+        "ann_vol_pct": round(ann_vol, 2),
+        "cvar_95_pct": round(cvar_95, 2),
+        "factors": {
+            "vol": round(vol_factor, 2),
+            "tail": round(tail_factor, 2),
+            "edge": round(edge_factor, 2),
+            "liq": round(liq_factor, 2),
+            "beta": round(beta_factor, 2),
+        },
+    }
+
+
 def _can_bypass_day_trader_block(
     dts_res: Dict[str, Any],
     audit: Dict[str, Any],
@@ -785,6 +895,101 @@ def load_fast_daemon_status(status_path: str = DEFAULT_DAEMON_STATUS_PATH) -> Di
         except Exception:
             pass
     return {"running": False, "pid": None, "ticks": 0}
+
+
+def load_dynamic_watchlist(path: str = DEFAULT_DYNAMIC_WATCHLIST_PATH) -> Dict[str, Any]:
+    """Load the self-revising dynamic watchlist state from JSON."""
+    if os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    data.setdefault("longs", list(DEFAULT_LONG_CANDIDATES))
+                    data.setdefault("shorts", list(DEFAULT_SHORT_CANDIDATES))
+                    data.setdefault("ticker_stats", {})
+                    data.setdefault("last_discovery_ts", 0.0)
+                    data.setdefault("last_revision_et", None)
+                    return data
+        except Exception:
+            pass
+    return {
+        "longs": list(DEFAULT_LONG_CANDIDATES),
+        "shorts": list(DEFAULT_SHORT_CANDIDATES),
+        "ticker_stats": {},
+        "last_discovery_ts": 0.0,
+        "last_revision_et": None,
+    }
+
+
+def save_dynamic_watchlist(payload: Dict[str, Any], path: str = DEFAULT_DYNAMIC_WATCHLIST_PATH) -> None:
+    _atomic_write_json(path, payload)
+
+
+def _is_us_tradable_symbol(sym: str) -> bool:
+    s = str(sym or "").strip().upper()
+    if not s or len(s) > 6:
+        return False
+    if "." in s or "=" in s or "^" in s or "/" in s:
+        return False
+    return s.isalpha()
+
+
+def _load_external_watchlist_symbols() -> List[str]:
+    """Pull user-saved symbols from journal/watchlist.json and watchlist.txt."""
+    out: List[str] = []
+    try:
+        from tools.ticker_search import load_saved_watchlist
+        for s in load_saved_watchlist():
+            su = str(s or "").strip().upper()
+            if _is_us_tradable_symbol(su):
+                out.append(su)
+    except Exception:
+        pass
+    wl_txt = os.path.join(PROJECT_DIR, "watchlist.txt")
+    if os.path.isfile(wl_txt):
+        try:
+            with open(wl_txt, "r", encoding="utf-8") as f:
+                for line in f:
+                    raw = line.strip()
+                    if not raw or raw.startswith("#"):
+                        continue
+                    sym = raw.split("-")[0].split()[0].strip().upper()
+                    if _is_us_tradable_symbol(sym):
+                        out.append(sym)
+        except Exception:
+            pass
+    return list(dict.fromkeys(out))
+
+
+def discover_live_market_movers(max_per_bucket: int = 8) -> Dict[str, List[str]]:
+    """
+    Best-effort live discovery of liquid US market movers via yfinance screeners
+    (day_gainers, most_actives, day_losers). Never raises on network/API errors.
+    """
+    gainers: List[str] = []
+    losers: List[str] = []
+    if not hasattr(yf, "screen"):
+        return {"longs": gainers, "shorts": losers}
+
+    for q_name, target in (("day_gainers", gainers), ("most_actives", gainers), ("day_losers", losers)):
+        try:
+            res = yf.screen(q_name, count=max_per_bucket)
+            quotes = (res or {}).get("quotes") or []
+            for q in quotes:
+                sym = str(q.get("symbol") or "").strip().upper()
+                if not _is_us_tradable_symbol(sym):
+                    continue
+                px = float(q.get("regularMarketPrice") or 0.0)
+                vol = float(q.get("regularMarketVolume") or 0.0)
+                if px >= 5.0 and vol >= 500_000:
+                    target.append(sym)
+        except Exception:
+            continue
+
+    return {
+        "longs": list(dict.fromkeys(gainers))[: max_per_bucket * 2],
+        "shorts": list(dict.fromkeys(losers))[:max_per_bucket],
+    }
 
 
 def save_fast_daemon_status(status: Dict[str, Any], status_path: str = DEFAULT_DAEMON_STATUS_PATH) -> None:
@@ -1258,12 +1463,163 @@ class AutoPortfolioManager:
         self.state_path = state_path
         self.log_path = log_path
         self.scanner = AlgoOpportunityScanner()
+        self.gs_quant = GsQuantBridge()
         resolved_ai_cache = ai_cache_path or (
             DEFAULT_AI_CACHE_PATH
             if state_path == DEFAULT_STATE_PATH
             else os.path.join(os.path.dirname(state_path), "ai_committee_cache.json")
         )
         self.ai_committee = AIPortfolioCommittee(cache_path=resolved_ai_cache)
+        self.dynamic_watchlist_path = (
+            DEFAULT_DYNAMIC_WATCHLIST_PATH
+            if state_path == DEFAULT_STATE_PATH
+            else os.path.join(os.path.dirname(state_path), "dynamic_watchlist.json")
+        )
+
+    def get_active_candidate_universe(self, cfg: Optional[AutoPilotConfig] = None) -> Tuple[List[str], List[str], Dict[str, Any]]:
+        """
+        Build the active long/short candidate lists by combining:
+        1. Persisted self-revised dynamic watchlist (journal/dynamic_watchlist.json)
+        2. User watchlists (journal/watchlist.json + watchlist.txt)
+        3. Widened multi-sector baseline & periodic live market movers (when stale)
+        """
+        cfg = cfg or self.get_config()
+        if not getattr(cfg, "enable_dynamic_watchlist", True):
+            return list(DEFAULT_LONG_CANDIDATES), list(DEFAULT_SHORT_CANDIDATES), {"enabled": False}
+
+        dw = load_dynamic_watchlist(self.dynamic_watchlist_path)
+        now_ts = time.time()
+        refresh_sec = max(60.0, float(getattr(cfg, "watchlist_refresh_minutes", 30) or 30) * 60.0)
+        last_disc = float(dw.get("last_discovery_ts") or 0.0)
+
+        discovered = {"longs": [], "shorts": []}
+        if (now_ts - last_disc) >= refresh_sec:
+            discovered = discover_live_market_movers(max_per_bucket=8)
+            dw["last_discovery_ts"] = now_ts
+
+        ext_syms = _load_external_watchlist_symbols()
+        max_longs = max(15, int(getattr(cfg, "watchlist_max_long_candidates", 45) or 45))
+        max_shorts = max(8, int(getattr(cfg, "watchlist_max_short_candidates", 18) or 18))
+
+        merged_longs = list(dict.fromkeys(
+            list(CORE_BENCHMARK_SYMBOLS)
+            + ext_syms
+            + discovered["longs"]
+            + list(dw.get("longs") or [])
+            + list(DEFAULT_LONG_CANDIDATES)
+        ))[:max_longs]
+
+        merged_shorts = list(dict.fromkeys(
+            discovered["shorts"]
+            + list(dw.get("shorts") or [])
+            + list(DEFAULT_SHORT_CANDIDATES)
+        ))[:max_shorts]
+
+        if discovered["longs"] or discovered["shorts"] or (now_ts - last_disc) >= refresh_sec:
+            dw["longs"] = merged_longs
+            dw["shorts"] = merged_shorts
+            save_dynamic_watchlist(dw, self.dynamic_watchlist_path)
+
+        return merged_longs, merged_shorts, {
+            "enabled": True,
+            "long_count": len(merged_longs),
+            "short_count": len(merged_shorts),
+            "discovered_longs": discovered["longs"],
+            "discovered_shorts": discovered["shorts"],
+        }
+
+    def revise_dynamic_watchlist(
+        self,
+        opportunities: List[Dict[str, Any]],
+        portfolio_state: Optional[Dict[str, Any]] = None,
+        cfg: Optional[AutoPilotConfig] = None,
+    ) -> Dict[str, Any]:
+        """
+        Score scanned opportunities, promote strong/liquid setups, and prune/cool down
+        chronically weak or illiquid symbols while preserving core benchmarks and open positions.
+        """
+        cfg = cfg or self.get_config()
+        if not getattr(cfg, "enable_dynamic_watchlist", True):
+            return {"enabled": False, "revised": False}
+
+        dw = load_dynamic_watchlist(self.dynamic_watchlist_path)
+        stats = dw.get("ticker_stats") or {}
+        open_syms = {
+            str(p.get("symbol") or "").upper()
+            for p in (portfolio_state or {}).get("positions", [])
+            if p.get("symbol")
+        }
+        protected = set(CORE_BENCHMARK_SYMBOLS) | open_syms | set(_load_external_watchlist_symbols())
+
+        scored_longs: List[Tuple[float, str]] = []
+        scored_shorts: List[Tuple[float, str]] = []
+        pruned: List[str] = []
+
+        for op in opportunities:
+            sym = str(op.get("ticker") or "").upper()
+            if not sym or op.get("is_leveraged_etf"):
+                continue
+            bias = str(op.get("bias") or "LONG").upper()
+            mom = int(op.get("momentum_score", 50) or 50)
+            avg_vol = float(op.get("avg_volume", 0.0) or 0.0)
+            mc_ev = float(op.get("mc_expected_pnl_usd", op.get("expected_pnl_usd", 0.0)) or 0.0)
+            trend = str(op.get("trend") or "NEUTRAL").upper()
+
+            st_row = stats.get(sym) or {"misses": 0}
+            is_healthy = avg_vol >= 400_000 and (
+                (bias == "LONG" and mom >= 40 and trend != "DOWNTREND")
+                or (bias == "SHORT" and mom <= 60 and trend not in ("UPTREND", "BULLISH_BREAKOUT"))
+            )
+            if is_healthy or mc_ev > 0:
+                st_row["misses"] = 0
+            else:
+                st_row["misses"] = int(st_row.get("misses", 0)) + 1
+            st_row["last_momentum"] = mom
+            st_row["last_mc_ev_usd"] = round(mc_ev, 2)
+            stats[sym] = st_row
+
+            if st_row["misses"] >= 4 and sym not in protected:
+                pruned.append(sym)
+                continue
+
+            rank_score = (mom if bias == "LONG" else (100 - mom)) + (mc_ev / 250.0)
+            if bias == "SHORT":
+                scored_shorts.append((rank_score, sym))
+            else:
+                scored_longs.append((rank_score, sym))
+
+        scored_longs.sort(key=lambda x: x[0], reverse=True)
+        scored_shorts.sort(key=lambda x: x[0], reverse=True)
+
+        max_longs = max(15, int(getattr(cfg, "watchlist_max_long_candidates", 45) or 45))
+        max_shorts = max(8, int(getattr(cfg, "watchlist_max_short_candidates", 18) or 18))
+
+        new_longs = list(dict.fromkeys(
+            list(CORE_BENCHMARK_SYMBOLS)
+            + [s for _, s in scored_longs]
+            + [s for s in (dw.get("longs") or []) if s not in pruned]
+            + list(DEFAULT_LONG_CANDIDATES)
+        ))[:max_longs]
+
+        new_shorts = list(dict.fromkeys(
+            [s for _, s in scored_shorts]
+            + [s for s in (dw.get("shorts") or []) if s not in pruned]
+            + list(DEFAULT_SHORT_CANDIDATES)
+        ))[:max_shorts]
+
+        dw["longs"] = new_longs
+        dw["shorts"] = new_shorts
+        dw["ticker_stats"] = stats
+        dw["last_revision_et"] = datetime.datetime.now(ZoneInfo("America/New_York")).isoformat()
+        save_dynamic_watchlist(dw, self.dynamic_watchlist_path)
+
+        return {
+            "enabled": True,
+            "revised": True,
+            "long_count": len(new_longs),
+            "short_count": len(new_shorts),
+            "pruned": pruned,
+        }
 
     def get_config(self) -> AutoPilotConfig:
         return load_auto_pilot_config(self.config_path)
@@ -1316,6 +1672,14 @@ class AutoPortfolioManager:
                 c_list = [float(x) for x in raw_df["Close"].dropna().tolist()][-60:]
                 cal = calibrate_mc_params_from_closes(c_list, bias="LONG", momentum_score=sig["momentum_score"], rsi14=sig["rsi14"])
                 mc_pos_specs.append({"symbol": sym, **cal})
+                if len(c_list) >= 20 and self.gs_quant.is_available():
+                    try:
+                        gs_m = self.gs_quant.analyze_return_series(c_list)
+                        sig["gs_sharpe"] = gs_m.get("sharpe_ratio", 0.0)
+                        sig["gs_vol_pct"] = gs_m.get("annualized_vol_pct", 0.0)
+                        sig["gs_max_dd_pct"] = gs_m.get("max_drawdown_pct", 0.0)
+                    except Exception:
+                        pass
 
         mc_pos_map: Dict[str, Dict[str, Any]] = {}
         if mc_pos_specs and cfg.enable_mc_decision_engine:
@@ -1364,10 +1728,13 @@ class AutoPortfolioManager:
         AlgoOpportunityScanner, technical momentum filters, and zero-latency vectorized Monte Carlo paths.
         """
         cfg = cfg or self.get_config()
-        longs = list(long_candidates or DEFAULT_LONG_CANDIDATES)
+        if long_candidates is None and short_candidates is None and ohlcv_daily_map is None and getattr(cfg, "enable_dynamic_watchlist", True):
+            longs, shorts, _ = self.get_active_candidate_universe(cfg)
+        else:
+            longs = list(long_candidates or DEFAULT_LONG_CANDIDATES)
+            shorts = list(short_candidates or DEFAULT_SHORT_CANDIDATES)
         if getattr(cfg, "enable_leveraged_etfs", False) and long_candidates is None:
             longs = list(dict.fromkeys(longs + DEFAULT_LEVERAGED_ETF_CANDIDATES))
-        shorts = list(short_candidates or DEFAULT_SHORT_CANDIDATES)
         open_syms = open_equity_symbols or set()
         all_cands = sorted(set(longs + shorts))
 
@@ -1379,6 +1746,13 @@ class AutoPortfolioManager:
         dts_bridge = DayTraderSkillBridge() if getattr(cfg, "enable_day_trading_mode", False) else None
         if getattr(cfg, "enable_day_trading_mode", False) and is_live_scan:
             intraday_map = batch_fetch_ohlcv(all_cands, period="2d", interval="5m", ttl_seconds=15.0)
+
+        spy_df = ohlcv_daily_map.get("SPY", pd.DataFrame())
+        spy_closes = (
+            [float(x) for x in spy_df["Close"].dropna().tolist()][-90:]
+            if not spy_df.empty and "Close" in spy_df.columns
+            else None
+        )
 
         opportunities: List[Dict[str, Any]] = []
         mc_specs: List[Dict[str, Any]] = []
@@ -1392,6 +1766,13 @@ class AutoPortfolioManager:
                 continue
 
             scan_res = self.scanner.scan_ticker(sym, prices=closes, allow_synthetic=False)
+            gs_metrics: Dict[str, Any] = {}
+            if self.gs_quant.is_available():
+                try:
+                    bench = spy_closes if (spy_closes and len(spy_closes) == len(closes) and sym != "SPY") else None
+                    gs_metrics = self.gs_quant.analyze_return_series(closes, benchmark_closes=bench)
+                except Exception:
+                    gs_metrics = {}
             ind_1d = compute_technical_indicators(df)
             sig_1d = summarize_chart_signal(ind_1d, sym)
             df_5m = intraday_map.get(sym, pd.DataFrame()) if intraday_map else pd.DataFrame()
@@ -1443,6 +1824,12 @@ class AutoPortfolioManager:
                 "support_20": sig.get("support_20", 0.0),
                 "resistance_20": sig.get("resistance_20", 0.0),
                 "bb_position_pct": sig.get("bb_position_pct", 50.0),
+                "gs_sharpe": float(gs_metrics.get("sharpe_ratio", 0.0) or 0.0),
+                "gs_vol_pct": float(gs_metrics.get("annualized_vol_pct", 0.0) or 0.0),
+                "gs_max_dd_pct": float(gs_metrics.get("max_drawdown_pct", 0.0) or 0.0),
+                "gs_var_95_pct": float(gs_metrics.get("var_95_daily_pct", 0.0) or 0.0),
+                "gs_beta": gs_metrics.get("beta_vs_benchmark"),
+                "gs_engine": gs_metrics.get("engine_tag", "UNAVAILABLE"),
                 "rationale": scan_res["rationale"],
             })
 
@@ -1668,7 +2055,9 @@ class AutoPortfolioManager:
                 break
 
             total_eq = float(pf_state.get("total_equity", 1_000_000.0) or 1_000_000.0)
-            max_deploy_budget = min(buying_power - cfg.cash_reserve_usd, total_eq * cfg.max_deploy_equity_pct)
+            limit_info = compute_ticker_risk_adjusted_limit(pick, cfg)
+            ticker_eq_cap_pct = float(limit_info["equity_limit_pct"])
+            max_deploy_budget = min(buying_power - cfg.cash_reserve_usd, total_eq * ticker_eq_cap_pct)
             if max_deploy_budget < cfg.min_order_usd:
                 break
 
@@ -1676,8 +2065,8 @@ class AutoPortfolioManager:
             if px <= 0:
                 continue
 
-            # Half-Kelly / MC-Kelly sizing clamped cleanly between min_order_usd and max_deploy_budget
-            kelly_frac = max(0.02, min(cfg.max_deploy_equity_pct, float(pick.get("mc_kelly_pct", pick.get("half_kelly_pct", 10.0)) or 10.0) / 100.0))
+            # Half-Kelly / MC-Kelly sizing clamped cleanly between min_order_usd and per-ticker risk-adjusted cap
+            kelly_frac = max(0.02, min(ticker_eq_cap_pct, float(pick.get("mc_kelly_pct", pick.get("half_kelly_pct", 10.0)) or 10.0) / 100.0))
             kelly_budget = total_eq * kelly_frac
             deploy_budget = min(max_deploy_budget, max(cfg.min_order_usd, kelly_budget))
             qty = int(deploy_budget // px)
@@ -1889,7 +2278,8 @@ class AutoPortfolioManager:
                     cash = float(pf_state.get("cash_balance", 0.0) or 0.0)
                     reserved = float(pf_state.get("reserved_cash", 0.0) or 0.0)
                     buying_power = float(pf_state.get("buying_power", max(0.0, cash - reserved)) or 0.0)
-                    opt_budget = min(buying_power - cfg.cash_reserve_usd, total_eq * deriv_pct)
+                    opt_limit_info = compute_ticker_risk_adjusted_limit(op, cfg)
+                    opt_budget = min(buying_power - cfg.cash_reserve_usd, total_eq * float(opt_limit_info["derivatives_limit_pct"]))
                     if opt_budget < 1500.0:
                         break
                     try:
@@ -2079,7 +2469,17 @@ class AutoPortfolioManager:
                         cash = float(pf_state.get("cash_balance", 0.0) or 0.0)
                         reserved = float(pf_state.get("reserved_cash", 0.0) or 0.0)
                         buying_power = float(pf_state.get("buying_power", max(0.0, cash - reserved)) or 0.0)
-                        fut_budget = min(buying_power - cfg.cash_reserve_usd, total_eq * deriv_pct)
+                        fut_op = {
+                            "ticker": sym,
+                            "spot_price": last_px,
+                            "mc_cvar_95_pct": float(m_info.get("mc_cvar_95_pct", 10.0) or 10.0),
+                            "mc_sharpe_est": float(m_info.get("mc_sharpe_est", 0.35) or 0.35),
+                            "mc_prob_profit_pct": float(m_info.get("mc_prob_profit_pct", 55.0) or 55.0),
+                            "avg_volume": 1_000_000.0,
+                            "gs_vol_pct": float(cal.get("sigma_daily", 0.015)) * np.sqrt(252.0) * 100.0,
+                        }
+                        fut_limit_info = compute_ticker_risk_adjusted_limit(fut_op, cfg)
+                        fut_budget = min(buying_power - cfg.cash_reserve_usd, total_eq * float(fut_limit_info["derivatives_limit_pct"]))
                         n_contracts = int(fut_budget // init_mgn)
                         n_contracts = max(0, min(n_contracts, 3))
                         if n_contracts >= 1 and last_px > 0:
@@ -2369,6 +2769,10 @@ class AutoPortfolioManager:
             if deriv_acts:
                 actions.extend(deriv_acts)
 
+            watchlist_summary: Dict[str, Any] = {"enabled": bool(getattr(cfg, "enable_dynamic_watchlist", True)), "revised": False}
+            if quotes_override is None and getattr(cfg, "enable_dynamic_watchlist", True):
+                watchlist_summary = self.revise_dynamic_watchlist(opportunities, portfolio_state=pf_state, cfg=cfg)
+
             mc_compute_ms = max([float(op.get("mc_compute_ms") or 0.0) for op in opportunities] or [0.0])
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             summary = {
@@ -2389,6 +2793,7 @@ class AutoPortfolioManager:
                 "portfolio_return_pct": pf_state["portfolio_return_pct"],
                 "open_positions": len(pf_state.get("positions", [])),
                 "actions_taken": actions,
+                "watchlist_summary": watchlist_summary,
                 "reasoning_audits": reasoning_audits[:10],
                 "evaluations": chart_analysis["evaluations"],
                 "top_opportunities": opportunities[:10],

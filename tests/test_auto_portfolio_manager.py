@@ -692,4 +692,115 @@ def test_day_trading_leveraged_batch_deploy_and_margin_skill(tmp_path):
     assert opt_res["passed"] is True
 
 
+def test_dynamic_watchlist_discovery_and_revision(tmp_path, monkeypatch):
+    import tools.auto_portfolio_manager as apm
+
+    pf = tmp_path / "pf.json"
+    pe = PaperTradingEngine(portfolio_file=str(pf), initial_capital=500_000.0, enforce_journal_gate=False)
+    mgr = AutoPortfolioManager(
+        engine=pe,
+        config_path=str(tmp_path / "cfg.json"),
+        state_path=str(tmp_path / "state.json"),
+        log_path=str(tmp_path / "log.jsonl"),
+    )
+    cfg = AutoPilotConfig(
+        enable_dynamic_watchlist=True,
+        watchlist_max_long_candidates=50,
+        watchlist_max_short_candidates=20,
+        watchlist_refresh_minutes=30,
+    )
+    mgr.update_config(cfg)
+
+    monkeypatch.setattr(
+        apm,
+        "discover_live_market_movers",
+        lambda max_per_bucket=8: {"longs": ["SMCI", "ARM"], "shorts": ["LCID"]},
+    )
+
+    longs, shorts, meta = mgr.get_active_candidate_universe(cfg)
+    assert meta["enabled"] is True
+    assert "SMCI" in longs
+    assert "SPY" in longs
+    assert "LCID" in shorts
+    assert len(longs) >= 20
+
+    # Simulate 4 consecutive misses for an unprotected weak ticker -> pruned
+    weak_op = {
+        "ticker": "WEAKTEST",
+        "bias": "LONG",
+        "momentum_score": 15,
+        "avg_volume": 100_000.0,
+        "mc_expected_pnl_usd": -500.0,
+        "trend": "DOWNTREND",
+    }
+    strong_op = {
+        "ticker": "SMCI",
+        "bias": "LONG",
+        "momentum_score": 88,
+        "avg_volume": 5_000_000.0,
+        "mc_expected_pnl_usd": 1200.0,
+        "trend": "UPTREND",
+    }
+    spy_weak = {
+        "ticker": "SPY",
+        "bias": "LONG",
+        "momentum_score": 20,
+        "avg_volume": 100_000.0,
+        "mc_expected_pnl_usd": -200.0,
+        "trend": "DOWNTREND",
+    }
+
+    rev = {}
+    for _ in range(4):
+        rev = mgr.revise_dynamic_watchlist([weak_op, strong_op, spy_weak], portfolio_state={"positions": []}, cfg=cfg)
+
+    assert rev["revised"] is True
+    assert "WEAKTEST" in rev["pruned"]
+    assert "SPY" not in rev["pruned"]  # Core benchmark always protected
+
+    dw = apm.load_dynamic_watchlist(mgr.dynamic_watchlist_path)
+    assert "SMCI" in dw["longs"]
+    assert "WEAKTEST" not in dw["longs"]
+
+
+def test_per_ticker_risk_adjusted_limits():
+    from tools.auto_portfolio_manager import compute_ticker_risk_adjusted_limit
+
+    cfg = AutoPilotConfig(
+        max_deploy_equity_pct=0.15,
+        derivatives_budget_pct=0.08,
+        enable_vol_adjusted_limits=True,
+        target_annual_vol_pct=25.0,
+    )
+
+    low_vol_mega = {
+        "ticker": "MSFT",
+        "spot_price": 420.0,
+        "gs_vol_pct": 18.0,
+        "mc_cvar_95_pct": 9.0,
+        "mc_sharpe_est": 0.90,
+        "mc_prob_profit_pct": 64.0,
+        "avg_volume": 20_000_000.0,
+        "gs_beta": 1.0,
+    }
+    high_vol_risky = {
+        "ticker": "MSTR",
+        "spot_price": 300.0,
+        "gs_vol_pct": 75.0,
+        "mc_cvar_95_pct": 30.0,
+        "mc_sharpe_est": 0.10,
+        "mc_prob_profit_pct": 51.0,
+        "avg_volume": 100_000.0,
+        "gs_beta": 2.2,
+    }
+
+    lim_low = compute_ticker_risk_adjusted_limit(low_vol_mega, cfg)
+    lim_high = compute_ticker_risk_adjusted_limit(high_vol_risky, cfg)
+
+    assert lim_low["equity_limit_pct"] > lim_high["equity_limit_pct"]
+    assert lim_low["derivatives_limit_pct"] > lim_high["derivatives_limit_pct"]
+    assert lim_high["equity_limit_pct"] >= 0.03
+    assert lim_low["equity_limit_pct"] <= 0.22
+
+
 

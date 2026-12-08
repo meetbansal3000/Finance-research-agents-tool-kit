@@ -34,3 +34,8 @@ journal/fast_daemon_status.json
 journal/ai_committee_cache.json
 journal/auto_pilot_state.json
 
+# Private local-only portfolio & investment data (never commit or push)
+journal/
+watchlist.txt
+.antigravity_data/
+

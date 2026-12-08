@@ -14,8 +14,17 @@ and compiles institutional investment committee memorandums with full red flags.
 """
 
 import datetime
+import os
+import tempfile
+from dataclasses import asdict
 from typing import Dict, Any, List, Optional
+import numpy as np
+import pandas as pd
+import yfinance as yf
 from tools.ledger import ProvenanceLedger
+from tools.data_layer import DataLayer
+from tools.calc.markowitz_opt import run_markowitz_optimization as _calc_markowitz_optimization
+from tools.calc.ma_crossover import run_ma_crossover_backtest as _calc_ma_crossover_backtest
 from agents.options_greek_agent import OptionsGreekStrategist
 from agents.futures_commodity_agent import FuturesCommodityAgent
 from agents.fixed_income_macro_agent import FixedIncomeMacroAgent
@@ -23,6 +32,13 @@ from agents.crypto_derivatives_agent import CryptoDerivativesAgent
 from agents.cross_asset_risk_officer import CrossAssetRiskOfficer
 from agents.skeptic import SkepticAgent
 from tools.calc.probability_simulator import EconometricProbabilitySimulator
+
+try:
+    from tools.risk_sentry import PortfolioRiskSentry
+    from tools.paper_trading import PaperTradingEngine
+except ImportError:
+    PortfolioRiskSentry = None  # type: ignore[assignment]
+    PaperTradingEngine = None  # type: ignore[assignment]
 
 
 class MeridianMultiAssetOrchestrator:
@@ -45,6 +61,7 @@ class MeridianMultiAssetOrchestrator:
         self.risk_officer = CrossAssetRiskOfficer(ledger=self.ledger)
         self.skeptic = SkepticAgent(ledger=self.ledger)
         self.sim_engine = EconometricProbabilitySimulator()
+        self.data_layer = DataLayer()
 
     def run_multi_asset_committee(
         self,
@@ -403,6 +420,350 @@ class MeridianMultiAssetOrchestrator:
             "mitigations": mitigations,
             "probability_metrics": prob_metrics,
             "econometric_metrics": econo_metrics
+        }
+
+    def _load_historical_closes(
+        self,
+        tickers: List[str],
+        period: str = "2y",
+    ) -> pd.DataFrame:
+        """
+        Load aligned historical closing prices for one or more tickers using
+        DataLayer disk caching (when available) and yfinance fallback, recording
+        provenance in the orchestrator ledger.
+        """
+        clean_tickers = [str(t).strip().upper() for t in tickers if str(t).strip()]
+        if not clean_tickers:
+            raise ValueError("At least one valid ticker symbol is required.")
+
+        cache_key = f"hist_closes:{','.join(sorted(clean_tickers))}:{period}"
+        cache_obj = getattr(self.data_layer, "cache", None)
+        if cache_obj is not None:
+            cached = cache_obj.get(cache_key)
+            if isinstance(cached, dict) and cached.get("data"):
+                df_cached = pd.DataFrame(cached["data"])
+                df_cached.index = pd.to_datetime(df_cached.index)
+                return df_cached
+
+        raw = yf.download(
+            tickers=clean_tickers,
+            period=period,
+            progress=False,
+            auto_adjust=True,
+        )
+        if raw is None or raw.empty:
+            raise ValueError(f"No historical price data returned for {clean_tickers} (period={period}).")
+
+        if isinstance(raw.columns, pd.MultiIndex):
+            if "Close" in raw.columns.get_level_values(0):
+                closes = raw["Close"].copy()
+            else:
+                closes = raw.xs(raw.columns.levels[0][0], axis=1, level=0).copy()
+        else:
+            col = "Close" if "Close" in raw.columns else raw.columns[0]
+            closes = raw[[col]].copy()
+            closes.columns = [clean_tickers[0]]
+
+        if isinstance(closes, pd.Series):
+            closes = closes.to_frame(name=clean_tickers[0])
+
+        closes = closes.dropna(how="all").ffill().dropna()
+        if closes.empty:
+            raise ValueError(f"Historical close series is empty after alignment for {clean_tickers}.")
+
+        if cache_obj is not None:
+            try:
+                serializable = {
+                    col: {str(idx): float(val) for idx, val in closes[col].items()}
+                    for col in closes.columns
+                }
+                cache_obj.set(
+                    cache_key,
+                    {"data": serializable},
+                    ttl_seconds=getattr(self.data_layer, "cache_ttl_quotes", 1800),
+                )
+            except Exception:
+                pass
+
+        self.ledger.record(
+            tool="DataLayer.load_historical_closes",
+            inputs={"tickers": clean_tickers, "period": period},
+            output={"rows": int(len(closes)), "columns": list(closes.columns)},
+            source="DataLayer / yfinance",
+            ticker=",".join(clean_tickers),
+            notes=f"Loaded {len(closes)} aligned closes for {clean_tickers} ({period})",
+        )
+        return closes
+
+    def _audit_weights_with_risk_sentry(
+        self,
+        weights: Dict[str, float],
+        prices_df: pd.DataFrame,
+        portfolio_vol: float,
+    ) -> Dict[str, Any]:
+        """
+        Route final Markowitz weights through PortfolioRiskSentry in an isolated
+        temporary paper book so RiskSentry concentration, VaR, and panic-regime
+        checks are enforced without mutating the live portfolio state.
+        """
+        if PortfolioRiskSentry is None or PaperTradingEngine is None:
+            return {"status": "SKIPPED", "reason": "PortfolioRiskSentry unavailable"}
+
+        returns_df = prices_df.pct_change().dropna()
+        w_vec = np.array([float(weights.get(col, 0.0)) for col in prices_df.columns], dtype=float)
+        port_rets = returns_df.to_numpy(dtype=float) @ w_vec if len(returns_df) > 0 else np.array([])
+        skew = float(pd.Series(port_rets).skew()) if len(port_rets) > 3 else -0.25
+        kurt = float(pd.Series(port_rets).kurt()) if len(port_rets) > 3 else 1.0
+        if not np.isfinite(skew):
+            skew = -0.25
+        if not np.isfinite(kurt):
+            kurt = 1.0
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            temp_portfolio = os.path.join(tmp_dir, "sentry_markowitz_book.json")
+            temp_engine = PaperTradingEngine(portfolio_file=temp_portfolio)
+            notional_total = 1_000_000.0
+            custom_quotes: Dict[str, float] = {}
+            for ticker, w in weights.items():
+                if w <= 1e-6:
+                    continue
+                px = float(prices_df[ticker].iloc[-1]) if ticker in prices_df.columns else 100.0
+                if px <= 0:
+                    px = 100.0
+                custom_quotes[ticker] = px
+                qty = (notional_total * float(w)) / px
+                temp_engine.execute_trade(
+                    symbol=ticker,
+                    asset_class="Equities",
+                    side="BUY",
+                    quantity=qty,
+                    price=px,
+                    strategy_type="Markowitz Optimal",
+                    notes="RiskSentry pre-trade allocation audit",
+                    thesis=f"Markowitz optimal weight {w:.4f} for {ticker}",
+                    invalidation_condition="RiskSentry breach or weight rebalance",
+                    review_date=(datetime.date.today() + datetime.timedelta(days=30)).isoformat(),
+                )
+
+            sentry = PortfolioRiskSentry(
+                paper_engine=temp_engine,
+                ledger=self.ledger,
+                alerts_dir=tmp_dir,
+            )
+            audit = sentry.audit_portfolio_risk(
+                custom_quotes=custom_quotes,
+                custom_econo_moments={
+                    "annualized_volatility_pct": round(float(portfolio_vol) * 100.0, 4),
+                    "sample_skewness": skew,
+                    "sample_excess_kurtosis": kurt,
+                    "normality_rejected": abs(skew) > 0.5 or kurt > 2.0,
+                },
+            )
+            return {
+                "overall_status": audit.get("overall_status"),
+                "status_badge": audit.get("status_badge"),
+                "total_breaches_count": audit.get("total_breaches_count", 0),
+                "total_warnings_count": audit.get("total_warnings_count", 0),
+                "breaches": audit.get("breaches", []),
+                "warnings": audit.get("warnings", []),
+                "econometric_risk_metrics": audit.get("econometric_risk_metrics", {}),
+                "provenance_ledger_id": audit.get("provenance_ledger_id"),
+            }
+
+    def run_markowitz_optimization(
+        self,
+        tickers: Optional[List[str]] = None,
+        period: str = "2y",
+        prices: Optional[Any] = None,
+        risk_free_rate: float = 0.04,
+        n_simulations: int = 10_000,
+        min_weight: float = 0.0,
+        max_weight: float = 1.0,
+        cov_method: str = "ledoit_wolf",
+        agent_views: Optional[Dict[str, float]] = None,
+        view_confidence: float = 0.30,
+        frontier_points: int = 50,
+        seed: int = 42,
+        enforce_risk_sentry: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Deterministic tool: run Markowitz mean-variance optimization (with optional
+        Black-Litterman-style agent conviction views and Ledoit-Wolf shrinkage),
+        route final weights through PortfolioRiskSentry, and log provenance.
+        """
+        if prices is not None:
+            prices_df = prices.copy() if isinstance(prices, pd.DataFrame) else pd.DataFrame(prices)
+        elif tickers:
+            prices_df = self._load_historical_closes(tickers=tickers, period=period)
+        else:
+            raise ValueError("Either 'prices' or 'tickers' must be provided.")
+
+        result = _calc_markowitz_optimization(
+            prices=prices_df,
+            risk_free_rate=risk_free_rate,
+            n_simulations=n_simulations,
+            min_weight=min_weight,
+            max_weight=max_weight,
+            cov_method=cov_method,
+            agent_views=agent_views,
+            view_confidence=view_confidence,
+            frontier_points=frontier_points,
+            seed=seed,
+        )
+
+        risk_sentry_audit = (
+            self._audit_weights_with_risk_sentry(
+                weights=result.max_sharpe_portfolio.weights,
+                prices_df=prices_df,
+                portfolio_vol=result.max_sharpe_portfolio.volatility,
+            )
+            if enforce_risk_sentry
+            else {"status": "BYPASSED"}
+        )
+
+        ledger_id = self.ledger.record(
+            tool="MeridianMultiAssetOrchestrator.run_markowitz_optimization",
+            inputs={
+                "tickers": result.tickers,
+                "cov_method": result.cov_method,
+                "n_simulations": n_simulations,
+                "agent_views": agent_views or {},
+            },
+            output={
+                "max_sharpe": result.max_sharpe_portfolio.sharpe_ratio,
+                "max_sharpe_weights": result.max_sharpe_portfolio.weights,
+                "risk_sentry_status": risk_sentry_audit.get("overall_status"),
+            },
+            source="Meridian Quant Lab / Markowitz Engine",
+            ticker=",".join(result.tickers),
+            notes=f"Markowitz ({result.cov_method}) Max Sharpe={result.max_sharpe_portfolio.sharpe_ratio:.3f}",
+        )
+
+        return {
+            "tickers": result.tickers,
+            "cov_method": result.cov_method,
+            "shrinkage_intensity": (
+                float(result.shrinkage_intensity)
+                if result.shrinkage_intensity is not None
+                else None
+            ),
+            "risk_free_rate": float(result.risk_free_rate),
+            "n_simulations": int(len(result.simulations)),
+            "agent_views_applied": agent_views or {},
+            "expected_returns": {str(k): float(v) for k, v in result.expected_returns.items()},
+            "correlation_matrix": {
+                str(r): {str(c): float(val) for c, val in row.items()}
+                for r, row in result.correlation_matrix.to_dict(orient="index").items()
+            },
+            "covariance_matrix": {
+                str(r): {str(c): float(val) for c, val in row.items()}
+                for r, row in result.covariance_matrix.to_dict(orient="index").items()
+            },
+            "min_vol_portfolio": asdict(result.min_vol_portfolio),
+            "max_sharpe_portfolio": asdict(result.max_sharpe_portfolio),
+            "efficient_frontier": [
+                {str(k): float(v) for k, v in row.items()}
+                for row in result.efficient_frontier.to_dict(orient="records")
+            ],
+            "risk_sentry_audit": risk_sentry_audit,
+            "provenance_ledger_id": ledger_id,
+        }
+
+    def run_ma_crossover_backtest(
+        self,
+        ticker: str = "SPY",
+        period: str = "3y",
+        prices: Optional[Any] = None,
+        fast_window: int = 50,
+        slow_window: int = 200,
+        initial_capital: float = 100_000.0,
+        slippage_bps: float = 5.0,
+        commission_bps: float = 1.0,
+        risk_free_rate: float = 0.04,
+        cash_earns_rf: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Deterministic tool: run a strict no-lookahead Moving Average Crossover
+        backtest using DataLayer/yfinance historical closes (or passed prices)
+        and log provenance.
+        """
+        clean_ticker = (ticker or "ASSET").strip().upper()
+        if prices is not None:
+            if isinstance(prices, pd.Series):
+                price_series = prices.copy()
+            elif isinstance(prices, pd.DataFrame):
+                col = clean_ticker if clean_ticker in prices.columns else prices.columns[0]
+                price_series = prices[col].copy()
+            elif isinstance(prices, dict):
+                price_series = pd.Series(prices, dtype=float)
+            else:
+                price_series = pd.Series(list(prices), dtype=float)
+        else:
+            closes_df = self._load_historical_closes(tickers=[clean_ticker], period=period)
+            price_series = closes_df[clean_ticker]
+
+        result = _calc_ma_crossover_backtest(
+            prices=price_series,
+            ticker=clean_ticker,
+            fast_window=fast_window,
+            slow_window=slow_window,
+            initial_capital=initial_capital,
+            slippage_bps=slippage_bps,
+            commission_bps=commission_bps,
+            risk_free_rate=risk_free_rate,
+            cash_earns_rf=cash_earns_rf,
+        )
+
+        trades_records: List[Dict[str, Any]] = []
+        if not result.trades.empty:
+            for rec in result.trades.to_dict(orient="records"):
+                trades_records.append({
+                    k: (str(v) if isinstance(v, (pd.Timestamp, datetime.date, datetime.datetime)) else v)
+                    for k, v in rec.items()
+                })
+
+        ts = result.timeseries
+        ts_summary = {
+            "start_date": str(ts.index[0]) if len(ts) > 0 else None,
+            "end_date": str(ts.index[-1]) if len(ts) > 0 else None,
+            "observations": int(len(ts)),
+            "final_strategy_equity": float(ts["strategy_equity"].iloc[-1]) if len(ts) > 0 else float(initial_capital),
+            "final_benchmark_equity": float(ts["bh_equity"].iloc[-1]) if len(ts) > 0 else float(initial_capital),
+            "latest_signal": int(ts["signal"].iloc[-1]) if len(ts) > 0 else 0,
+            "latest_position": int(ts["position"].iloc[-1]) if len(ts) > 0 else 0,
+        }
+
+        ledger_id = self.ledger.record(
+            tool="MeridianMultiAssetOrchestrator.run_ma_crossover_backtest",
+            inputs={
+                "ticker": clean_ticker,
+                "fast_window": fast_window,
+                "slow_window": slow_window,
+                "cost_bps_per_side": result.cost_bps_per_side,
+            },
+            output={
+                "strategy_total_return": result.strategy_metrics.total_return,
+                "strategy_sharpe": result.strategy_metrics.sharpe_ratio,
+                "total_trades": result.strategy_metrics.total_trades,
+            },
+            source="Meridian Quant Lab / MA Crossover Engine",
+            ticker=clean_ticker,
+            notes=f"MA({fast_window}/{slow_window}) on {clean_ticker}: Return={result.strategy_metrics.total_return:.2%}",
+        )
+
+        return {
+            "ticker": result.ticker,
+            "fast_window": int(result.fast_window),
+            "slow_window": int(result.slow_window),
+            "initial_capital": float(result.initial_capital),
+            "cost_bps_per_side": float(result.cost_bps_per_side),
+            "risk_free_rate": float(result.risk_free_rate),
+            "strategy_metrics": asdict(result.strategy_metrics),
+            "benchmark_metrics": asdict(result.benchmark_metrics),
+            "trades_count": int(len(trades_records)),
+            "trades": trades_records,
+            "timeseries_summary": ts_summary,
+            "provenance_ledger_id": ledger_id,
         }
 
 

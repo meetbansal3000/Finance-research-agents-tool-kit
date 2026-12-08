@@ -48,7 +48,7 @@ def _load_skill_module(rel_path: str, alias: str) -> Any:
 
 
 class DayTraderSkillBridge:
-    """Bridge connecting Antigravity's day-trader-skill into Auto-Pilot and Alpaca Committee."""
+    """Bridge connecting day-trader-skill intraday technicals into Auto-Pilot and Alpaca Committee."""
 
     def __init__(self, skill_dir: Optional[str] = None):
         self.skill_dir = skill_dir or DEFAULT_DAY_TRADER_SKILL_DIR

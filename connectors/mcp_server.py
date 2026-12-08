@@ -305,6 +305,139 @@ MCP_TOOLS = [
             },
             "required": ["portfolio_name", "total_capital", "allocations"]
         }
+    },
+    {
+        "name": "run_markowitz_optimization",
+        "description": "Runs institutional Markowitz mean-variance portfolio optimization with Ledoit-Wolf shrinkage covariance, bounded-simplex Monte Carlo simulations, SLSQP efficient frontier, optional Black-Litterman-style agent conviction views, and PortfolioRiskSentry pre-trade risk audit.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tickers": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "List of asset ticker symbols (e.g. ['AAPL', 'MSFT', 'NVDA', 'GLD'])"
+                },
+                "period": {
+                    "type": "string",
+                    "description": "Historical lookback period for DataLayer/yfinance (e.g. '1y', '2y', '5y')",
+                    "default": "2y"
+                },
+                "prices": {
+                    "type": "object",
+                    "description": "Optional pre-loaded price dictionary {ticker: [prices...]} for offline deterministic runs"
+                },
+                "risk_free_rate": {
+                    "type": "number",
+                    "description": "Annualized risk-free rate as decimal (default: 0.04)",
+                    "default": 0.04
+                },
+                "n_simulations": {
+                    "type": "integer",
+                    "description": "Number of bounded-simplex Monte Carlo portfolios (default: 10000)",
+                    "default": 10000
+                },
+                "min_weight": {
+                    "type": "number",
+                    "description": "Minimum weight per asset in [0, 1]",
+                    "default": 0.0
+                },
+                "max_weight": {
+                    "type": "number",
+                    "description": "Maximum weight per asset in [0, 1]",
+                    "default": 1.0
+                },
+                "cov_method": {
+                    "type": "string",
+                    "enum": ["ledoit_wolf", "sample"],
+                    "description": "Covariance estimation method: 'ledoit_wolf' or 'sample'",
+                    "default": "ledoit_wolf"
+                },
+                "agent_views": {
+                    "type": "object",
+                    "description": "Optional agent expected-return conviction views {ticker: annualized_return}"
+                },
+                "view_confidence": {
+                    "type": "number",
+                    "description": "Blending confidence tau in [0, 1] for agent_views",
+                    "default": 0.30
+                },
+                "frontier_points": {
+                    "type": "integer",
+                    "description": "Number of SLSQP efficient frontier points",
+                    "default": 50
+                },
+                "seed": {
+                    "type": "integer",
+                    "description": "Random seed for Monte Carlo sampling",
+                    "default": 42
+                },
+                "enforce_risk_sentry": {
+                    "type": "boolean",
+                    "description": "Route final Max Sharpe weights through PortfolioRiskSentry",
+                    "default": True
+                }
+            }
+        }
+    },
+    {
+        "name": "run_ma_crossover_backtest",
+        "description": "Runs a strict no-lookahead Moving Average (MA) Crossover backtest with post-warmup trimming, multiplicative transaction costs (slippage + commission bps), BUY/SELL/OPEN trade log, and Strategy vs Buy-and-Hold risk-adjusted performance metrics.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ticker": {
+                    "type": "string",
+                    "description": "Asset ticker symbol (e.g. 'SPY', 'AAPL', 'NVDA')",
+                    "default": "SPY"
+                },
+                "period": {
+                    "type": "string",
+                    "description": "Historical lookback period for DataLayer/yfinance (e.g. '2y', '3y', '5y')",
+                    "default": "3y"
+                },
+                "prices": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "description": "Optional pre-loaded close price series for offline deterministic runs"
+                },
+                "fast_window": {
+                    "type": "integer",
+                    "description": "Fast SMA window in trading days (default: 50)",
+                    "default": 50
+                },
+                "slow_window": {
+                    "type": "integer",
+                    "description": "Slow SMA window in trading days (default: 200)",
+                    "default": 200
+                },
+                "initial_capital": {
+                    "type": "number",
+                    "description": "Starting capital in USD (default: 100000.0)",
+                    "default": 100000.0
+                },
+                "slippage_bps": {
+                    "type": "number",
+                    "description": "One-way slippage in basis points (default: 5.0)",
+                    "default": 5.0
+                },
+                "commission_bps": {
+                    "type": "number",
+                    "description": "One-way commission in basis points (default: 1.0)",
+                    "default": 1.0
+                },
+                "risk_free_rate": {
+                    "type": "number",
+                    "description": "Annualized risk-free rate as decimal (default: 0.04)",
+                    "default": 0.04
+                },
+                "cash_earns_rf": {
+                    "type": "boolean",
+                    "description": "Whether flat cash earns the risk-free rate",
+                    "default": False
+                }
+            },
+            "required": ["ticker"]
+        }
     }
 ]
 
@@ -685,6 +818,66 @@ def handle_run_multi_asset_committee(
     return report
 
 
+def handle_run_markowitz_optimization(
+    tickers: Optional[List[str]] = None,
+    period: str = "2y",
+    prices: Optional[Any] = None,
+    risk_free_rate: float = 0.04,
+    n_simulations: int = 10_000,
+    min_weight: float = 0.0,
+    max_weight: float = 1.0,
+    cov_method: str = "ledoit_wolf",
+    agent_views: Optional[Dict[str, float]] = None,
+    view_confidence: float = 0.30,
+    frontier_points: int = 50,
+    seed: int = 42,
+    enforce_risk_sentry: bool = True,
+) -> Dict[str, Any]:
+    orch = MeridianMultiAssetOrchestrator()
+    return orch.run_markowitz_optimization(
+        tickers=tickers,
+        period=period,
+        prices=prices,
+        risk_free_rate=risk_free_rate,
+        n_simulations=n_simulations,
+        min_weight=min_weight,
+        max_weight=max_weight,
+        cov_method=cov_method,
+        agent_views=agent_views,
+        view_confidence=view_confidence,
+        frontier_points=frontier_points,
+        seed=seed,
+        enforce_risk_sentry=enforce_risk_sentry,
+    )
+
+
+def handle_run_ma_crossover_backtest(
+    ticker: str = "SPY",
+    period: str = "3y",
+    prices: Optional[Any] = None,
+    fast_window: int = 50,
+    slow_window: int = 200,
+    initial_capital: float = 100_000.0,
+    slippage_bps: float = 5.0,
+    commission_bps: float = 1.0,
+    risk_free_rate: float = 0.04,
+    cash_earns_rf: bool = False,
+) -> Dict[str, Any]:
+    orch = MeridianMultiAssetOrchestrator()
+    return orch.run_ma_crossover_backtest(
+        ticker=ticker,
+        period=period,
+        prices=prices,
+        fast_window=fast_window,
+        slow_window=slow_window,
+        initial_capital=initial_capital,
+        slippage_bps=slippage_bps,
+        commission_bps=commission_bps,
+        risk_free_rate=risk_free_rate,
+        cash_earns_rf=cash_earns_rf,
+    )
+
+
 def dispatch_tool(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
     """Execute tool by name with arguments."""
     if tool_name == "resolve_ticker":
@@ -752,6 +945,35 @@ def dispatch_tool(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
             portfolio_name=arguments["portfolio_name"],
             total_capital=float(arguments["total_capital"]),
             allocations=arguments["allocations"]
+        )
+    elif tool_name == "run_markowitz_optimization":
+        return handle_run_markowitz_optimization(
+            tickers=arguments.get("tickers"),
+            period=arguments.get("period", "2y"),
+            prices=arguments.get("prices"),
+            risk_free_rate=float(arguments.get("risk_free_rate", 0.04)),
+            n_simulations=int(arguments.get("n_simulations", 10_000)),
+            min_weight=float(arguments.get("min_weight", 0.0)),
+            max_weight=float(arguments.get("max_weight", 1.0)),
+            cov_method=arguments.get("cov_method", "ledoit_wolf"),
+            agent_views=arguments.get("agent_views"),
+            view_confidence=float(arguments.get("view_confidence", 0.30)),
+            frontier_points=int(arguments.get("frontier_points", 50)),
+            seed=int(arguments.get("seed", 42)),
+            enforce_risk_sentry=bool(arguments.get("enforce_risk_sentry", True)),
+        )
+    elif tool_name == "run_ma_crossover_backtest":
+        return handle_run_ma_crossover_backtest(
+            ticker=arguments.get("ticker", "SPY"),
+            period=arguments.get("period", "3y"),
+            prices=arguments.get("prices"),
+            fast_window=int(arguments.get("fast_window", 50)),
+            slow_window=int(arguments.get("slow_window", 200)),
+            initial_capital=float(arguments.get("initial_capital", 100_000.0)),
+            slippage_bps=float(arguments.get("slippage_bps", 5.0)),
+            commission_bps=float(arguments.get("commission_bps", 1.0)),
+            risk_free_rate=float(arguments.get("risk_free_rate", 0.04)),
+            cash_earns_rf=bool(arguments.get("cash_earns_rf", False)),
         )
     else:
         raise ValueError(f"Unknown tool '{tool_name}'")

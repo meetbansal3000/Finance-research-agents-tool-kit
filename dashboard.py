@@ -1597,6 +1597,7 @@ NAV_CHOICES = [
     "Financial Copilot",
     "Meridian Multi-Asset Desk",
     "Portfolio Construction Lab",
+    "Quant Lab",
     "Supply Chain & Logistics Risk",
     "Interactive 3D Pipeline Map",
     "Investment Decision Journal",
@@ -4301,7 +4302,7 @@ elif "Financial Copilot" in nav_choice:
                 "Gemini API Key (`GEMINI_API_KEY`)",
                 value=st.session_state.get("gemini_custom_key", ""),
                 type="password",
-                help="Powers AntigravityFinancialAgent (`agents/antigravity_agent.py`) & backup synthesis.",
+                help="Powers Financial Copilot Agent (`agents/antigravity_agent.py`) & backup synthesis.",
                 key="ui_gemini_key_input",
             )
             in_nvidia_pool = st.text_input(
@@ -4436,8 +4437,8 @@ elif "Financial Copilot" in nav_choice:
             st.session_state["copilot_query_text"] = "Compare revenue growth, gross margins, and debt-to-equity between GOOGL and MSFT."
             st.session_state["copilot_trigger_run"] = True
             st.rerun()
-        if col_q3.button("💼 Allocate: $50k Low-Risk", use_container_width=True):
-            st.session_state["copilot_query_text"] = "Calculate a low-risk $50,000 allocation across GOOGL, MSFT, and AAPL using inverse volatility."
+        if col_q3.button("🧠 AI Construct: $100k Markowitz", use_container_width=True):
+            st.session_state["copilot_query_text"] = "Construct an optimal $100,000 Markowitz portfolio across AAPL, MSFT, NVDA, GOOGL, SPY, and TLT with AI conviction views and RiskSentry audit."
             st.session_state["copilot_trigger_run"] = True
             st.rerun()
 
@@ -4535,6 +4536,52 @@ elif "Financial Copilot" in nav_choice:
                             telemetry_blocks.append("\n".join(block))
 
                         telemetry_md = "\n\n".join(telemetry_blocks)
+
+                        # Automatic Quant Lab AI Portfolio Construction / MA Crossover routing
+                        _ql_lower = query_to_run.lower()
+                        if any(k in _ql_lower for k in ("markowitz", "construct", "optimize", "allocate", "allocation", "efficient frontier")):
+                            try:
+                                from tools.quant_ai_builder import ai_construct_portfolio
+                                _mk_syms = found_syms if len(found_syms) >= 2 else list(dict.fromkeys(found_syms + ["AAPL", "MSFT", "NVDA", "SPY", "TLT"]))[:6]
+                                _cap_match = re.search(r"\$([\d,]+)", query_to_run)
+                                _cap_val = float(_cap_match.group(1).replace(",", "")) if _cap_match else 100_000.0
+                                _ai_port = ai_construct_portfolio(
+                                    tickers=_mk_syms,
+                                    total_capital=_cap_val,
+                                    use_ai_views=True,
+                                    apply_to_paper_portfolio=False,
+                                )
+                                _ms = _ai_port["max_sharpe_portfolio"]
+                                _audit_status = (_ai_port.get("risk_sentry_audit") or {}).get("overall_status", "CHECKED")
+                                _rows_md = [
+                                    f"\n\n### Quant Lab AI-Constructed Markowitz Portfolio (${_cap_val:,.0f})",
+                                    f"- **Expected Return:** `{_ms['expected_return']:.2%}` | **Volatility:** `{_ms['volatility']:.2%}` | **Sharpe:** `{_ms['sharpe_ratio']:.2f}` | **RiskSentry:** `{_audit_status}`",
+                                    "",
+                                    "| Ticker | Weight | Target ($) | Est. Shares | AI View | Signal |",
+                                    "|---|---:|---:|---:|---:|---|",
+                                ]
+                                for _r in _ai_port["allocations"]:
+                                    _rows_md.append(
+                                        f"| `{_r['ticker']}` | `{_r['weight_pct']:.2f}%` | `${_r['allocated_usd']:,.2f}` | `{_r['target_shares']:.2f}` | `{_r['ai_view_pct']:+.2f}%` | {_r['rationale']} |"
+                                    )
+                                telemetry_md += "\n".join(_rows_md)
+                            except Exception as _mk_exc:
+                                telemetry_md += f"\n\n*Quant Lab Markowitz Construction Note: {_mk_exc}*"
+                        elif any(k in _ql_lower for k in ("ma crossover", "moving average", "golden cross", "death cross", "backtest")):
+                            try:
+                                from agents.meridian_orchestrator import MeridianMultiAssetOrchestrator
+                                _bt_sym = found_syms[0] if found_syms else "SPY"
+                                _bt_res = MeridianMultiAssetOrchestrator().run_ma_crossover_backtest(ticker=_bt_sym, period="5y")
+                                _sm = _bt_res["strategy_metrics"]
+                                _bm = _bt_res["benchmark_metrics"]
+                                telemetry_md += (
+                                    f"\n\n### Quant Lab 50/200 MA Crossover Backtest (`{_bt_sym}`)\n"
+                                    f"- **Strategy Return:** `{_sm['total_return']:.2%}` (B&H: `{_bm['total_return']:.2%}`) | **CAGR:** `{_sm['cagr']:.2%}`\n"
+                                    f"- **Sharpe:** `{_sm['sharpe_ratio']:.2f}` | **Max Drawdown:** `{_sm['max_drawdown']:.2%}` | **Trades:** `{_sm['total_trades']}`"
+                                )
+                            except Exception as _bt_exc:
+                                telemetry_md += f"\n\n*Quant Lab MA Crossover Note: {_bt_exc}*"
+
                         nim_synthesis = ""
                         if nim_probe_client.is_configured():
                             if use_multi_consensus:
@@ -4860,7 +4907,7 @@ elif "Financial Copilot" in nav_choice:
         if not cqa_stat.get("available"):
             st.info(
                 f"Local ChartQA dataset not mounted in this environment (`{cqa_stat.get('data_dir')}`). "
-                "Locally on Drive D it runs from `D:\\AI-Workspace\\Antigravity\\data\\ChartQA`."
+                "Set `CHARTQA_DATA_DIR` to point to your local ChartQA Parquet dataset directory."
             )
         else:
             cqa_splits = cqa_stat.get("splits", {})
@@ -4979,14 +5026,17 @@ elif "Portfolio Construction Lab" in nav_choice:
     st.markdown("<div style='height: 1rem;'></div>", unsafe_allow_html=True)
 
     # Live Market Data Status Badge
-    st.markdown("""
+    from tools.gs_quant_bridge import GsQuantBridge
+    _gs_active = GsQuantBridge().is_available()
+    _gs_badge_txt = "📐 gs-quant Econometrics: ACTIVE" if _gs_active else "📐 gs-quant: OFFLINE"
+    st.markdown(f"""
     <div style="background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.28); border-radius: 6px; padding: 10px 16px; margin: 10px 0 16px 0; display: flex; justify-content: space-between; align-items: center; font-size: 0.88rem;">
         <div>
             <span style="color: #10B981; font-weight: 700;">🟢 LIVE FINANCIAL MARKET FEED ACTIVE</span> &nbsp;|&nbsp; 
             <span style="color: var(--text-secondary);">Direct API connection to Yahoo Finance • Real-time quotes & live daily closes.</span>
         </div>
         <div style="color: var(--text-muted); font-size: 0.82rem; font-family: monospace;">
-            Zero Pre-loaded / Static Data • Audited Calculations
+            {_gs_badge_txt} • Audited Calculations
         </div>
     </div>
     """, unsafe_allow_html=True)
@@ -5460,6 +5510,54 @@ elif "Portfolio Construction Lab" in nav_choice:
         st.info("Configure your portfolio universe and click **'🚀 Analyze & Track My Custom Portfolio'** (or **'⚡ Solve & Deploy Simulated Portfolio Allocation'**) to evaluate live market performance.")
 
 
+
+# --- MODULE 7B: QUANT LAB (MARKOWITZ & MA CROSSOVER) ---
+elif "Quant Lab" in nav_choice:
+    import importlib
+    import tools.quant_lab_ui as _quant_lab_ui_mod
+    importlib.reload(_quant_lab_ui_mod)
+    render_quant_lab = _quant_lab_ui_mod.render_quant_lab
+
+    def _quant_lab_price_loader(tickers, period="3y"):
+        import yfinance as yf
+
+        clean_tickers = [str(t).strip().upper() for t in tickers if str(t).strip()]
+        dl = DataLayer(cache_ttl_quotes=900)
+        cache_key = f"quant_lab_closes:{','.join(sorted(clean_tickers))}:{period}"
+        cached = dl.cache.get(cache_key)
+        if isinstance(cached, dict) and cached.get("data"):
+            df_cached = pd.DataFrame(cached["data"])
+            df_cached.index = pd.to_datetime(df_cached.index)
+            return df_cached
+
+        raw = yf.download(clean_tickers, period=period, auto_adjust=True, progress=False)
+        if isinstance(raw.columns, pd.MultiIndex):
+            closes = raw["Close"]
+        else:
+            closes = raw[["Close"]].rename(columns={"Close": clean_tickers[0]})
+        if isinstance(closes, pd.Series):
+            closes = closes.to_frame(name=clean_tickers[0])
+        closes = closes.dropna(how="any")
+        try:
+            dl.cache.set(
+                cache_key,
+                {
+                    "data": {
+                        col: {str(idx): float(val) for idx, val in closes[col].items()}
+                        for col in closes.columns
+                    }
+                },
+                ttl_seconds=900,
+            )
+        except Exception:
+            pass
+        return closes
+
+    render_quant_lab(
+        price_loader=_quant_lab_price_loader,
+        available_tickers=st.session_state.get("watchlist", []),
+        default_capital=100_000.0,
+    )
 
 # --- MODULE 8: SUPPLY CHAIN & LOGISTICS RISK ---
 elif "Supply Chain & Logistics Risk" in nav_choice:

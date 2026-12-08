@@ -295,6 +295,77 @@ def get_company_news(symbol: str, max_articles: int = 5) -> list[dict]:
         return [{"error": f"Failed to retrieve news for {symbol}: {str(e)}"}]
 
 
+def construct_markowitz_portfolio(
+    symbols: list[str],
+    total_capital: float = 100000.0,
+    period: str = "3y",
+    max_weight: float = 0.40,
+    cov_method: str = "ledoit_wolf",
+    use_ai_views: bool = True,
+    apply_to_paper_portfolio: bool = False,
+) -> dict:
+    """Automatically constructs an optimal Markowitz portfolio using Ledoit-Wolf shrinkage,
+    50/200 MA-regime AI conviction views, and PortfolioRiskSentry auditing.
+
+    Args:
+        symbols: List of ticker symbols (at least 2), e.g. ["AAPL", "MSFT", "NVDA", "SPY", "TLT"].
+        total_capital: Total USD capital to allocate across the constructed portfolio.
+        period: Historical lookback window ("1y", "2y", "3y", "5y").
+        max_weight: Maximum weight per single asset (e.g. 0.40 for 40%).
+        cov_method: Covariance estimator ("ledoit_wolf" or "sample").
+        use_ai_views: Blend quantitative + MA-regime AI conviction views into expected returns.
+        apply_to_paper_portfolio: If True, executes market BUY orders in the Paper Trading book.
+    """
+    try:
+        from tools.quant_ai_builder import ai_construct_portfolio
+
+        res = ai_construct_portfolio(
+            tickers=symbols,
+            period=period,
+            total_capital=total_capital,
+            max_weight=max_weight,
+            cov_method=cov_method,
+            use_ai_views=use_ai_views,
+            apply_to_paper_portfolio=apply_to_paper_portfolio,
+        )
+        # Strip non-JSON DataFrame container before returning to LLM
+        res.pop("markowitz_result", None)
+        return res
+    except Exception as e:
+        return {"error": f"Markowitz portfolio construction failed: {str(e)}"}
+
+
+def backtest_ma_crossover(
+    symbol: str = "SPY",
+    period: str = "5y",
+    fast_window: int = 50,
+    slow_window: int = 200,
+    initial_capital: float = 100000.0,
+) -> dict:
+    """Runs a strict no-lookahead Moving Average Crossover backtest (Golden/Death Cross).
+
+    Args:
+        symbol: Ticker symbol to backtest (e.g. "SPY", "NVDA").
+        period: Historical lookback window ("2y", "3y", "5y", "10y").
+        fast_window: Fast SMA window in trading days (default 50).
+        slow_window: Slow SMA window in trading days (default 200).
+        initial_capital: Starting capital in USD (default 100000).
+    """
+    try:
+        from agents.meridian_orchestrator import MeridianMultiAssetOrchestrator
+
+        orch = MeridianMultiAssetOrchestrator()
+        return orch.run_ma_crossover_backtest(
+            ticker=symbol,
+            period=period,
+            fast_window=fast_window,
+            slow_window=slow_window,
+            initial_capital=initial_capital,
+        )
+    except Exception as e:
+        return {"error": f"MA crossover backtest failed: {str(e)}"}
+
+
 ANTIGRAVITY_FINANCE_TOOLS = [
     get_stock_quote,
     get_historical_performance,
@@ -302,5 +373,7 @@ ANTIGRAVITY_FINANCE_TOOLS = [
     manage_portfolio,
     calculate_asset_allocation,
     get_company_news,
+    construct_markowitz_portfolio,
+    backtest_ma_crossover,
 ]
 

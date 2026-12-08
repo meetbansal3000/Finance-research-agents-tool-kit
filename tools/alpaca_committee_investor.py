@@ -35,6 +35,7 @@ from agents.cross_asset_risk_officer import CrossAssetRiskOfficer
 from tools.broker_client import AlpacaBrokerClient
 from tools.calc.portfolio_opt import PortfolioQPOptimizer
 from tools.day_trader_skill import DayTraderSkillBridge
+from tools.gs_quant_bridge import GsQuantBridge
 from tools.ledger import ProvenanceLedger
 
 PROJECT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -89,6 +90,7 @@ class CommitteeExecutionReport:
     qp_result: Dict[str, Any] = field(default_factory=dict)
     risk_result: Dict[str, Any] = field(default_factory=dict)
     risk_gate_passed: bool = False
+    gs_quant_telemetry: Dict[str, Any] = field(default_factory=dict)
     cancelled_orders: List[Dict[str, Any]] = field(default_factory=list)
     submitted_orders: List[Dict[str, Any]] = field(default_factory=list)
     order_plans: List[Dict[str, Any]] = field(default_factory=list)
@@ -373,6 +375,7 @@ class AlpacaCommitteeInvestor:
             )
         self.qp_optimizer = PortfolioQPOptimizer()
         self.risk_officer = CrossAssetRiskOfficer(ledger=self.ledger)
+        self.gs_quant = GsQuantBridge()
 
     def compute_qp_allocation(
         self,
@@ -480,6 +483,7 @@ class AlpacaCommitteeInvestor:
         dry_run: bool = False,
         reports_dir: str = DEFAULT_REPORTS_DIR,
         dossier_date: Optional[str] = None,
+        returns_df: Optional[Any] = None,
     ) -> CommitteeExecutionReport:
         """
         Execute the full 6-gate institutional committee workflow and Alpaca Paper rebalance.
@@ -603,6 +607,38 @@ class AlpacaCommitteeInvestor:
             report.status = "BLOCKED_BY_RISK_GATE"
             report.error = f"CrossAssetRiskOfficer rejected portfolio (VaR >= {self.max_var_99_pct}%)"
             return report
+
+        # Gate 4b: gs-quant local timeseries risk cross-check (non-blocking telemetry)
+        if self.gs_quant.is_available():
+            try:
+                if returns_df is not None:
+                    gs_tel = self.gs_quant.evaluate_portfolio_risk_metrics(
+                        returns_df=returns_df,
+                        weights=qp_res.get("weights", {}),
+                        ledger=self.ledger,
+                    )
+                    gs_tel["available"] = True
+                else:
+                    gs_tel = {
+                        "available": True,
+                        "marquee_authenticated": self.gs_quant.is_marquee_authenticated(),
+                        "engine_tag": "GS_QUANT_TIMESERIES_LOCAL",
+                        "status": "READY_LOCAL_TS",
+                        "weights_checked": dict(qp_res.get("weights", {})),
+                    }
+            except Exception as exc:
+                gs_tel = {"available": True, "status": "FALLBACK", "error": str(exc)}
+        else:
+            gs_tel = {"available": False, "status": "UNAVAILABLE"}
+        report.gs_quant_telemetry = gs_tel
+        gs_lid = self.ledger.record(
+            tool="AlpacaCommitteeInvestor.gs_quant_crosscheck",
+            inputs={"approved_tickers": report.approved_tickers, "has_returns_df": returns_df is not None},
+            output=gs_tel,
+            source="GsQuantBridge (gs_quant.timeseries)",
+            source_tag="GS_QUANT_CROSSCHECK",
+        )
+        report.ledger_ids.append(gs_lid)
 
         # Refresh live snapshots from Alpaca if any spot prices are missing
         missing_spots = [t for t in allocations_usd if t not in spot_prices or spot_prices[t] <= 0]

@@ -30,6 +30,7 @@ from tools.auto_portfolio_manager import (
     read_recent_auto_logs,
 )
 from tools.broker_client import AlpacaBrokerClient
+from tools.gs_quant_bridge import GsQuantBridge
 from tools.paper_trading import PaperTradingEngine, get_paper_trading_engine
 from tools.tradingview import get_tradingview_web_url
 
@@ -369,12 +370,13 @@ def _render_live_monitor_body(
     # Status Banner
     mc_ms = float(res.get("mc_compute_ms", 0.0) or 0.0)
     dts_lbl = "ENFORCED" if getattr(cfg, "enforce_day_trader_skill", True) else "OFF"
+    gs_lbl = "LOCAL TS" if GsQuantBridge().is_available() else "OFFLINE"
     mode_txt = "LIVE AUTO-PILOT ON" if cfg.enabled else "MONITOR ONLY (Auto-Exec Off)"
     mkt_txt = "US MARKET OPEN" if market_open else ("AFTER-HOURS PAPER ON" if cfg.allow_after_hours_paper else "US MARKET CLOSED")
     st.markdown(
         f"""
         <div style="background:rgba(15,23,42,0.85); border:1px solid rgba(16,185,129,0.35); border-radius:8px; padding:8px 14px; margin-bottom:10px; display:flex; justify-content:space-between; flex-wrap:wrap; gap:10px; font-size:0.80rem;">
-            <span>🤖 <b>{mode_txt}</b> · <code>{mkt_txt}</code> · 📘 <b>Day-Trader Skill:</b> <code style="color:#F59E0B;">{dts_lbl}</code></span>
+            <span>🤖 <b>{mode_txt}</b> · <code>{mkt_txt}</code> · 📘 <b>Day-Trader Skill:</b> <code style="color:#F59E0B;">{dts_lbl}</code> · 📐 <b>gs-quant:</b> <code style="color:#A78BFA;">{gs_lbl}</code></span>
             <span>⚡ <b>Cycle:</b> <code style="color:#10B981;">{latency_ms:,.0f} ms</code> · 🎲 <b>MC Kernel:</b> <code style="color:#38BDF8;">{mc_ms:.2f} ms ({cfg.mc_paths:,} paths)</code> · <b>TF:</b> <code>{cfg.chart_interval}</code></span>
             <span>📊 <b>Equity:</b> <code>${float(res.get('total_equity', 0.0)):,.2f}</code> · <b>Cash:</b> <code>${float(res.get('cash_balance', 0.0)):,.2f}</code> · <b>Unrealized:</b> <code>${float(res.get('unrealized_pnl', 0.0)):+,.2f}</code></span>
         </div>
@@ -552,6 +554,9 @@ def _render_live_monitor_body(
                 "MC Exp EV": f"${float(op.get('mc_expected_pnl_usd', op['expected_pnl_usd'])):+,.0f}",
                 "MC CVaR95": f"{float(op.get('mc_cvar_95_pct', -op['cf_var_99_pct'])):.1f}%",
                 "MC Sharpe": f"{float(op.get('mc_sharpe_est', 0.0)):.2f}",
+                "GS Sharpe": f"{float(op.get('gs_sharpe', 0.0)):.2f}",
+                "GS Vol%": f"{float(op.get('gs_vol_pct', 0.0)):.1f}%",
+                "GS MaxDD": f"{float(op.get('gs_max_dd_pct', 0.0)):.1f}%",
                 "MC Verdict": op.get("mc_verdict", "—"),
                 "Half-Kelly": f"{float(op.get('mc_kelly_pct', op['half_kelly_pct'])):.1f}%",
                 "RSI 14": op["rsi14"],
