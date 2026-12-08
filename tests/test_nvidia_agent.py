@@ -12,6 +12,7 @@ Tests:
 
 import os
 import pytest
+from urllib.parse import urlparse
 from tools.ledger import ProvenanceLedger
 from tools.nvidia_client import NvidiaNimClient, DEFAULT_MODEL, SUPPORTED_MODELS
 from agents.nvidia_agent import NvidiaResearchAgent
@@ -304,7 +305,7 @@ def test_nvidia_openai_client_factory():
     client = NvidiaNimClient(api_key="mock-key")
     openai_client = client.get_openai_client()
     assert openai_client is not None
-    assert "integrate.api.nvidia.com" in str(openai_client.base_url)
+    assert urlparse(str(openai_client.base_url)).hostname == "integrate.api.nvidia.com"
 
 
 def test_nvidia_kimi_k31_pro_and_multimodal_offline_fallback():

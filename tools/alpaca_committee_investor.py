@@ -27,6 +27,7 @@ import json
 import os
 import re
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -106,13 +107,25 @@ def find_latest_dossier(
     dossier_date: Optional[str] = None,
 ) -> Optional[str]:
     """Locate the latest final_report.md for a ticker in reports/."""
-    sym = ticker.strip().upper()
+    sym = re.sub(r"[^A-Za-z0-9._-]", "", ticker.strip().upper())
+    if not sym:
+        return None
+    base_dir = Path(reports_dir).resolve()
     if dossier_date:
-        candidate = os.path.join(reports_dir, f"{sym}_{dossier_date}", "final_report.md")
-        return candidate if os.path.isfile(candidate) else None
+        safe_date = re.sub(r"[^A-Za-z0-9._-]", "", dossier_date.strip())
+        if not safe_date:
+            return None
+        candidate = (base_dir / f"{sym}_{safe_date}" / "final_report.md").resolve()
+        if not candidate.is_relative_to(base_dir):
+            return None
+        return str(candidate) if candidate.is_file() else None
 
-    pattern = os.path.join(reports_dir, f"{sym}_*", "final_report.md")
-    matches = sorted(glob.glob(pattern))
+    pattern = os.path.join(str(base_dir), f"{sym}_*", "final_report.md")
+    matches = sorted(
+        str(Path(m).resolve())
+        for m in glob.glob(pattern)
+        if Path(m).resolve().is_relative_to(base_dir)
+    )
     return matches[-1] if matches else None
 
 
@@ -171,7 +184,15 @@ def evaluate_dossier_gate(
                 passed=False,
                 reason=f"Missing audited Research Dossier for {sym}",
             )
-        with open(dossier_path, "r", encoding="utf-8") as f:
+        base_dir = Path(reports_dir).resolve()
+        resolved_dossier = Path(dossier_path).resolve()
+        if not resolved_dossier.is_relative_to(base_dir):
+            return DossierGateResult(
+                ticker=sym,
+                passed=False,
+                reason=f"Invalid dossier path outside reports directory for {sym}",
+            )
+        with open(resolved_dossier, "r", encoding="utf-8") as f:
             parsed = parse_dossier_markdown(f.read())
     else:
         parsed = dict(dossier_data)

@@ -14,6 +14,7 @@ import pathlib
 import re
 import time
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 import httpx
 
@@ -60,7 +61,8 @@ def parse_awesome_quant_markdown(markdown_text: str) -> List[Dict[str, Any]]:
             desc = lm.group(2).strip()
 
         github_url = ""
-        if "github.com" in url:
+        parsed_host = (urlparse(url).hostname or "").lower()
+        if parsed_host in ("github.com", "www.github.com") or parsed_host.endswith(".github.com"):
             github_url = url
         else:
             gm = _GITHUB_LINK_RE.search(desc)

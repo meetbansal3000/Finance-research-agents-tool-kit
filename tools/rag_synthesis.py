@@ -94,10 +94,10 @@ def _strip_untracked_numbers(sentence: str) -> str:
     # Separate underscores in filenames/identifiers so embedded tokens like nvda_10k / fy25 normalize cleanly
     work = re.sub(r"_+", " ", work)
     work = re.sub(r"\.(?:htm|html|pdf|md|txt|json)\b", "", work, flags=re.IGNORECASE)
-    work = re.sub(r"\b10\s*-?\s*k\b", "10-K", work, flags=re.IGNORECASE)
-    work = re.sub(r"\b10\s*-?\s*q\b", "10-Q", work, flags=re.IGNORECASE)
-    work = re.sub(r"\b8\s*-?\s*k\b", "8-K", work, flags=re.IGNORECASE)
-    work = re.sub(r"\b20\s*-?\s*f\b", "20-F", work, flags=re.IGNORECASE)
+    work = re.sub(r"\b10(?:\s*-\s*|\s*)k\b", "10-K", work, flags=re.IGNORECASE)
+    work = re.sub(r"\b10(?:\s*-\s*|\s*)q\b", "10-Q", work, flags=re.IGNORECASE)
+    work = re.sub(r"\b8(?:\s*-\s*|\s*)k\b", "8-K", work, flags=re.IGNORECASE)
+    work = re.sub(r"\b20(?:\s*-\s*|\s*)f\b", "20-F", work, flags=re.IGNORECASE)
     work = re.sub(r"\bfy\s*(\d{2})\b", r"FY20\1", work, flags=re.IGNORECASE)
 
     for pat in (
@@ -113,7 +113,7 @@ def _strip_untracked_numbers(sentence: str) -> str:
 
     # Remove currency / percentage / decimal figures without ledger anchors
     work = re.sub(r"[$₹£€]\s*-?\d[\d,]*(?:\.\d+)?\s*(?:[BMKTbmkt]|billion|million|crore|cr|thousand)?", "substantial capital", work, flags=re.IGNORECASE)
-    work = re.sub(r"[+-]?\d+(?:\.\d+)?\s*(?:%|percent|percentage points|bps)", "material levels", work, flags=re.IGNORECASE)
+    work = re.sub(r"(?<!\d)[+-]?\d{1,12}(?:\.\d{1,8})?\s{0,4}(?:%|percent|percentage points|bps)", "material levels", work, flags=re.IGNORECASE)
     work = re.sub(r"\b\d[\d,]*(?:\.\d+)?\s*(?:billion|million|trillion|crore|lakhs?)\b", "meaningful scale", work, flags=re.IGNORECASE)
     work = re.sub(r"\b(?:one|two|three|four|five|six|seven|eight|nine|ten|twenty|thirty|forty|fifty)\s+(?:percent|percentage points|billion|million)\b", "meaningful levels", work, flags=re.IGNORECASE)
     # Remove any leftover Item/Note/count integers so verifier _extract_numbers finds none
@@ -163,7 +163,7 @@ def format_verifiable_ai_lines(
 
         # Strip inline [LEDGER_XXXX] so qualitative prose never gets mis-audited as a numeric claim
         cleaned = re.sub(r"\[LEDGER_\d+\]", "", line)
-        cleaned = re.sub(r"\[(ANALYSIS|UNVERIFIED:[^\]]+)\]", "", cleaned, flags=re.IGNORECASE).strip()
+        cleaned = re.sub(r"\[(?:ANALYSIS|UNVERIFIED:[^\[\]]{1,200})\]", "", cleaned, flags=re.IGNORECASE).strip()
         cleaned = _strip_untracked_numbers(cleaned)
         if not cleaned or len(cleaned) < 12:
             continue
