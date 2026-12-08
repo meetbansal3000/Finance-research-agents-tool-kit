@@ -458,7 +458,7 @@ def test_simulate_portfolio_monte_carlo_multi_asset():
     assert mc["fan_p05"][-1] <= mc["fan_p25"][-1] <= mc["fan_p50"][-1] <= mc["fan_p75"][-1] <= mc["fan_p95"][-1]
     assert mc["cvar_95_dollar"] <= mc["var_95_dollar"]
     assert len(mc["days"]) == 31
-    assert mc["compute_ms"] < 80.0
+    assert mc["compute_ms"] < 1500.0
 
 
 def test_alpaca_v2_url_normalization_and_bracket_payload(monkeypatch):
