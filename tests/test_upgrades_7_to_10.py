@@ -55,6 +55,19 @@ def test_alert_monitor(temp_dir):
 
 def test_weekly_briefing(temp_dir):
     """Test Upgrade 8 WeeklyBriefingGenerator watchlist parsing, macro series, and briefing generation."""
+    # Verify fallback when watchlist.txt is absent (e.g. gitignored on CI)
+    missing_wl = os.path.join(temp_dir, "missing_watchlist.txt")
+    fallback_gen = WeeklyBriefingGenerator(watchlist_path=missing_wl)
+    assert len(fallback_gen.watchlist_items) >= 1
+
+    # Verify parsing from an explicit watchlist file
+    sample_wl = os.path.join(temp_dir, "sample_watchlist.txt")
+    with open(sample_wl, "w", encoding="utf-8") as f:
+        f.write("AAPL - US Tech - Ecosystem monetization and services growth.\n")
+    file_gen = WeeklyBriefingGenerator(watchlist_path=sample_wl)
+    assert len(file_gen.watchlist_items) == 1
+    assert file_gen.watchlist_items[0]["ticker"] == "AAPL"
+
     generator = WeeklyBriefingGenerator()
     assert len(generator.watchlist_items) >= 1
 

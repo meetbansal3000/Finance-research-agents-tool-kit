@@ -21,19 +21,25 @@ from tools.sec_cik import is_us_company, resolve_company_name
 
 WATCHLIST_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "watchlist.txt")
 REPORTS_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "reports")
+DEFAULT_WATCHLIST_ITEMS = [
+    {"ticker": "AAPL", "meta": "US Large Cap Tech", "thesis": "Ecosystem monetization and services growth."},
+    {"ticker": "MSFT", "meta": "US Large Cap Tech", "thesis": "Enterprise cloud and AI platform compounding."},
+    {"ticker": "GOOGL", "meta": "US Large Cap Tech", "thesis": "Search moat and AI cloud margin expansion."},
+]
 
 
 class WeeklyBriefingGenerator:
-    def __init__(self, data_layer: Optional[DataLayer] = None):
+    def __init__(self, data_layer: Optional[DataLayer] = None, watchlist_path: Optional[str] = None):
         self.data_layer = data_layer or DataLayer()
+        self.watchlist_path = watchlist_path or WATCHLIST_PATH
         self.watchlist_items = self._parse_watchlist()
 
     def _parse_watchlist(self) -> List[Dict[str, str]]:
         items = []
-        if not os.path.exists(WATCHLIST_PATH):
-            return items
+        if not os.path.exists(self.watchlist_path):
+            return [dict(item) for item in DEFAULT_WATCHLIST_ITEMS]
 
-        with open(WATCHLIST_PATH, "r", encoding="utf-8") as f:
+        with open(self.watchlist_path, "r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if not line or line.startswith("#"):
