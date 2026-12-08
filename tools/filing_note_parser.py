@@ -24,16 +24,21 @@ FILINGS_CACHE_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "li
 
 class FilingNoteParser:
     def __init__(self, cache_dir: Optional[str] = None):
-        self.cache_dir = cache_dir or FILINGS_CACHE_DIR
+        self.cache_dir = os.path.realpath(cache_dir or FILINGS_CACHE_DIR)
         os.makedirs(self.cache_dir, exist_ok=True)
 
     def fetch_primary_10k_html(self, ticker: str, cik: str, accn: str) -> Optional[str]:
         """Fetch primary 10-K filing HTML from SEC EDGAR or local cache."""
         clean_accn = accn.replace("-", "")
-        local_filename = f"{ticker.upper()}_10K_{clean_accn}.htm"
-        local_path = os.path.join(self.cache_dir, local_filename)
+        safe_ticker = re.sub(r"[^A-Za-z0-9._-]", "", os.path.basename(ticker.upper())) or "UNKNOWN"
+        safe_accn = re.sub(r"[^A-Za-z0-9._-]", "", os.path.basename(clean_accn)) or "UNKNOWN"
+        local_filename = f"{safe_ticker}_10K_{safe_accn}.htm"
+        base = os.path.realpath(self.cache_dir)
+        local_path = os.path.realpath(os.path.join(base, local_filename))
+        if not (local_path == base or local_path.startswith(base + os.sep)):
+            raise ValueError(f"Path traversal detected for cache file: {local_filename!r}")
 
-        if os.path.exists(local_path):
+        if os.path.isfile(local_path):
             try:
                 with open(local_path, "r", encoding="utf-8", errors="ignore") as f:
                     return f.read()

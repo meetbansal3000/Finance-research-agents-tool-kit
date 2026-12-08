@@ -264,9 +264,21 @@ class ProvenanceLedger:
     def get_entry(self, ledger_id: str) -> Optional[Dict[str, Any]]:
         return self.entries.get(ledger_id)
 
-    def save_sidecar(self, filepath: str) -> str:
+    @staticmethod
+    def _sanitize_sidecar_filename(filepath: str) -> str:
+        raw_name = os.path.basename(filepath)
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "", raw_name)
+        if not safe_name:
+            raise ValueError(f"Invalid sidecar filename: {filepath!r}")
+        return safe_name if safe_name.endswith(".provenance.json") else f"{os.path.splitext(safe_name)[0]}.provenance.json"
+
+    def save_sidecar(self, filepath: str, base_dir: Optional[str] = None) -> str:
         """Save the provenance ledger as a sidecar JSON file next to a report."""
-        sidecar_path = filepath if filepath.endswith(".provenance.json") else f"{os.path.splitext(filepath)[0]}.provenance.json"
+        base = os.path.realpath(base_dir or os.path.dirname(os.path.abspath(filepath)))
+        sidecar_name = self._sanitize_sidecar_filename(filepath)
+        sidecar_path = os.path.realpath(os.path.join(base, sidecar_name))
+        if not (sidecar_path == base or sidecar_path.startswith(base + os.sep)):
+            raise ValueError(f"Path traversal detected for sidecar path: {filepath!r}")
         with open(sidecar_path, "w", encoding="utf-8") as f:
             json.dump({
                 "run_id": self.run_id,
@@ -277,9 +289,13 @@ class ProvenanceLedger:
         return sidecar_path
 
     @classmethod
-    def load_sidecar(cls, filepath: str) -> "ProvenanceLedger":
-        sidecar_path = filepath if filepath.endswith(".provenance.json") else f"{os.path.splitext(filepath)[0]}.provenance.json"
-        if not os.path.exists(sidecar_path):
+    def load_sidecar(cls, filepath: str, base_dir: Optional[str] = None) -> "ProvenanceLedger":
+        base = os.path.realpath(base_dir or os.path.dirname(os.path.abspath(filepath)))
+        sidecar_name = cls._sanitize_sidecar_filename(filepath)
+        sidecar_path = os.path.realpath(os.path.join(base, sidecar_name))
+        if not (sidecar_path == base or sidecar_path.startswith(base + os.sep)):
+            raise ValueError(f"Path traversal detected for sidecar path: {filepath!r}")
+        if not os.path.isfile(sidecar_path):
             raise FileNotFoundError(f"Provenance sidecar not found at {sidecar_path}")
             
         with open(sidecar_path, "r", encoding="utf-8") as f:

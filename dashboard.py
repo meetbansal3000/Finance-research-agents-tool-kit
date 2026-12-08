@@ -73,6 +73,21 @@ def _escape_latex_dollars(text: str) -> str:
         return ""
     return re.sub(r'(?<!\\)\$(?=\d)', r'\\$', text)
 
+
+def _safe_subpath(base_dir: str, *parts: str) -> str:
+    """Sanitize path components and enforce strict containment within base_dir."""
+    base = os.path.realpath(base_dir)
+    safe_parts = []
+    for part in parts:
+        cleaned = re.sub(r"[^A-Za-z0-9._-]", "", os.path.basename(str(part)))
+        if not cleaned or cleaned in (".", ".."):
+            raise ValueError(f"Invalid path component: {part!r}")
+        safe_parts.append(cleaned)
+    target = os.path.realpath(os.path.join(base, *safe_parts))
+    if not target.startswith(base + os.sep):
+        raise ValueError(f"Path traversal blocked: {target!r} escapes {base!r}")
+    return target
+
 # Check if running in Streamlit
 try:
     import streamlit as st
@@ -1445,12 +1460,17 @@ def get_agent_and_market_prediction(ticker: str):
     }
 
     # Check for completed research dossier in reports/
-    report_dirs = glob.glob(os.path.join(PROJECT_DIR, "reports", f"{clean_sym}_*"))
+    reports_root = os.path.realpath(os.path.join(PROJECT_DIR, "reports"))
+    safe_sym = re.sub(r"[^A-Za-z0-9._-]", "", os.path.basename(str(clean_sym)))
+    report_dirs = glob.glob(os.path.join(reports_root, f"{safe_sym}_*")) if safe_sym else []
     if report_dirs:
         report_dirs.sort(reverse=True)
-        latest_dir = report_dirs[0]
-        f_rep = os.path.join(latest_dir, "final_report.md")
-        if os.path.exists(f_rep):
+        latest_name = os.path.basename(report_dirs[0])
+        try:
+            f_rep = _safe_subpath(reports_root, latest_name, "final_report.md")
+        except ValueError:
+            f_rep = None
+        if f_rep and os.path.exists(f_rep):
             agent_data["verifier_status"] = "VERIFIED (HMAC SECURE)"
             try:
                 with open(f_rep, "r", encoding="utf-8") as f:
@@ -4035,7 +4055,7 @@ elif "Autonomous Research Studio" in nav_choice:
         st.session_state["inspected_report_dir"] = None
 
     # Discover all saved dossiers on disk using absolute PROJECT_DIR path
-    reports_root_studio = os.path.join(PROJECT_DIR, "reports")
+    reports_root_studio = os.path.realpath(os.path.join(PROJECT_DIR, "reports"))
     available_dossiers = sorted(glob.glob(os.path.join(reports_root_studio, "*_*")), key=os.path.getmtime, reverse=True)
     dossier_names = [os.path.basename(d) for d in available_dossiers if os.path.isdir(d)]
 
@@ -4056,9 +4076,18 @@ elif "Autonomous Research Studio" in nav_choice:
                 index=default_sel_idx,
                 help="Inspect any historical boardroom memorandum, raw analyst model, or cryptographic verification audit."
             )
-            current_inspect_dir = os.path.join(reports_root_studio, chosen_dossier)
+            try:
+                current_inspect_dir = _safe_subpath(reports_root_studio, chosen_dossier)
+            except ValueError:
+                current_inspect_dir = None
         else:
-            current_inspect_dir = active_dir
+            if active_dir:
+                try:
+                    current_inspect_dir = _safe_subpath(reports_root_studio, os.path.basename(str(active_dir)))
+                except ValueError:
+                    current_inspect_dir = None
+            else:
+                current_inspect_dir = None
             st.info("No historical dossiers found on disk yet. Run committee research above to create the first dossier.")
     with col_dos_badge:
         if current_inspect_dir and os.path.exists(current_inspect_dir):
@@ -4074,13 +4103,13 @@ elif "Autonomous Research Studio" in nav_choice:
     ])
 
     if current_inspect_dir and os.path.exists(current_inspect_dir):
-        final_md_path = os.path.join(current_inspect_dir, "final_report.md")
-        analyst_md_path = os.path.join(current_inspect_dir, "analyst_report.md")
-        skeptic_md_path = os.path.join(current_inspect_dir, "skeptic_review.md")
-        audit_md_path = os.path.join(current_inspect_dir, "verification_audit.md")
+        final_md_path = _safe_subpath(current_inspect_dir, "final_report.md")
+        analyst_md_path = _safe_subpath(current_inspect_dir, "analyst_report.md")
+        skeptic_md_path = _safe_subpath(current_inspect_dir, "skeptic_review.md")
+        audit_md_path = _safe_subpath(current_inspect_dir, "verification_audit.md")
         if not os.path.exists(audit_md_path):
-            audit_md_path = os.path.join(current_inspect_dir, "analyst_report.audit.md")
-        sidecar_path = os.path.join(current_inspect_dir, "analyst_report.provenance.json")
+            audit_md_path = _safe_subpath(current_inspect_dir, "analyst_report.audit.md")
+        sidecar_path = _safe_subpath(current_inspect_dir, "analyst_report.provenance.json")
 
         with tab_final:
             if os.path.exists(final_md_path):

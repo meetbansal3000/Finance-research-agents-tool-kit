@@ -6,6 +6,7 @@ Maintains /journal/journal.csv and renders markdown reviews in /journal/.
 """
 
 import os
+import re
 import sys
 import csv
 import datetime
@@ -27,9 +28,9 @@ CSV_HEADERS = [
 
 class DecisionJournal:
     def __init__(self, journal_dir: Optional[str] = None):
-        self.journal_dir = journal_dir or JOURNAL_DIR
+        self.journal_dir = os.path.realpath(journal_dir or JOURNAL_DIR)
         self.csv_path = os.path.join(self.journal_dir, "journal.csv")
-        self.entries_dir = os.path.join(self.journal_dir, "entries")
+        self.entries_dir = os.path.realpath(os.path.join(self.journal_dir, "entries"))
         os.makedirs(self.journal_dir, exist_ok=True)
         os.makedirs(self.entries_dir, exist_ok=True)
         self._init_csv()
@@ -75,7 +76,13 @@ class DecisionJournal:
             writer.writerow(row)
 
         # Write detailed individual entry file
-        entry_file = os.path.join(self.entries_dir, f"{decision_id}_{ticker.upper()}.md")
+        safe_id = re.sub(r"[^A-Za-z0-9._-]", "", os.path.basename(decision_id))
+        safe_ticker = re.sub(r"[^A-Za-z0-9._-]", "", os.path.basename(ticker.upper())) or "UNKNOWN"
+        entry_filename = f"{safe_id}_{safe_ticker}.md"
+        base = os.path.realpath(self.entries_dir)
+        entry_file = os.path.realpath(os.path.join(base, entry_filename))
+        if not (entry_file == base or entry_file.startswith(base + os.sep)):
+            raise ValueError(f"Path traversal detected for journal entry: {entry_filename!r}")
         content = f"""# Investment Decision Entry: {decision_id}
 **Ticker:** {ticker.upper()}  
 **Action:** {action.upper()}  
