@@ -15,6 +15,7 @@ Usage:
 """
 
 import os
+import re
 import sys
 import argparse
 import datetime
@@ -33,6 +34,24 @@ from tools.ledger import ProvenanceLedger
 from agents.analyst import AnalystAgent
 from agents.verifier import ReportVerifier
 from agents.skeptic import SkepticAgent
+
+
+def _sanitize_identifier(value: str, label: str = "input") -> str:
+    """Sanitize a user-supplied identifier (e.g., ticker) for safe use in filesystem paths."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "", os.path.basename(value.strip()))
+    if not cleaned or cleaned in (".", ".."):
+        raise ValueError(f"Invalid {label}: {value!r}")
+    return cleaned
+
+
+def _contain_path(base_dir: str, filename: str) -> str:
+    """Resolve filename inside base_dir and enforce path containment."""
+    base = os.path.realpath(base_dir)
+    safe_name = os.path.basename(filename)
+    target = os.path.realpath(os.path.join(base, safe_name))
+    if not target.startswith(base + os.sep):
+        raise ValueError(f"Path escapes base directory {base!r}: {filename!r}")
+    return target
 
 def run_pipeline(
     ticker: str,
@@ -72,9 +91,16 @@ def run_pipeline(
     except Exception:
         pass
 
-    ticker = ticker.strip().upper()
+    ticker = _sanitize_identifier(ticker.strip().upper(), label="ticker")
     date_str = datetime.datetime.now().strftime("%Y-%m-%d")
-    target_dir = output_dir or os.path.join("reports", f"{ticker}_{date_str}")
+    if output_dir is not None:
+        target_dir = os.path.realpath(output_dir)
+    else:
+        reports_base = os.path.realpath("reports")
+        folder_name = _sanitize_identifier(f"{ticker}_{date_str}", label="report directory")
+        target_dir = os.path.realpath(os.path.join(reports_base, folder_name))
+        if not target_dir.startswith(reports_base + os.sep):
+            raise ValueError(f"Unsafe report directory path: {folder_name!r}")
     os.makedirs(target_dir, exist_ok=True)
 
     print(f"\n=======================================================")
@@ -96,8 +122,8 @@ def run_pipeline(
         enable_rag=enable_rag,
     )
 
-    analyst_report_path = os.path.join(target_dir, "analyst_report.md")
-    analyst_sidecar_path = os.path.join(target_dir, "analyst_report.provenance.json")
+    analyst_report_path = _contain_path(target_dir, "analyst_report.md")
+    analyst_sidecar_path = _contain_path(target_dir, "analyst_report.provenance.json")
 
     with open(analyst_report_path, "w", encoding="utf-8") as f:
         f.write(analyst_res["markdown_report"])
@@ -161,8 +187,9 @@ def run_pipeline(
             f"Institutional Hard Stop: Initial report audit failed with {summary.get('total_wrong', 0)} erroneous figures."
         )
 
-    verification_audit_path = os.path.join(target_dir, "verification_audit.md")
-    gen_audit_path = f"{os.path.splitext(analyst_report_path)[0]}.audit.md"
+    verification_audit_path = _contain_path(target_dir, "verification_audit.md")
+    audit_filename = f"{os.path.splitext(os.path.basename(analyst_report_path))[0]}.audit.md"
+    gen_audit_path = _contain_path(target_dir, audit_filename)
     if os.path.exists(gen_audit_path) and gen_audit_path != verification_audit_path:
         shutil.copyfile(gen_audit_path, verification_audit_path)
 
@@ -174,8 +201,8 @@ def run_pipeline(
     skeptic = SkepticAgent(ledger=skeptic_ledger)
     skeptic_res = skeptic.evaluate_thesis(**analyst_res["skeptic_inputs"], enable_nvidia=enable_nvidia)
 
-    skeptic_report_path = os.path.join(target_dir, "skeptic_review.md")
-    skeptic_sidecar_path = os.path.join(target_dir, "skeptic_review.provenance.json")
+    skeptic_report_path = _contain_path(target_dir, "skeptic_review.md")
+    skeptic_sidecar_path = _contain_path(target_dir, "skeptic_review.provenance.json")
 
     with open(skeptic_report_path, "w", encoding="utf-8") as f:
         f.write(skeptic_res["markdown_report"])
@@ -199,7 +226,7 @@ def run_pipeline(
     # STAGE 4: Final Synthesized Report
     # -------------------------------------------------------------------------
     _notify(f"[Stage 4/4] 📑 Synthesizing Final Comprehensive Research Dossier...")
-    final_report_path = os.path.join(target_dir, "final_report.md")
+    final_report_path = _contain_path(target_dir, "final_report.md")
 
     final_content = _build_final_synthesized_report(
         ticker=ticker,
@@ -346,10 +373,19 @@ def main():
     parser.add_argument("--strict", action="store_true", help="Enforce strict provenance audit hard-stop")
 
     args = parser.parse_args()
+    safe_output_dir = None
+    if args.output_dir:
+        cwd_base = os.path.realpath(os.getcwd())
+        safe_rel = os.path.normpath(args.output_dir)
+        target_out = os.path.realpath(os.path.join(cwd_base, safe_rel))
+        if not target_out.startswith(cwd_base + os.sep):
+            raise ValueError(f"Output directory must reside within workspace: {args.output_dir!r}")
+        safe_output_dir = target_out
+
     run_pipeline(
         ticker=args.ticker,
         workflow_number=args.workflow,
-        output_dir=args.output_dir,
+        output_dir=safe_output_dir,
         perform_refetch=not args.no_refetch,
         strict_audit=args.strict,
         enable_nvidia=args.enable_nvidia,

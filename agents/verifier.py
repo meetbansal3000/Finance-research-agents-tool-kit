@@ -10,6 +10,7 @@ import re
 import json
 import hashlib
 import datetime
+from html.parser import HTMLParser
 from typing import Dict, Any, List, Tuple, Optional
 from tools.ledger import ProvenanceLedger
 from tools.calc import (
@@ -29,15 +30,84 @@ WORD_TO_NUM = {
     "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90
 }
 
+class _HTMLCommentExtractor(HTMLParser):
+    """Extract HTML comments and reconstruct non-comment text without regex HTML filtering."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.comments: List[str] = []
+        self.parts: List[str] = []
+
+    def handle_comment(self, data: str) -> None:
+        self.comments.append(data)
+        self.parts.append(" ")
+
+    def handle_data(self, data: str) -> None:
+        self.parts.append(data)
+
+    def handle_starttag(self, tag: str, attrs: Any) -> None:
+        self.parts.append(self.get_starttag_text() or "")
+
+    def handle_endtag(self, tag: str) -> None:
+        self.parts.append(f"</{tag}>")
+
+    def handle_decl(self, decl: str) -> None:
+        self.parts.append(f"<!{decl}>")
+
+    def handle_pi(self, data: str) -> None:
+        self.parts.append(f"<?{data}>")
+
+    def unknown_decl(self, data: str) -> None:
+        self.parts.append(f"<![{data}]>")
+
+
+def _sanitize_filename(name: str) -> str:
+    """Sanitize a filename component to safe characters only."""
+    return re.sub(r"[^A-Za-z0-9._-]", "", os.path.basename(str(name)))
+
+
+def _resolve_contained_path(base_dir: str, filename_or_relpath: str, sanitize_basename: bool = False) -> str:
+    """Resolve a path within base_dir and raise ValueError on path traversal."""
+    base = os.path.realpath(base_dir)
+    if sanitize_basename:
+        safe_name = _sanitize_filename(filename_or_relpath)
+        if not safe_name:
+            raise ValueError(f"Invalid filename: {filename_or_relpath}")
+        target = os.path.realpath(os.path.join(base, safe_name))
+    else:
+        target = os.path.realpath(os.path.join(base, str(filename_or_relpath)))
+    if not target.startswith(base + os.sep):
+        raise ValueError(f"Path traversal detected: {filename_or_relpath}")
+    return target
+
+
 class ReportVerifier:
     def __init__(self, report_path: str, ledger_path: str = None, perform_refetch: bool = True):
-        self.report_path = report_path
-        self.ledger_path = ledger_path or f"{os.path.splitext(report_path)[0]}.provenance.json"
+        report_abs = os.path.realpath(report_path)
+        report_dir = os.path.dirname(report_abs)
+        safe_report_name = _sanitize_filename(report_abs)
+        if not safe_report_name:
+            raise ValueError(f"Invalid report filename: {report_path}")
+        safe_report_path = os.path.realpath(os.path.join(report_dir, safe_report_name))
+        if not safe_report_path.startswith(report_dir + os.sep):
+            raise ValueError(f"Path traversal detected in report_path: {report_path}")
+        self.report_path = safe_report_path
+
+        raw_ledger_path = ledger_path or f"{os.path.splitext(self.report_path)[0]}.provenance.json"
+        ledger_abs = os.path.realpath(raw_ledger_path)
+        ledger_dir = os.path.dirname(ledger_abs)
+        safe_ledger_name = _sanitize_filename(ledger_abs)
+        if not safe_ledger_name:
+            raise ValueError(f"Invalid ledger filename: {raw_ledger_path}")
+        safe_ledger_path = os.path.realpath(os.path.join(ledger_dir, safe_ledger_name))
+        if not safe_ledger_path.startswith(ledger_dir + os.sep):
+            raise ValueError(f"Path traversal detected in ledger_path: {raw_ledger_path}")
+        self.ledger_path = safe_ledger_path
         self.perform_refetch = perform_refetch
-        
+
         if not os.path.exists(self.report_path):
             raise FileNotFoundError(f"Report file not found: {self.report_path}")
-            
+
         with open(self.report_path, "r", encoding="utf-8") as f:
             self.report_text = f.read()
             
@@ -163,18 +233,27 @@ class ReportVerifier:
                 concept_clean = concept.replace("us-gaap:", "")
                 
                 # Independent Code Path 1: Primary filing's own HTML/iXBRL document verification
-                local_filing_name = f"{ticker}_10K_{period}.htm" if period else f"{ticker}_10K_FY2025.htm"
-                local_filing_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "library", "filings", local_filing_name)
+                safe_ticker = re.sub(r"[^A-Za-z0-9._-]", "", str(ticker))
+                safe_period = re.sub(r"[^A-Za-z0-9._-]", "", str(period)) if period else ""
+                filings_dir = os.path.realpath(os.path.join(os.path.dirname(os.path.dirname(__file__)), "library", "filings"))
+                local_filing_name = _sanitize_filename(f"{safe_ticker}_10K_{safe_period}.htm" if safe_period else f"{safe_ticker}_10K_FY2025.htm")
+                local_filing_path = os.path.realpath(os.path.join(filings_dir, local_filing_name))
+                if not local_filing_path.startswith(filings_dir + os.sep):
+                    raise ValueError(f"Path traversal detected in filing path: {local_filing_name}")
                 if not os.path.exists(local_filing_path):
                     # Check any matching filing in library/filings
-                    filings_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "library", "filings")
                     if os.path.exists(filings_dir):
                         for f_name in os.listdir(filings_dir):
-                            if f_name.startswith(ticker) and f_name.endswith(".htm"):
-                                local_filing_path = os.path.join(filings_dir, f_name)
+                            if safe_ticker and f_name.startswith(safe_ticker) and f_name.endswith(".htm"):
+                                cand_filing_name = _sanitize_filename(f_name)
+                                cand_filing_path = os.path.realpath(os.path.join(filings_dir, cand_filing_name))
+                                if cand_filing_path.startswith(filings_dir + os.sep):
+                                    local_filing_path = cand_filing_path
                                 break
 
                 if os.path.exists(local_filing_path):
+                    if not local_filing_path.startswith(filings_dir + os.sep):
+                        raise ValueError(f"Path traversal detected in filing path: {local_filing_path}")
                     try:
                         with open(local_filing_path, "r", encoding="utf-8", errors="ignore") as f_doc:
                             doc_content = f_doc.read()
@@ -431,9 +510,11 @@ class ReportVerifier:
             if re.match(r'^\*\*[A-Za-z\s]+:\*\*', s) or (s.startswith("*") and s.endswith("*") and "[" not in s):
                 continue
 
-            # 1. HTML Comments Extraction: <!-- comment -->
-            html_comments = re.findall(r'<!--(.*?)-->', s)
-            for hc in html_comments:
+            # 1. HTML Comments Extraction: <!-- comment --> (via HTMLParser, no regex HTML filter)
+            comment_parser = _HTMLCommentExtractor()
+            comment_parser.feed(s)
+            comment_parser.close()
+            for hc in comment_parser.comments:
                 hc_clean = hc.strip()
                 if hc_clean:
                     units.append((line_idx, "html_comment", hc_clean))
@@ -446,7 +527,7 @@ class ReportVerifier:
                     units.append((line_idx, "image_alt", ia_clean))
 
             # Strip comments and image alts from main line string for clean sentence processing
-            line_clean = re.sub(r'<!--.*?-->', ' ', s)
+            line_clean = "".join(comment_parser.parts)
             line_clean = re.sub(r'!\[.*?\]\(.*?\)', ' ', line_clean).strip()
             if not line_clean:
                 continue
@@ -620,23 +701,44 @@ class ReportVerifier:
                             doc_candidates.append(extracted_fname)
                             doc_candidates.append(os.path.join(filings_dir, extracted_fname))
 
-                # Resolve each candidate path
+                # Resolve each candidate path with explicit path containment guards
                 resolved_cands = []
-                rep_dir = os.path.dirname(self.report_path) if hasattr(self, "report_path") and self.report_path else None
+                rep_dir = os.path.realpath(os.path.dirname(self.report_path)) if hasattr(self, "report_path") and self.report_path else None
+                rep_parent_dir = os.path.realpath(os.path.dirname(rep_dir)) if rep_dir else None
+                filings_base = os.path.realpath(filings_dir)
+                allowed_bases = [filings_base]
+                if rep_dir:
+                    allowed_bases.append(rep_dir)
+                if rep_parent_dir:
+                    allowed_bases.append(rep_parent_dir)
+
                 for cand in doc_candidates:
                     if not cand:
                         continue
                     cand_str = str(cand)
-                    if os.path.isabs(cand_str) and os.path.exists(cand_str):
-                        resolved_cands.append(cand_str)
-                    elif rep_dir and os.path.exists(os.path.join(rep_dir, cand_str)):
-                        resolved_cands.append(os.path.join(rep_dir, cand_str))
-                    elif rep_dir and os.path.exists(os.path.join(os.path.dirname(rep_dir), cand_str)):
-                        resolved_cands.append(os.path.join(os.path.dirname(rep_dir), cand_str))
-                    elif os.path.exists(os.path.join(filings_dir, os.path.basename(cand_str))):
-                        resolved_cands.append(os.path.join(filings_dir, os.path.basename(cand_str)))
-                    elif os.path.exists(cand_str):
-                        resolved_cands.append(cand_str)
+                    if os.path.isabs(cand_str):
+                        target = os.path.realpath(cand_str)
+                        if any(target.startswith(b + os.sep) for b in allowed_bases) and os.path.exists(target):
+                            resolved_cands.append(target)
+                        continue
+
+                    matched_target = None
+                    if rep_dir:
+                        target_rep = os.path.realpath(os.path.join(rep_dir, cand_str))
+                        if target_rep.startswith(rep_dir + os.sep) and os.path.exists(target_rep):
+                            matched_target = target_rep
+                    if not matched_target and rep_parent_dir:
+                        target_parent = os.path.realpath(os.path.join(rep_parent_dir, cand_str))
+                        if target_parent.startswith(rep_parent_dir + os.sep) and os.path.exists(target_parent):
+                            matched_target = target_parent
+                    if not matched_target:
+                        safe_cand_name = _sanitize_filename(cand_str)
+                        if safe_cand_name:
+                            target_filings = os.path.realpath(os.path.join(filings_base, safe_cand_name))
+                            if target_filings.startswith(filings_base + os.sep) and os.path.exists(target_filings):
+                                matched_target = target_filings
+                    if matched_target:
+                        resolved_cands.append(matched_target)
 
                 # Deduplicate candidates
                 resolved_cands = list(dict.fromkeys(resolved_cands))
@@ -656,7 +758,9 @@ class ReportVerifier:
                     })
 
                 for cand in resolved_cands:
-                    norm_cand = os.path.normpath(cand)
+                    norm_cand = os.path.realpath(cand)
+                    if not any(norm_cand.startswith(b + os.sep) for b in allowed_bases):
+                        raise ValueError(f"Path traversal detected in document path: {cand}")
                     if not (os.path.exists(norm_cand) and os.path.isfile(norm_cand)):
                         self.wrong.append({
                             "line": 0,
@@ -670,7 +774,9 @@ class ReportVerifier:
                             "failure_reason": f"Filing document '{norm_cand}' backing ledger entry {l_id} does not exist on disk!"
                         })
                         continue
-                    meta_file = f"{norm_cand}.meta.json"
+                    meta_file = os.path.realpath(f"{norm_cand}.meta.json")
+                    if not any(meta_file.startswith(b + os.sep) for b in allowed_bases):
+                        raise ValueError(f"Path traversal detected in sidecar metadata path: {meta_file}")
                     if not os.path.exists(meta_file):
                         self.wrong.append({
                             "line": 0,
@@ -1381,7 +1487,13 @@ class ReportVerifier:
         return reconciliations
 
     def _save_audit_report(self, audit_result: Dict[str, Any]) -> str:
-        audit_md_path = f"{os.path.splitext(self.report_path)[0]}.audit.md"
+        report_dir = os.path.realpath(os.path.dirname(self.report_path))
+        safe_audit_name = _sanitize_filename(f"{os.path.splitext(os.path.basename(self.report_path))[0]}.audit.md")
+        if not safe_audit_name:
+            raise ValueError("Invalid audit report filename")
+        audit_md_path = os.path.realpath(os.path.join(report_dir, safe_audit_name))
+        if not audit_md_path.startswith(report_dir + os.sep):
+            raise ValueError(f"Path traversal detected in audit_md_path: {audit_md_path}")
         summary = audit_result["summary"]
         reconciliations = audit_result.get("reconciliations", [])
         tiers = summary.get("tiers", {})

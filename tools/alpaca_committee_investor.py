@@ -22,12 +22,10 @@ is dispatched:
 from __future__ import annotations
 
 import argparse
-import glob
 import json
 import os
 import re
 from dataclasses import asdict, dataclass, field
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -107,25 +105,35 @@ def find_latest_dossier(
     dossier_date: Optional[str] = None,
 ) -> Optional[str]:
     """Locate the latest final_report.md for a ticker in reports/."""
-    sym = re.sub(r"[^A-Za-z0-9._-]", "", ticker.strip().upper())
-    if not sym:
+    sym = re.sub(r"[^A-Za-z0-9._-]", "", os.path.basename(ticker.strip().upper()))
+    if not sym or not re.fullmatch(r"[A-Za-z0-9._-]+", sym):
         return None
-    base_dir = Path(reports_dir).resolve()
+    base = os.path.realpath(reports_dir)
+    if not os.path.isdir(base):
+        return None
     if dossier_date:
-        safe_date = re.sub(r"[^A-Za-z0-9._-]", "", dossier_date.strip())
-        if not safe_date:
+        safe_date = re.sub(r"[^A-Za-z0-9._-]", "", os.path.basename(dossier_date.strip()))
+        if not safe_date or not re.fullmatch(r"[A-Za-z0-9._-]+", safe_date):
             return None
-        candidate = (base_dir / f"{sym}_{safe_date}" / "final_report.md").resolve()
-        if not candidate.is_relative_to(base_dir):
-            return None
-        return str(candidate) if candidate.is_file() else None
+        folder_name = os.path.basename(f"{sym}_{safe_date}")
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", folder_name):
+            raise ValueError(f"Invalid dossier folder name: {folder_name}")
+        candidate = os.path.realpath(os.path.join(base, folder_name, "final_report.md"))
+        if not candidate.startswith(base + os.sep):
+            raise ValueError(f"Dossier path escapes reports directory: {candidate}")
+        return candidate if os.path.isfile(candidate) else None
 
-    pattern = os.path.join(str(base_dir), f"{sym}_*", "final_report.md")
-    matches = sorted(
-        str(Path(m).resolve())
-        for m in glob.glob(pattern)
-        if Path(m).resolve().is_relative_to(base_dir)
-    )
+    prefix = f"{sym}_"
+    matches: List[str] = []
+    for entry in sorted(os.listdir(base)):
+        entry_name = os.path.basename(entry)
+        if not entry_name.startswith(prefix) or not re.fullmatch(r"[A-Za-z0-9._-]+", entry_name):
+            continue
+        candidate = os.path.realpath(os.path.join(base, entry_name, "final_report.md"))
+        if not candidate.startswith(base + os.sep):
+            raise ValueError(f"Dossier path escapes reports directory: {candidate}")
+        if os.path.isfile(candidate):
+            matches.append(candidate)
     return matches[-1] if matches else None
 
 
@@ -184,14 +192,17 @@ def evaluate_dossier_gate(
                 passed=False,
                 reason=f"Missing audited Research Dossier for {sym}",
             )
-        base_dir = Path(reports_dir).resolve()
-        resolved_dossier = Path(dossier_path).resolve()
-        if not resolved_dossier.is_relative_to(base_dir):
-            return DossierGateResult(
-                ticker=sym,
-                passed=False,
-                reason=f"Invalid dossier path outside reports directory for {sym}",
-            )
+        base = os.path.realpath(reports_dir)
+        dossier_folder = os.path.basename(os.path.dirname(dossier_path))
+        dossier_file = os.path.basename(dossier_path)
+        if (
+            not re.fullmatch(r"[A-Za-z0-9._-]+", dossier_folder)
+            or dossier_file != "final_report.md"
+        ):
+            raise ValueError(f"Invalid dossier path components for {sym}")
+        resolved_dossier = os.path.realpath(os.path.join(base, dossier_folder, dossier_file))
+        if not resolved_dossier.startswith(base + os.sep):
+            raise ValueError(f"Invalid dossier path outside reports directory for {sym}")
         with open(resolved_dossier, "r", encoding="utf-8") as f:
             parsed = parse_dossier_markdown(f.read())
     else:

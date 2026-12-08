@@ -30,7 +30,7 @@ from tools.nvidia_client import NvidiaNimClient
 def run_lightning_30b_limerick(client: NvidiaNimClient, stream: bool = True):
     print("=" * 70)
     print("[NVIDIA NIM] Running nvidia/nemotron-3.5-lightning-30b-a3b (Thinking Enabled)")
-    print(f"Active Key: {client.get_masked_key()}")
+    print("Active Key: [REDACTED]")
     print("=" * 70)
 
     prompt = "Write a limerick about the wonders of GPU computing."
@@ -77,7 +77,7 @@ def run_lightning_30b_limerick(client: NvidiaNimClient, stream: bool = True):
 def run_laguna_comparison(client: NvidiaNimClient):
     print("=" * 70)
     print("[POOLSIDE] Running poolside/laguna-xs-2.1 (Comparison)")
-    print(f"Active Key: {client.get_masked_key()}")
+    print("Active Key: [REDACTED]")
     print("=" * 70)
 
     prompt = "Which number is larger, 9.11 or 9.8?"
@@ -98,7 +98,7 @@ def run_laguna_comparison(client: NvidiaNimClient):
 def run_ultra_550b_limerick(client: NvidiaNimClient, stream: bool = True):
     print("=" * 70)
     print("[NVIDIA NIM] Running nvidia/nemotron-3-ultra-550b-a55b (550B Flagship Reasoning)")
-    print(f"Active Key: {client.get_masked_key()}")
+    print("Active Key: [REDACTED]")
     print("=" * 70)
 
     prompt = "Write a limerick about the wonders of GPU computing."

@@ -630,6 +630,41 @@ class NvidiaNimClient:
             return " ".join(parts)
         return str(content or "")
 
+    @staticmethod
+    def _extract_percentages(text: str) -> List[str]:
+        """Extract numeric percentage strings preceding '%' in linear O(N) time."""
+        results: List[str] = []
+        idx = 0
+        n = len(text)
+        while idx < n:
+            pct_pos = text.find("%", idx)
+            if pct_pos == -1:
+                break
+            end = pct_pos
+            while end > idx and text[end - 1].isspace():
+                end -= 1
+            start = end
+            has_dot = False
+            while start > idx:
+                ch = text[start - 1]
+                if ch.isdigit():
+                    start -= 1
+                elif (
+                    ch == "."
+                    and not has_dot
+                    and start < end
+                    and start - 1 > idx
+                    and text[start - 2].isdigit()
+                ):
+                    has_dot = True
+                    start -= 1
+                else:
+                    break
+            if start < end and text[start].isdigit():
+                results.append(text[start:end])
+            idx = pct_pos + 1
+        return results
+
     def _generate_deterministic_fallback(
         self,
         messages: List[Dict[str, Any]],
@@ -652,7 +687,7 @@ class NvidiaNimClient:
 
         # 1. Footnote / Qualitative Disclosure Analysis
         if "footnote" in user_lower or "concentration" in user_lower or "asc 280" in user_lower:
-            pct_matches = re.findall(r'([0-9]+(?:\.[0-9]+)?)\s*%', user_msg)
+            pct_matches = self._extract_percentages(user_msg)
             detected_pct = pct_matches[0] if pct_matches else None
             is_diversified = any(term in user_lower for term in [
                 "no single customer", "less than 10%", "diversified", "<10%",
