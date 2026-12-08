@@ -83,3 +83,20 @@ def test_rule_12_presence():
     with open(rules_path, "r", encoding="utf-8") as f:
         rules_text = f.read()
     assert "12. **Knowledge Base Priority**" in rules_text
+
+
+def test_html_extraction_preserves_clean_text(tmp_path):
+    """Ensure HTML extraction normalizes spaces/smart quotes without inserting quotes between characters."""
+    html_file = tmp_path / "sample.htm"
+    html_file.write_text(
+        "<html><body><h1>ITEM 7. MD&amp;A</h1>"
+        "<p>0-K | 53 Apple\u2019s\u00a0iPhone\u200bnet sales were $209,586 million.</p>"
+        "</body></html>",
+        encoding="utf-8",
+    )
+    kb_inst = LocalKnowledgeBase(persist_dir=str(tmp_path / "chroma"))
+    chunks = kb_inst.extract_document_chunks(str(html_file))
+    assert len(chunks) >= 1
+    text = chunks[0]["text"]
+    assert "0-K | 53 Apple's iPhone net sales were $209,586 million." in text
+    assert "'0'-'K'" not in text

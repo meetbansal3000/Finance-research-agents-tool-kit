@@ -111,7 +111,12 @@ class LocalKnowledgeBase:
             text = el.get_text(separator=" ", strip=True)
             if not text:
                 continue
-            text = text.replace('\xa0', ' ').replace('\u200b', ' ').replace('', "'")
+            text = (
+                text.replace('\xa0', ' ')
+                .replace('\u200b', ' ')
+                .replace('\u2019', "'")
+                .replace('\u2018', "'")
+            )
             text = re.sub(r'\s+', ' ', text).strip()
 
             # Check if this element defines a new section or item

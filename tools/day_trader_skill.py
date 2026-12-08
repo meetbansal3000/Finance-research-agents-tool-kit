@@ -1,7 +1,8 @@
 """
 tools/day_trader_skill.py
-Zero-modification integration bridge to the cloned Day Trader Skill repository:
-    D:\\AI-Workspace\\Tools\\day-trader-skill
+Zero-modification integration bridge to the Day Trader Skill repository
+(local clone at D:\\AI-Workspace\\Tools\\day-trader-skill or vendored fallback
+inside .agents/skills/day-trader-skill for cross-platform/CI execution).
 
 Loads and executes the unmodified core modules:
   - trader-entry/entry.py     (bar-by-bar ORB / level entry timing)
@@ -16,25 +17,58 @@ import datetime
 import importlib.util
 import os
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-DEFAULT_DAY_TRADER_SKILL_DIR = os.getenv(
-    "DAY_TRADER_SKILL_DIR",
-    r"D:\AI-Workspace\Tools\day-trader-skill",
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+VENDORED_DAY_TRADER_SKILL_DIR = os.path.join(
+    _REPO_ROOT, ".agents", "skills", "day-trader-skill"
 )
+_LEGACY_LOCAL_SKILL_DIR = r"D:\AI-Workspace\Tools\day-trader-skill"
+_REQUIRED_MODULE_PARTS: Tuple[Tuple[str, ...], ...] = (
+    ("trader-entry", "entry.py"),
+    ("trader-budget", "size.py"),
+    ("trader-risk", "check.py"),
+)
+
+
+def _has_required_skill_files(skill_dir: Optional[str]) -> bool:
+    """Return True if skill_dir exists and contains the three core Python modules."""
+    if not skill_dir:
+        return False
+    return all(os.path.isfile(os.path.join(skill_dir, *parts)) for parts in _REQUIRED_MODULE_PARTS)
+
+
+def _resolve_skill_dir(skill_dir: Optional[str] = None) -> str:
+    """Resolve an available day-trader-skill directory, falling back to the vendored copy."""
+    env_dir = os.getenv("DAY_TRADER_SKILL_DIR", "").strip()
+    candidates = [
+        skill_dir,
+        env_dir or None,
+        _LEGACY_LOCAL_SKILL_DIR,
+        VENDORED_DAY_TRADER_SKILL_DIR,
+    ]
+    for cand in candidates:
+        if _has_required_skill_files(cand):
+            return cand  # type: ignore[return-value]
+    return skill_dir or env_dir or VENDORED_DAY_TRADER_SKILL_DIR
+
+
+DEFAULT_DAY_TRADER_SKILL_DIR = _resolve_skill_dir()
 ET_TZ = ZoneInfo("America/New_York")
 
-_LOADED_MODULES: Dict[str, Any] = {}
+_LOADED_MODULES: Dict[Tuple[str, str], Any] = {}
 
 
-def _load_skill_module(rel_path: str, alias: str) -> Any:
+def _load_skill_module(rel_path: str, alias: str, skill_dir: Optional[str] = None) -> Any:
     """Dynamically load a core day-trader-skill module without modifying its source."""
-    if alias in _LOADED_MODULES:
-        return _LOADED_MODULES[alias]
-    full_path = os.path.join(DEFAULT_DAY_TRADER_SKILL_DIR, rel_path)
+    base_dir = _resolve_skill_dir(skill_dir)
+    cache_key = (base_dir, alias)
+    if cache_key in _LOADED_MODULES:
+        return _LOADED_MODULES[cache_key]
+    full_path = os.path.join(base_dir, rel_path)
     if not os.path.isfile(full_path):
         raise FileNotFoundError(f"day-trader-skill module not found: {full_path}")
     spec = importlib.util.spec_from_file_location(alias, full_path)
@@ -43,7 +77,7 @@ def _load_skill_module(rel_path: str, alias: str) -> Any:
     mod = importlib.util.module_from_spec(spec)
     sys.modules[alias] = mod
     spec.loader.exec_module(mod)
-    _LOADED_MODULES[alias] = mod
+    _LOADED_MODULES[cache_key] = mod
     return mod
 
 
@@ -51,15 +85,10 @@ class DayTraderSkillBridge:
     """Bridge connecting day-trader-skill intraday technicals into Auto-Pilot and Alpaca Committee."""
 
     def __init__(self, skill_dir: Optional[str] = None):
-        self.skill_dir = skill_dir or DEFAULT_DAY_TRADER_SKILL_DIR
+        self.skill_dir = _resolve_skill_dir(skill_dir)
 
     def is_available(self) -> bool:
-        required = [
-            os.path.join(self.skill_dir, "trader-entry", "entry.py"),
-            os.path.join(self.skill_dir, "trader-budget", "size.py"),
-            os.path.join(self.skill_dir, "trader-risk", "check.py"),
-        ]
-        return all(os.path.isfile(p) for p in required)
+        return _has_required_skill_files(self.skill_dir)
 
     def get_skill_knowledge_summary(self) -> Dict[str, Any]:
         """Return core rules & installed module inventory from the unmodified skill repo."""
@@ -106,7 +135,7 @@ class DayTraderSkillBridge:
             return {"available": True, "status": "skipped", "reason": f"Unsupported ORB interval {interval}"}
 
         try:
-            entry_mod = _load_skill_module(os.path.join("trader-entry", "entry.py"), "_dts_entry")
+            entry_mod = _load_skill_module(os.path.join("trader-entry", "entry.py"), "_dts_entry", self.skill_dir)
             bars = []
             for ts_idx, row in df_intraday.iterrows():
                 ts_dt = pd.Timestamp(ts_idx)
@@ -222,8 +251,8 @@ class DayTraderSkillBridge:
                 "max_loss_usd": 0.0,
             }
 
-        size_mod = _load_skill_module(os.path.join("trader-budget", "size.py"), "_dts_size")
-        risk_mod = _load_skill_module(os.path.join("trader-risk", "check.py"), "_dts_risk")
+        size_mod = _load_skill_module(os.path.join("trader-budget", "size.py"), "_dts_size", self.skill_dir)
+        risk_mod = _load_skill_module(os.path.join("trader-risk", "check.py"), "_dts_risk", self.skill_dir)
 
         now_naive_utc = (
             now_utc.astimezone(datetime.timezone.utc).replace(tzinfo=None)
