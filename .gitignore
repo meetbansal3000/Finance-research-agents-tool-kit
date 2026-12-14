@@ -18,6 +18,7 @@ reports/*
 data/sentiment_cache.db
 data/*.db
 *.sec
+.provenance_key.sec
 *.zip
 .Rproj.user
 .Rhistory

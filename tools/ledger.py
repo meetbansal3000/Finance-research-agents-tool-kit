@@ -46,7 +46,7 @@ def get_hmac_key() -> bytes:
     if os.path.exists(KEY_FILE_PATH):
         try:
             with open(KEY_FILE_PATH, "rb") as f:
-                content = f.read().strip()
+                content = f.read()
             if len(content) < 32:
                 raise ValueError(f"Workspace HMAC key at '{KEY_FILE_PATH}' is undersized ({len(content)} bytes < 32 bytes required).")
             return content

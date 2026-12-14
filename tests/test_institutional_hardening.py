@@ -237,3 +237,29 @@ def test_codex_institutional_audit_hardening(tmp_path):
     assert status is True
     assert val == aapl_funds["revenue"]
 
+
+def test_ledger_binary_key_preserves_whitespace_bytes(tmp_path, monkeypatch):
+    """Verify raw 32-byte keys with leading/trailing whitespace bytes are preserved intact."""
+    import tools.ledger as ledger_mod
+
+    monkeypatch.delenv("LEDGER_HMAC_KEY", raising=False)
+    monkeypatch.delenv("LEDGER_HMAC_STRICT", raising=False)
+
+    for raw_key in (b"\n" + b"a" * 30 + b"\r", b"a" * 31 + b"\n"):
+        key_file = tmp_path / ".provenance_key.sec"
+        key_file.write_bytes(raw_key)
+        monkeypatch.setattr(ledger_mod, "KEY_FILE_PATH", str(key_file))
+        monkeypatch.setattr(ledger_mod, "_SESSION_HMAC_KEY", None)
+
+        loaded = get_hmac_key()
+        assert loaded == raw_key
+        assert len(loaded) == 32
+
+    undersized_file = tmp_path / ".provenance_key_short.sec"
+    undersized_file.write_bytes(b"a" * 31)
+    monkeypatch.setattr(ledger_mod, "KEY_FILE_PATH", str(undersized_file))
+    monkeypatch.setattr(ledger_mod, "_SESSION_HMAC_KEY", None)
+
+    with pytest.raises(RuntimeError, match="Institutional Key Security Violation"):
+        get_hmac_key()
+
