@@ -14,6 +14,7 @@ from typing import Optional
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from tools.chart_engine import (
     ChartAnalysisResult,
@@ -279,3 +280,59 @@ def test_analyze_chart_quant_only_fallback():
     assert res.merged_bias == "bearish"
     assert res.regime == "TRENDING_DOWN"
     assert res.risk_gate_passed is True
+
+
+def test_render_chart_png_rejects_path_traversal(tmp_path: Path):
+    closes = np.linspace(100.0, 110.0, 40)
+    ind_df = compute_indicators(_make_ohlcv_df(closes, spread=0.6), interval="1h")
+    sh, sl = detect_swing_points(ind_df)
+    sup, res = cluster_sr_zones(ind_df, sh, sl)
+    pats = detect_patterns(ind_df, sh, sl, sup, res)
+
+    traversal_path = tmp_path / ".." / ".." / ".." / ".." / "outside_chart.png"
+    with pytest.raises(ValueError, match="Unsafe chart output path"):
+        render_chart_png(
+            ind_df=ind_df,
+            ticker="AAPL",
+            interval="1h",
+            support_zones=sup,
+            resistance_zones=res,
+            patterns=pats,
+            output_path=traversal_path,
+        )
+
+    with pytest.raises(ValueError, match="Unsafe chart output path"):
+        render_chart_png(
+            ind_df=ind_df,
+            ticker="AAPL",
+            interval="1h",
+            support_zones=sup,
+            resistance_zones=res,
+            patterns=pats,
+            output_path=Path("..") / "outside_chart.png",
+        )
+
+    with pytest.raises(ValueError, match="Unsafe chart output path"):
+        render_chart_png(
+            ind_df=ind_df,
+            ticker="AAPL",
+            interval="1h",
+            support_zones=sup,
+            resistance_zones=res,
+            patterns=pats,
+            output_path=str(tmp_path / "bad\x00.png"),
+        )
+
+
+def test_run_pipeline_rejects_unsafe_paths(tmp_path: Path):
+    from run_research import run_pipeline
+
+    outside_dir = tmp_path / ".." / ".." / ".." / ".." / "outside_reports_dir"
+    with pytest.raises(ValueError, match="Unsafe output directory path"):
+        run_pipeline(ticker="AAPL", output_dir=str(outside_dir), perform_refetch=False)
+
+    with pytest.raises(ValueError, match="Unsafe output directory path"):
+        run_pipeline(ticker="AAPL", output_dir=str(Path("..") / "outside_reports_dir"), perform_refetch=False)
+
+    with pytest.raises(ValueError, match="Invalid ticker"):
+        run_pipeline(ticker="..", output_dir=str(tmp_path / "ok"), perform_refetch=False)

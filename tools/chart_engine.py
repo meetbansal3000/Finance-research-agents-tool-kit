@@ -24,7 +24,9 @@ import io
 import json
 import logging
 import math
+import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 
@@ -872,9 +874,25 @@ def render_chart_png(
     png_bytes = buf.getvalue()
 
     if output_path is not None:
-        out_p = Path(output_path)
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_bytes(png_bytes)
+        raw_out = os.fspath(output_path)
+        if "\x00" in raw_out:
+            raise ValueError("Unsafe chart output path")
+        resolved_out = os.path.realpath(os.path.normpath(raw_out))
+        project_root = os.path.realpath(os.path.join(os.path.dirname(__file__), ".."))
+        allowed_roots = (
+            os.path.realpath(os.path.join(project_root, "data", "chart_snapshots")),
+            os.path.realpath(os.path.join(project_root, "reports")),
+            os.path.realpath(tempfile.gettempdir()),
+        )
+        if not any(
+            resolved_out.startswith(root + os.sep)
+            and os.path.commonpath([root, resolved_out]) == root
+            for root in allowed_roots
+        ):
+            raise ValueError(f"Unsafe chart output path: {output_path!r}")
+        os.makedirs(os.path.dirname(resolved_out), exist_ok=True)
+        with open(resolved_out, "wb") as fh:
+            fh.write(png_bytes)
 
     return png_bytes
 

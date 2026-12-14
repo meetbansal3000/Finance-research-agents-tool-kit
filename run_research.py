@@ -20,6 +20,7 @@ import sys
 import argparse
 import datetime
 import shutil
+import tempfile
 from typing import Dict, Any, Optional
 
 # Ensure UTF-8 output on Windows
@@ -94,13 +95,35 @@ def run_pipeline(
     ticker = _sanitize_identifier(ticker.strip().upper(), label="ticker")
     date_str = datetime.datetime.now().strftime("%Y-%m-%d")
     if output_dir is not None:
-        target_dir = os.path.realpath(output_dir)
+        raw_dir = os.fspath(output_dir)
+        if "\x00" in raw_dir:
+            raise ValueError("Unsafe output directory path")
+        target_dir = os.path.realpath(os.path.normpath(raw_dir))
+        allowed_bases = (
+            os.path.realpath("reports"),
+            os.path.realpath(os.getcwd()),
+            os.path.realpath(tempfile.gettempdir()),
+        )
+        if not any(
+            target_dir.startswith(base + os.sep)
+            and os.path.commonpath([base, target_dir]) == base
+            for base in allowed_bases
+        ):
+            raise ValueError(f"Unsafe output directory path: {output_dir!r}")
     else:
         reports_base = os.path.realpath("reports")
-        folder_name = _sanitize_identifier(f"{ticker}_{date_str}", label="report directory")
-        target_dir = os.path.realpath(os.path.join(reports_base, folder_name))
-        if not target_dir.startswith(reports_base + os.sep):
-            raise ValueError(f"Unsafe report directory path: {folder_name!r}")
+        raw_folder = f"{ticker}_{date_str}"
+        if "\x00" in raw_folder:
+            raise ValueError(f"Unsafe report directory path: {raw_folder!r}")
+        safe_folder_name = re.sub(r"[^A-Za-z0-9._-]", "", os.path.basename(raw_folder.strip()))
+        if not safe_folder_name or safe_folder_name in (".", "..") or ".." in safe_folder_name:
+            raise ValueError(f"Invalid report directory: {raw_folder!r}")
+        target_dir = os.path.realpath(os.path.join(reports_base, safe_folder_name))
+        if (
+            os.path.commonpath([reports_base, target_dir]) != reports_base
+            or not target_dir.startswith(reports_base + os.sep)
+        ):
+            raise ValueError(f"Unsafe report directory path: {safe_folder_name!r}")
     os.makedirs(target_dir, exist_ok=True)
 
     print("\n=======================================================")
