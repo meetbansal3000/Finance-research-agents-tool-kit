@@ -12,13 +12,26 @@ import pytest
 from tools.knowledge import LocalKnowledgeBase
 
 @pytest.fixture(scope="module")
-def kb():
-    kb_inst = LocalKnowledgeBase()
-    if kb_inst.status()["total_chunks"] == 0:
-        from tools.knowledge import FILINGS_DIR
-        aapl_doc = os.path.join(FILINGS_DIR, "AAPL_10K_FY2025.htm")
-        if os.path.exists(aapl_doc):
-            kb_inst.ingest_file(aapl_doc, document_type="filing", ticker="AAPL")
+def kb(tmp_path_factory):
+    """Seed an isolated LocalKnowledgeBase with a deterministic Apple 10-K fixture."""
+    filings_dir = tmp_path_factory.mktemp("filings")
+    chroma_dir = tmp_path_factory.mktemp("chroma_db")
+
+    aapl_doc = filings_dir / "AAPL_10K_FY2025.htm"
+    aapl_doc.write_text(
+        """<html><body>
+        <h1>ITEM 1A. RISK FACTORS</h1>
+        <p>Substantially all of the Company's hardware products are manufactured by outsourcing partners located primarily in China mainland and other international regions. Greater China represents a significant portion of total net sales, and international trade disputes, tariffs, or political events could adversely affect supply chains and operations.</p>
+        <h1>ITEM 7. MANAGEMENT'S DISCUSSION AND ANALYSIS</h1>
+        <p>Products and Services Performance: Net sales by category for fiscal 2025 included iPhone net sales of $209,586 million, Mac net sales of $33,708 million, iPad net sales of $28,023 million, Wearables, Home and Accessories net sales of $35,686 million, and Services net sales of $109,158 million, resulting in Total net sales of $416,161 million.</p>
+        <h1>ITEM 8. FINANCIAL STATEMENTS AND CAPITAL RETURN</h1>
+        <p>Capital Return Program: During fiscal 2025, the Company repurchased common stock under its authorized share repurchase program and paid cash dividends. Dividends declared per share increased as part of ongoing capital return activities.</p>
+        </body></html>""",
+        encoding="utf-8",
+    )
+
+    kb_inst = LocalKnowledgeBase(persist_dir=str(chroma_dir))
+    kb_inst.ingest_file(str(aapl_doc), document_type="filing", ticker="AAPL")
     return kb_inst
 
 def test_knowledge_base_status_and_chunks(kb):

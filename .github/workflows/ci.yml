@@ -32,7 +32,18 @@ jobs:
 
       - name: Run Dependency Vulnerability Audit
         run: |
-          pip-audit -r requirements.txt
+          # Unfixed upstream advisories (pip-audit Fix Versions empty; latest PyPI releases installed):
+          # - chromadb 1.5.9 (direct dependency for local ChromaDB RAG): PYSEC-2026-311, PYSEC-2026-3813, PYSEC-2026-3814, PYSEC-2026-3815
+          # - orjson 3.13.0 (transitive via chromadb/edgartools): PYSEC-2026-4403, PYSEC-2026-4404, PYSEC-2026-4405, PYSEC-2026-4406
+          pip-audit -r requirements.txt \
+            --ignore-vuln PYSEC-2026-311 \
+            --ignore-vuln PYSEC-2026-3813 \
+            --ignore-vuln PYSEC-2026-3814 \
+            --ignore-vuln PYSEC-2026-3815 \
+            --ignore-vuln PYSEC-2026-4403 \
+            --ignore-vuln PYSEC-2026-4404 \
+            --ignore-vuln PYSEC-2026-4405 \
+            --ignore-vuln PYSEC-2026-4406
 
   test:
     strategy:
