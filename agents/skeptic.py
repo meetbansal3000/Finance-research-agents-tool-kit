@@ -6,15 +6,12 @@ audits empirical balance sheet liquidity and working capital divergence,
 and categorizes inputs strictly into ASSUMPTION vs AUDITED DATA vs MARKET DATA.
 """
 
-import os
 import re
-import json
 import datetime
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, List, Optional
 from tools.ledger import ProvenanceLedger
 from tools.calc import (
-    dcf, reverse_dcf, margin, yoy_growth, cagr,
-    net_debt_to_ebitda, interest_coverage, fcf_yield
+    dcf, reverse_dcf, cagr
 )
 
 class SkepticAgent:
@@ -377,7 +374,7 @@ class SkepticAgent:
         # 11. Valuation Sensitivity Grid: Growth x WACC
         grid_growths = [stated_growth_rate - 0.02, stated_growth_rate, stated_growth_rate + 0.02]
         grid_waccs = [wacc - 0.01, wacc, wacc + 0.01]
-        
+
         l_g_low = self.ledger.record(
             tool="thesis.assumption",
             ticker=ticker,
@@ -436,13 +433,13 @@ class SkepticAgent:
         # Check 1: Valuation Feasibility (with historical FCF series if provided)
         hist_cagr_val = None
         hist_cagr_id = None
-        
+
         if historical_fcf_series and len(historical_fcf_series) >= 2:
             sorted_years = sorted(historical_fcf_series.keys())
             start_yr, end_yr = sorted_years[0], sorted_years[-1]
             start_val, end_val = historical_fcf_series[start_yr], historical_fcf_series[end_yr]
             num_periods = len(sorted_years) - 1
-            
+
             # Record individual historical FCF years
             hist_ids = []
             for yr in sorted_years:
@@ -458,7 +455,7 @@ class SkepticAgent:
                     notes=f"{ticker} {yr} Free Cash Flow ({currency})"
                 )
                 hist_ids.append(hid)
-            
+
             # Compute CAGR if start and end values are strictly positive
             if start_val > 0 and end_val > 0:
                 try:
@@ -522,13 +519,13 @@ class SkepticAgent:
         # Check 5: Receivables Working Capital Divergence
         if working_capital_details and "rec_curr" in working_capital_details and "rec_prev" in working_capital_details and "rev_curr" in working_capital_details and "rev_prev" in working_capital_details:
             wcd = working_capital_details
-            l_wc_rev_curr = self.ledger.record(tool="filing.income_statement", ticker=ticker, currency=currency, inputs={"rev_curr": wcd["rev_curr"]}, output=wcd["rev_curr"], raw_value=wcd["rev_curr"], source="Audited Income Statement", notes="FY2025 Revenue")
-            l_wc_rev_prev = self.ledger.record(tool="filing.income_statement", ticker=ticker, currency=currency, inputs={"rev_prev": wcd["rev_prev"]}, output=wcd["rev_prev"], raw_value=wcd["rev_prev"], source="Audited Income Statement", notes="FY2024 Revenue")
+            self.ledger.record(tool="filing.income_statement", ticker=ticker, currency=currency, inputs={"rev_curr": wcd["rev_curr"]}, output=wcd["rev_curr"], raw_value=wcd["rev_curr"], source="Audited Income Statement", notes="FY2025 Revenue")
+            self.ledger.record(tool="filing.income_statement", ticker=ticker, currency=currency, inputs={"rev_prev": wcd["rev_prev"]}, output=wcd["rev_prev"], raw_value=wcd["rev_prev"], source="Audited Income Statement", notes="FY2024 Revenue")
             rev_growth_yoy = ((wcd["rev_curr"] - wcd["rev_prev"]) / wcd["rev_prev"])
             l_wc_rev_yoy = self.ledger.record(tool="tools.calc.yoy_growth", ticker=ticker, inputs={"current": wcd["rev_curr"], "prior": wcd["rev_prev"]}, output=rev_growth_yoy * 100.0, raw_value=rev_growth_yoy * 100.0, source="tools.calc.metrics.yoy_growth", notes="Revenue YoY Growth (%)")
-            
-            l_wc_rec_curr = self.ledger.record(tool="filing.balance_sheet", ticker=ticker, currency=currency, inputs={"rec_curr": wcd["rec_curr"]}, output=wcd["rec_curr"], raw_value=wcd["rec_curr"], source="Audited Balance Sheet", notes="FY2025 Trade Receivables")
-            l_wc_rec_prev = self.ledger.record(tool="filing.balance_sheet", ticker=ticker, currency=currency, inputs={"rec_prev": wcd["rec_prev"]}, output=wcd["rec_prev"], raw_value=wcd["rec_prev"], source="Audited Balance Sheet", notes="FY2024 Trade Receivables")
+
+            self.ledger.record(tool="filing.balance_sheet", ticker=ticker, currency=currency, inputs={"rec_curr": wcd["rec_curr"]}, output=wcd["rec_curr"], raw_value=wcd["rec_curr"], source="Audited Balance Sheet", notes="FY2025 Trade Receivables")
+            self.ledger.record(tool="filing.balance_sheet", ticker=ticker, currency=currency, inputs={"rec_prev": wcd["rec_prev"]}, output=wcd["rec_prev"], raw_value=wcd["rec_prev"], source="Audited Balance Sheet", notes="FY2024 Trade Receivables")
             rec_yoy = ((wcd["rec_curr"] - wcd["rec_prev"]) / wcd["rec_prev"])
             l_wc_rec_yoy = self.ledger.record(tool="tools.calc.yoy_growth", ticker=ticker, inputs={"current": wcd["rec_curr"], "prior": wcd["rec_prev"]}, output=rec_yoy * 100.0, raw_value=rec_yoy * 100.0, source="tools.calc.metrics.yoy_growth", notes="Receivables YoY Growth (%)")
 
@@ -568,8 +565,8 @@ class SkepticAgent:
         # Check 6: Inventory Divergence
         if working_capital_details and "inv_curr" in working_capital_details and "inv_prev" in working_capital_details and working_capital_details["inv_curr"] is not None:
             wcd = working_capital_details
-            l_wc_inv_curr = self.ledger.record(tool="filing.balance_sheet", ticker=ticker, currency=currency, inputs={"inv_curr": wcd["inv_curr"]}, output=wcd["inv_curr"], raw_value=wcd["inv_curr"], source="Audited Balance Sheet", notes="FY2025 Inventories")
-            l_wc_inv_prev = self.ledger.record(tool="filing.balance_sheet", ticker=ticker, currency=currency, inputs={"inv_prev": wcd["inv_prev"]}, output=wcd["inv_prev"], raw_value=wcd["inv_prev"], source="Audited Balance Sheet", notes="FY2024 Inventories")
+            self.ledger.record(tool="filing.balance_sheet", ticker=ticker, currency=currency, inputs={"inv_curr": wcd["inv_curr"]}, output=wcd["inv_curr"], raw_value=wcd["inv_curr"], source="Audited Balance Sheet", notes="FY2025 Inventories")
+            self.ledger.record(tool="filing.balance_sheet", ticker=ticker, currency=currency, inputs={"inv_prev": wcd["inv_prev"]}, output=wcd["inv_prev"], raw_value=wcd["inv_prev"], source="Audited Balance Sheet", notes="FY2024 Inventories")
             inv_yoy = ((wcd["inv_curr"] - wcd["inv_prev"]) / wcd["inv_prev"])
             l_wc_inv_yoy = self.ledger.record(tool="tools.calc.yoy_growth", ticker=ticker, inputs={"current": wcd["inv_curr"], "prior": wcd["inv_prev"]}, output=inv_yoy * 100.0, raw_value=inv_yoy * 100.0, source="tools.calc.metrics.yoy_growth", notes="Inventory YoY Growth (%)")
 
@@ -654,7 +651,7 @@ class SkepticAgent:
             unperformed_count += 1
 
         # Evaluate Overall Verdict strictly by written quantitative policy
-        total_checks = len(checklist_rows)
+        len(checklist_rows)
         applicable_checks = len([r for r in checklist_rows if r[3] != "NOT APPLICABLE"])
         performed_checks = applicable_checks - unperformed_count
 
@@ -670,9 +667,9 @@ class SkepticAgent:
 
         # Generate Markdown Report
         skeptic_report = f"""# Skeptic Adversarial Review: {ticker}
-**Audit Date:** {datetime.datetime.now().strftime('%Y-%m-%d')}  
-**Evaluator:** Independent Skeptic Agent  
-**Thesis Verdict:** **{verdict_text}**  
+**Audit Date:** {datetime.datetime.now().strftime('%Y-%m-%d')}
+**Evaluator:** Independent Skeptic Agent
+**Thesis Verdict:** **{verdict_text}**
 
 ---
 

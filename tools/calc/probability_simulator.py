@@ -20,7 +20,7 @@ from scipy.stats import norm, skew, kurtosis, jarque_bera
 from scipy.integrate import trapezoid
 import yfinance as yf
 
-from tools.calc.derivatives_math import BlackScholesEngine, VolatilitySurfaceEngine, SABRModel
+from tools.calc.derivatives_math import BlackScholesEngine, VolatilitySurfaceEngine
 
 
 # =============================================================================
@@ -552,7 +552,7 @@ class EconometricProbabilitySimulator:
         )
         spot_grid = np.array(dist["spot_grid"])
         pdf = np.array(dist["pdf"])
-        cdf = np.array(dist["cdf"])
+        np.array(dist["cdf"])
 
         # 1. Compute Payoff at Expiration across the exact continuous grid
         expiry_pnls = []

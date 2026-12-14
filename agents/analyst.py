@@ -6,11 +6,8 @@ strictly via tools/calc/, registers full cryptographic provenance in ProvenanceL
 and supports automated single-round error correction when audited by ReportVerifier.
 """
 
-import os
 import re
-import json
 import math
-import urllib.request
 import datetime
 from typing import Dict, Any, List, Optional, Tuple
 
@@ -18,10 +15,8 @@ import yfinance as yf
 from tools.ledger import ProvenanceLedger
 from tools.filing import FilingExtractor
 from tools.calc import (
-    yoy_growth, cagr, margin, roic, roe, free_cash_flow,
-    fcf_yield, net_debt_to_ebitda, interest_coverage,
-    cash_conversion, enterprise_value, ev_multiples,
-    dcf, reverse_dcf
+    yoy_growth, margin, free_cash_flow,
+    fcf_yield, dcf, reverse_dcf
 )
 
 class AnalystAgent:
@@ -33,7 +28,7 @@ class AnalystAgent:
         """Fetch verified financial and market data for the target ticker."""
         normalized_ticker = ticker.upper().strip()
         from tools.sec_cik import resolve_cik, is_us_company
-        
+
         if normalized_ticker == "AAPL":
             return self._fetch_aapl_data()
         elif normalized_ticker == "MSFT":
@@ -869,9 +864,7 @@ class AnalystAgent:
             "balance_sheet": bs_metrics,
             "ledger_ids": ledger_ids,
             "historical_fcf_series": hist_fcf,
-            "customer_concentration": (
-                from_note := self._extract_customer_concentration_from_filing(ticker, cik, rev_fact.get("accn"))
-            )
+            "customer_concentration": self._extract_customer_concentration_from_filing(ticker, cik, rev_fact.get("accn"))
         }
 
     def _extract_customer_concentration_from_filing(self, ticker: str, cik: str, accn: Optional[str]) -> Optional[float]:
@@ -1347,11 +1340,11 @@ class AnalystAgent:
 | Net Debt Buffer | -{sym}{abs(net_debt_disp):,.0f} {unit_str} | [{l_ids['net_debt']}] | Calculated: Total Debt - Liquid Cash |"""
 
             rep_text = f"""# Equity Research Report: {data['company_name']} ({ticker})
-**Listing Details:** {data['exchange']} | Accounting Standard: {data['accounting_standard']} | Fiscal Year-End: {data['fiscal_year_end']}  
-**Reporting Period:** {data['period']} | Primary Currency: {curr}  
-**Workflow Reference:** Workflow {workflow_number}  
-**Report Date:** {datetime.datetime.now().strftime('%Y-%m-%d')}  
-**Analyst:** Autonomous Research System  
+**Listing Details:** {data['exchange']} | Accounting Standard: {data['accounting_standard']} | Fiscal Year-End: {data['fiscal_year_end']}
+**Reporting Period:** {data['period']} | Primary Currency: {curr}
+**Workflow Reference:** Workflow {workflow_number}
+**Report Date:** {datetime.datetime.now().strftime('%Y-%m-%d')}
+**Analyst:** Autonomous Research System
 
 ---
 
@@ -1424,11 +1417,11 @@ class AnalystAgent:
                 )
 
             rep_text = f"""# Equity Research Report: {data['company_name']} ({ticker})
-**Listing Details:** {data['exchange']} | Accounting Standard: {data['accounting_standard']} | Fiscal Year-End: {data['fiscal_year_end']}  
-**Reporting Period:** {data['period']} | Primary Currency: {curr}  
-**Workflow Reference:** Workflow {workflow_number}  
-**Report Date:** {datetime.datetime.now().strftime('%Y-%m-%d')}  
-**Analyst:** Autonomous Research System  
+**Listing Details:** {data['exchange']} | Accounting Standard: {data['accounting_standard']} | Fiscal Year-End: {data['fiscal_year_end']}
+**Reporting Period:** {data['period']} | Primary Currency: {curr}
+**Workflow Reference:** Workflow {workflow_number}
+**Report Date:** {datetime.datetime.now().strftime('%Y-%m-%d')}
+**Analyst:** Autonomous Research System
 
 ---
 
@@ -1474,7 +1467,7 @@ class AnalystAgent:
         # Prepare skeptic inputs
         st_debt_val = data["balance_sheet"]["ShortTermDebt"]["val_raw"] if data["balance_sheet"].get("ShortTermDebt") else None
         tot_cash_val = data["balance_sheet"]["TotalCashAndMarketableSecurities"]["val_raw"]
-        
+
         # Receivables & inventory growth if available
         rec_growth_yoy = None
         inv_growth_yoy = None
@@ -1483,7 +1476,7 @@ class AnalystAgent:
             rec_curr = data["balance_sheet"]["AccountsReceivable"]["val_raw"]
             rec_prev = data["balance_sheet"]["PriorAccountsReceivable"]["val_raw"]
             rec_growth_yoy = (rec_curr - rec_prev) / rec_prev if rec_prev else None
-            
+
             inv_curr = data["balance_sheet"].get("Inventories", {}).get("val_raw")
             inv_prev = data["balance_sheet"].get("PriorInventories", {}).get("val_raw")
             if inv_curr and inv_prev:
@@ -1559,7 +1552,7 @@ class AnalystAgent:
         corrected_text = report_text
 
         for item in wrong_items:
-            claim = item.get("claim", "")
+            item.get("claim", "")
             ledger_id = item.get("ledger_id")
             correct_val = item.get("correct_value")
             stated_num = item.get("stated_number")
@@ -1575,7 +1568,7 @@ class AnalystAgent:
 
             curr = entry.get("currency", "")
             unit = entry.get("unit", "")
-            
+
             # Find the line in report_text containing the ledger_id
             pattern = re.compile(rf'([^\n]*?\[{re.escape(ledger_id)}\][^\n]*)')
             match = pattern.search(corrected_text)
@@ -1583,7 +1576,7 @@ class AnalystAgent:
                 continue
 
             original_line = match.group(1)
-            
+
             try:
                 numeric_val = float(target_val)
             except (ValueError, TypeError):

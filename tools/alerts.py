@@ -75,7 +75,7 @@ class AlertMonitor:
         try:
             with urllib.request.urlopen(req, timeout=15) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-        except Exception as e:
+        except Exception:
             return []
 
         recent = data.get("filings", {}).get("recent", {})
@@ -196,7 +196,7 @@ class AlertMonitor:
     def _render_alerts_report(self, alerts: List[Dict[str, Any]], tickers: List[str]) -> str:
         date_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         lines = [
-            f"# Watchlist Event & Filing Alerts Report",
+            "# Watchlist Event & Filing Alerts Report",
             f"**Generated:** {date_str}  ",
             f"**Watchlist Tickers Monitored:** {', '.join(tickers)}  ",
             f"**Total Active Alerts Detected:** {len(alerts)}  ",

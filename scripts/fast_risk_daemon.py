@@ -11,11 +11,12 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import logging
 import os
 import signal
 import sys
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
 PROJECT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if PROJECT_DIR not in sys.path:
@@ -27,15 +28,19 @@ from tools.auto_portfolio_manager import (
     AutoPortfolioManager,
     save_fast_daemon_status,
 )
+from tools.broker_client import is_kill_switch_active
 from tools.paper_trading import PaperTradingEngine
+
+logger = logging.getLogger(__name__)
 
 try:
     from dotenv import load_dotenv
     load_dotenv(os.path.join(PROJECT_DIR, ".env"), override=False)
-except Exception:
-    pass
+except Exception as exc:
+    logger.debug("python-dotenv not loaded: %s", exc)
 
 STOP_FLAG_PATH = os.path.join(PROJECT_DIR, "journal", "fast_daemon.stop")
+MAX_CONSECUTIVE_ERRORS = 5
 
 
 def run_daemon_iteration(
@@ -76,8 +81,8 @@ def run_daemon_iteration(
         ]
         if stream.is_configured and pf_syms:
             stream.update_subscriptions(pf_syms)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Failed to update Alpaca stream subscriptions: %s", exc)
 
     status = {
         "running": True,
@@ -120,8 +125,8 @@ def main() -> None:
     if os.path.isfile(STOP_FLAG_PATH):
         try:
             os.remove(STOP_FLAG_PATH)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to remove stale stop flag %s: %s", STOP_FLAG_PATH, exc)
 
     pe = PaperTradingEngine(
         initial_capital=1_000_000.0,
@@ -131,16 +136,10 @@ def main() -> None:
     )
     mgr = AutoPortfolioManager(engine=pe)
     stream = get_alpaca_stream()
-    if stream.is_configured and not args.once:
-        init_syms = [
-            str(p.get("symbol") or "").strip().upper()
-            for p in pe.load_portfolio().get("positions", [])
-            if p.get("asset_class") != "Options" and p.get("symbol")
-        ]
-        stream.start(init_syms or ["NVDA", "MU", "AAPL", "SPY"])
     started_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
     last_slow_ts = 0.0
     ticks = 0
+    consecutive_errors = 0
     stop_requested = False
 
     def _handle_sig(_signum, _frame):
@@ -151,23 +150,57 @@ def main() -> None:
     signal.signal(signal.SIGTERM, _handle_sig)
 
     try:
+        if stream.is_configured and not args.once:
+            init_syms = [
+                str(p.get("symbol") or "").strip().upper()
+                for p in pe.load_portfolio().get("positions", [])
+                if p.get("asset_class") != "Options" and p.get("symbol")
+            ]
+            stream.start(init_syms or ["NVDA", "MU", "AAPL", "SPY"])
+
         while not stop_requested:
+            killed, kill_reason = is_kill_switch_active()
+            if killed:
+                logger.critical("Fast risk daemon halting due to active kill switch: %s", kill_reason)
+                break
+
             if os.path.isfile(STOP_FLAG_PATH):
                 try:
                     os.remove(STOP_FLAG_PATH)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("Failed to remove stop flag %s: %s", STOP_FLAG_PATH, exc)
                 break
 
-            step = run_daemon_iteration(
-                mgr=mgr,
-                last_slow_ts=last_slow_ts,
-                ticks_count=ticks,
-                started_at=started_at,
-                force_slow=(ticks == 0),
-            )
-            last_slow_ts = step["last_slow_ts"]
-            ticks = step["ticks"]
+            try:
+                step = run_daemon_iteration(
+                    mgr=mgr,
+                    last_slow_ts=last_slow_ts,
+                    ticks_count=ticks,
+                    started_at=started_at,
+                    force_slow=(ticks == 0),
+                )
+                last_slow_ts = step["last_slow_ts"]
+                ticks = step["ticks"]
+                consecutive_errors = 0
+            except Exception as exc:
+                consecutive_errors += 1
+                logger.exception(
+                    "Fast risk daemon iteration failed (%d/%d): %s",
+                    consecutive_errors,
+                    MAX_CONSECUTIVE_ERRORS,
+                    exc,
+                )
+                if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
+                    logger.critical(
+                        "Fast risk daemon circuit breaker tripped after %d consecutive errors; exiting.",
+                        consecutive_errors,
+                    )
+                    break
+                if args.once:
+                    break
+                backoff_s = min(30.0, float(2 ** min(consecutive_errors - 1, 4)))
+                time.sleep(backoff_s)
+                continue
 
             if args.once:
                 break
@@ -181,8 +214,8 @@ def main() -> None:
     finally:
         try:
             stream.stop()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to stop Alpaca stream cleanly: %s", exc)
         save_fast_daemon_status({
             "running": False,
             "pid": None,

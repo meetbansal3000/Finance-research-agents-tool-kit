@@ -5,7 +5,7 @@ Keeps dashboard.py thin: import and call `render_quant_lab()` inside your tab.
 
 from __future__ import annotations
 
-from typing import Callable, Dict, List, Optional
+from typing import Callable, List, Optional
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -18,7 +18,6 @@ from tools.quant_ai_builder import (
     SUGGESTED_MA_TICKERS,
     ai_construct_portfolio,
     format_company_option,
-    generate_ai_conviction_views,
     get_company_universe,
     parse_company_option,
 )

@@ -7,8 +7,7 @@ Each function returns a dictionary containing:
 - formatted: Human-readable string with units and precision
 """
 
-from typing import Dict, Any, List, Optional
-import math
+from typing import Dict, Any, Optional
 
 def yoy_growth(current_period: float, prior_period: float) -> Dict[str, Any]:
     """Calculate Year-over-Year (YoY) Growth Rate.
@@ -34,7 +33,7 @@ def cagr(start_value: float, end_value: float, periods: float) -> Dict[str, Any]
         raise ValueError("Number of periods must be greater than zero.")
     if end_value < 0:
         raise ValueError("End value cannot be negative for CAGR calculation.")
-    
+
     rate = ((end_value / start_value) ** (1.0 / periods) - 1.0) * 100.0
     return {
         "result": rate,
@@ -199,7 +198,7 @@ def ev_multiples(ev: float, ebitda: Optional[float] = None, revenue: Optional[fl
         res["ev_sales"] = ev / revenue
     if ebit and ebit > 0:
         res["ev_ebit"] = ev / ebit
-        
+
     return {
         "result": res,
         "formula": "EV / Metric (EBITDA, Revenue, or EBIT)",

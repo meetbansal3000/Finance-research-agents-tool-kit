@@ -20,7 +20,7 @@ import urllib.request
 import urllib.error
 import hmac
 import hashlib
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, List, Optional
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -193,7 +193,6 @@ class WebhookAlertDispatcher:
         friction_bps = float(tca_data.get("friction_basis_points", 0.0))
 
         timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        title = f"✅ ORDER FILLED: {side} {qty:,.2f} {sym} @ ${px:,.2f} USD"
         msg = (
             f"Executed **{side} {qty:,.2f} {sym}** via **{venue}** ({mode}) "
             f"for **${cost:,.2f} USD** total. Pre-trade TCA friction: **${friction_usd:,.2f} USD** ({friction_bps:.1f} bps)."

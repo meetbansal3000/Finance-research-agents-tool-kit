@@ -9,7 +9,7 @@ Specialized quantitative macro and fixed income agent:
 """
 
 import datetime
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, Optional
 from tools.ledger import ProvenanceLedger
 from tools.calc.derivatives_math import FixedIncomeMacroEngine
 

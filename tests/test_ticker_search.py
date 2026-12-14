@@ -2,14 +2,10 @@
 tests/test_ticker_search.py - Unit tests for company search and watchlist persistence
 """
 
-import os
-import json
-import pytest
 from tools.ticker_search import (
     search_company_tickers,
     lookup_primary_ticker,
     load_saved_watchlist,
-    save_watchlist,
     add_to_watchlist,
     remove_from_watchlist,
     reset_watchlist,

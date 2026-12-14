@@ -30,7 +30,7 @@ def test_metadata_and_citations(kb):
     hits = kb.search("iPhone net sales", ticker="AAPL", top_k=1)
     assert len(hits) >= 1, "Should find results for iPhone sales"
     hit = hits[0]
-    
+
     assert "citation" in hit
     citation = hit["citation"]
     assert citation.startswith("[Citation:")

@@ -8,8 +8,6 @@ Tests:
 """
 
 import os
-import shutil
-import pytest
 from run_research import run_pipeline
 from agents.analyst import AnalystAgent
 from agents.verifier import ReportVerifier

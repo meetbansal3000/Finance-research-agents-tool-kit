@@ -12,11 +12,10 @@ Calculates institutional-grade execution analytics for closed paper trades:
 8. Explicit warning banner when fewer than 30 trades have been recorded.
 """
 
-import os
 import datetime
 import numpy as np
 import yfinance as yf
-from typing import Dict, Any, List, Optional, Tuple, Union
+from typing import Dict, Any, List, Optional
 
 
 class TradingAnalytics:

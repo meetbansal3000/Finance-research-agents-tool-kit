@@ -173,7 +173,7 @@ def run_zero_latency_mc_batch(
 
     z_bank = _get_mc_noise_bank(n_paths=n_paths, horizon_days=horizon_days)  # (P, H)
     p_count, h_count = z_bank.shape
-    n_t = len(ticker_specs)
+    len(ticker_specs)
 
     mu = np.array([float(s.get("mu_daily", 0.0003)) for s in ticker_specs], dtype=np.float32)
     sigma = np.array([max(0.004, float(s.get("sigma_daily", 0.018))) for s in ticker_specs], dtype=np.float32)
@@ -2297,7 +2297,7 @@ class AutoPortfolioManager:
 
         actions_out: List[Dict[str, Any]] = []
         total_eq = float(pf_state.get("total_equity", 1_000_000.0) or 1_000_000.0)
-        deriv_pct = float(getattr(cfg, "derivatives_budget_pct", 0.05) or 0.05)
+        float(getattr(cfg, "derivatives_budget_pct", 0.05) or 0.05)
 
         # 1. Options Deployment (1 bullish/bearish high-convexity contract per cycle max)
         open_opt_keys = {
@@ -2770,8 +2770,8 @@ class AutoPortfolioManager:
                 if actions:
                     pf_state = self.engine.mark_to_market(quotes=quotes_override)
 
-            cash = float(pf_state.get("cash_balance", 0.0) or 0.0)
-            total_eq = float(pf_state.get("total_equity", 1_000_000.0) or 1_000_000.0)
+            float(pf_state.get("cash_balance", 0.0) or 0.0)
+            float(pf_state.get("total_equity", 1_000_000.0) or 1_000_000.0)
             open_eq_syms = {
                 str(p.get("symbol") or "").upper()
                 for p in pf_state.get("positions", [])

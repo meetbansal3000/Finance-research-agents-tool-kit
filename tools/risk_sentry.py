@@ -16,10 +16,13 @@ import os
 import sys
 import json
 import time
+import logging
 import datetime
 import math
-from typing import Dict, Any, List, Optional, Tuple
-import numpy as np
+from typing import Dict, Any, List, Optional
+
+logger = logging.getLogger(__name__)
+MAX_ALERT_LOG_BYTES = 5 * 1024 * 1024  # 5 MB
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -29,7 +32,6 @@ from tools.calc.probability_simulator import (
     EconometricProbabilitySimulator,
     cornish_fisher_quantile
 )
-from tools.calc.derivatives_math import CrossAssetRiskEngine
 from tools.alert_dispatcher import get_alert_dispatcher
 
 PROJECT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -93,7 +95,7 @@ class PortfolioRiskSentry:
             symbols_in_portfolio.add(sym)
             pnl_pct = float(pos.get("unrealized_pnl_pct", 0.0))
             unrealized_usd = float(pos.get("unrealized_pnl", 0.0))
-            mkt_val = float(pos.get("market_value", 0.0))
+            float(pos.get("market_value", 0.0))
             cost_basis = float(pos.get("cost_basis", 0.0))
             asset_class = pos.get("asset_class", "Equities")
             margin = float(pos.get("margin_committed", 0.0))
@@ -288,6 +290,13 @@ class PortfolioRiskSentry:
         all_events = audit.get("breaches", []) + audit.get("warnings", [])
 
         if all_events:
+            if os.path.exists(self.log_file) and os.path.getsize(self.log_file) >= MAX_ALERT_LOG_BYTES:
+                rotated_path = f"{self.log_file}.1"
+                try:
+                    os.replace(self.log_file, rotated_path)
+                except OSError as exc:
+                    logger.warning("Failed to rotate risk alerts log %s: %s", self.log_file, exc)
+
             with open(self.log_file, "a", encoding="utf-8") as f:
                 for ev in all_events:
                     ev_copy = dict(ev)
@@ -321,8 +330,8 @@ class PortfolioRiskSentry:
                             "var_95_cf_pct": audit["econometric_risk_metrics"]["var_95_cf_pct"]
                         }
                     )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Failed to dispatch risk alert webhooks: %s", exc)
 
         state_data = {
             "last_audited_at": timestamp,
@@ -344,8 +353,8 @@ class PortfolioRiskSentry:
             try:
                 with open(self.state_file, "r", encoding="utf-8") as f:
                     return json.load(f)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Failed to load risk sentry state from %s: %s", self.state_file, exc)
         return {
             "last_audited_at": None,
             "overall_status": "UNINITIALIZED",
@@ -365,7 +374,8 @@ class PortfolioRiskSentry:
                     line = line.strip()
                     if line:
                         alerts.append(json.loads(line))
-        except Exception:
+        except Exception as exc:
+            logger.warning("Failed to read recent risk alerts from %s: %s", self.log_file, exc)
             return []
         return alerts[-limit:]
 

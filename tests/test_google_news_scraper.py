@@ -7,7 +7,6 @@ from unittest.mock import patch
 from tools.ai_portfolio_committee import AIPortfolioCommittee
 from tools.auto_portfolio_manager import AutoPilotConfig, audit_candidate_reasoning
 from tools.google_news_scraper import (
-    Article,
     GoogleNewsHTMLParser,
     GoogleNewsScraper,
     aggregate_ticker_news_signals,

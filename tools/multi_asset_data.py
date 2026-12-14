@@ -15,13 +15,9 @@ Zero hardcoded or static return assumptions.
 """
 
 import datetime
-import math
-import os
-import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-import numpy as np
 import pandas as pd
 import yfinance as yf
 

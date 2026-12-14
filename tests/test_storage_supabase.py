@@ -1,14 +1,13 @@
 from __future__ import annotations
 
 import datetime
-import json
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
 from data.signal_ledger import clear_demo_signals, fetch_signals, record_signal
-from data.storage import DEFAULT_DB_PATH, SQLiteStorage, StorageWriteError, SupabaseStorage, get_storage
+from data.storage import SQLiteStorage, StorageWriteError, SupabaseStorage, get_storage
 from scripts.migrate_sqlite_to_supabase import load_sqlite_export, migrate_sqlite_to_supabase
 
 

@@ -9,7 +9,7 @@ import os
 import json
 import urllib.request
 import time
-from typing import Dict, Any, Optional, Tuple
+from typing import Dict, Any, Optional
 
 CACHE_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "library", "cache")
 CACHE_FILE = os.path.join(CACHE_DIR, "sec_company_tickers.json")

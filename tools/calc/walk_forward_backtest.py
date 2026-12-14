@@ -756,7 +756,6 @@ class WalkForwardBacktester:
         daily_equity = [capital]
         daily_bench = [capital]
         daily_dates = [str(all_dates[0])]
-        trade_pnls: List[float] = []
         tca_costs: List[float] = []
         window_reports = []
         current_weights: Dict[str, float] = {t: 0.0 for t in valid_tickers}

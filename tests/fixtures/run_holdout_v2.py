@@ -21,7 +21,7 @@ from agents.verifier import ReportVerifier
 
 def run_holdout_evaluation():
     ledger = ProvenanceLedger(run_id="holdout_v2_run")
-    
+
     # 5 Ledger Entries
     l1 = ledger.record(
         tool="edgar.get_facts",
@@ -63,7 +63,7 @@ def run_holdout_evaluation():
         source="tools.calc.metrics.fcf_yield",
         period="FY2025"
     )
-    l5 = ledger.record(
+    ledger.record(
         tool="filing.financials",
         ticker="TCS.NS",
         currency="INR",

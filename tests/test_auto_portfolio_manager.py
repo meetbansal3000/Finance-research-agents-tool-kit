@@ -372,7 +372,6 @@ def test_zero_latency_mc_batch_speed_and_verdicts():
 
 
 def test_fast_tick_uses_zero_latency_mc_to_deploy_market_investment(tmp_path):
-    from tools.auto_portfolio_manager import load_auto_pilot_state, save_auto_pilot_state
 
     pf = tmp_path / "portfolio.json"
     cfg_path = tmp_path / "ap_config.json"
@@ -463,7 +462,6 @@ def test_simulate_portfolio_monte_carlo_multi_asset():
 
 def test_alpaca_v2_url_normalization_and_bracket_payload(monkeypatch):
     import json
-    from unittest.mock import MagicMock
     from tools.broker_client import AlpacaBrokerClient
 
     ap = AlpacaBrokerClient(

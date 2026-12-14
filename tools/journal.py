@@ -7,11 +7,9 @@ Maintains /journal/journal.csv and renders markdown reviews in /journal/.
 
 import os
 import re
-import sys
 import csv
 import datetime
 from typing import Dict, Any, List, Optional
-import yfinance as yf
 
 JOURNAL_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "journal")
 CSV_PATH = os.path.join(JOURNAL_DIR, "journal.csv")
@@ -84,11 +82,11 @@ class DecisionJournal:
         if not (entry_file == base or entry_file.startswith(base + os.sep)):
             raise ValueError(f"Path traversal detected for journal entry: {entry_filename!r}")
         content = f"""# Investment Decision Entry: {decision_id}
-**Ticker:** {ticker.upper()}  
-**Action:** {action.upper()}  
-**Date:** {date_str}  
-**Conviction:** {conviction.upper()}  
-**Status:** OPEN  
+**Ticker:** {ticker.upper()}
+**Action:** {action.upper()}
+**Date:** {date_str}
+**Conviction:** {conviction.upper()}
+**Status:** OPEN
 
 ---
 

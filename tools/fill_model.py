@@ -19,10 +19,9 @@ Implements realistic trade execution mechanics:
    - Short Borrow Cost: Accrues and debits daily borrow fees for open short equity positions.
 """
 
-import math
 import datetime
 import zoneinfo
-from typing import Dict, Any, List, Optional, Tuple, Union
+from typing import Dict, Any, Optional, Tuple, Union
 
 from tools.broker_client import ExecutionCostModel
 

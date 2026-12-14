@@ -49,7 +49,7 @@ def test_reverse_dcf_solver_status():
 
 def test_file_lock_and_atomic_cache(tmp_path):
     lock_file = str(tmp_path / "test.lock")
-    with FileLock(lock_file) as fl:
+    with FileLock(lock_file):
         assert os.path.exists(lock_file)
     assert not os.path.exists(lock_file)
 
@@ -100,7 +100,7 @@ def test_ledger_strict_hmac_and_citations(monkeypatch):
     )
     assert ledger.format_citation(l_id, run_scoped=False) == f"[{l_id}]"
     assert ledger.format_citation(l_id, run_scoped=True) == f"[RUN_2026_TEST:{l_id}]"
-    
+
     entry = ledger.get(l_id)
     assert entry["accession"] == "0000320193-25-000106"
     assert entry["url"] == "https://www.sec.gov"
@@ -202,12 +202,14 @@ def test_codex_institutional_audit_hardening(tmp_path):
     assert test_ledger.verify_entry_integrity(rev_res["ledger_id"]) is True
 
     # 3. FilingExtractor document download cache verification with sidecar metadata
-    extractor = FilingExtractor()
+    FilingExtractor()
     test_doc = tmp_path / "mock_10k.htm"
     test_doc.write_text("<html>Mock SEC 10-K Content</html>", encoding="utf-8")
     meta_path = f"{str(test_doc)}.meta.json"
     with open(meta_path, "w", encoding="utf-8") as f_meta:
-        import hashlib, datetime, json
+        import hashlib
+        import datetime
+        import json
         json.dump({
             "url": "https://data.sec.gov/mock_10k.htm",
             "size": len("<html>Mock SEC 10-K Content</html>"),

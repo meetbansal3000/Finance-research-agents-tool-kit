@@ -875,7 +875,7 @@ class DataLayer:
         from agents.analyst import AnalystAgent
         analyst = AnalystAgent(ledger=ledger)
         company_data = analyst.fetch_company_data(clean_ticker)
-        
+
         # Strict validation of fundamental metrics
         for required_m in ("revenue", "operating_income", "net_income", "operating_cash_flow"):
             val_chk = company_data.get(required_m)

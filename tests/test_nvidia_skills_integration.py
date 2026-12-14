@@ -7,7 +7,6 @@ Tests the mathematical formulations and integration of:
 4. ProvenanceLedger audit trails
 """
 
-import os
 import pytest
 import numpy as np
 from tools.calc.portfolio_opt import PortfolioQPOptimizer
@@ -21,7 +20,7 @@ def test_qp_portfolio_optimizer_gmv_formulation():
     ledger = ProvenanceLedger(run_id="test_qp_gmv")
     opt = PortfolioQPOptimizer(risk_free_rate=0.04)
     tickers = ["AAPL", "MSFT", "NVDA", "AMZN"]
-    
+
     cov = np.array([
         [0.040, 0.015, 0.020, 0.018],
         [0.015, 0.035, 0.019, 0.014],
@@ -172,7 +171,7 @@ def test_supply_chain_invalid_inputs_and_fleet_infeasibility():
 def test_backtest_with_qp_optimization(monkeypatch):
     """Test BacktestSandbox.run_optimized_portfolio_backtest with synthetic returns."""
     import pandas as pd
-    
+
     dates = pd.date_range("2025-01-01", periods=100, freq="B")
     np.random.seed(42)
     # Generate prices

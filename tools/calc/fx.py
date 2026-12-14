@@ -3,7 +3,6 @@ Calculation Toolkit: Currency Conversion with Timestamp & Source Tracking
 """
 
 from typing import Dict, Any, Optional
-import datetime
 import yfinance as yf
 
 def convert_currency(
@@ -14,13 +13,13 @@ def convert_currency(
     rate_date: Optional[str] = None
 ) -> Dict[str, Any]:
     """Convert an amount from one currency to another, displaying the exact quote rate, source, and quote date.
-    
+
     If custom_rate is provided, rate_date must also be explicitly specified.
     If custom_rate is None, fetches the latest quote from Yahoo Finance and records the exact quote bar date.
     """
     from_curr = from_currency.upper().strip()
     to_curr = to_currency.upper().strip()
-    
+
     # Handle GBp / GBX (Pence Sterling) vs GBP (Pounds)
     adjusted_amount = amount
     prefix_note = ""
@@ -29,7 +28,7 @@ def convert_currency(
             adjusted_amount = amount / 100.0
             from_curr = "GBP"
             prefix_note = f" (Converted {amount:,.2f} Pence to {adjusted_amount:,.2f} GBP)"
-        
+
     if from_curr == to_curr:
         return {
             "result": adjusted_amount,
@@ -40,7 +39,7 @@ def convert_currency(
             "inputs": {"amount": amount, "from_currency": from_currency, "to_currency": to_currency},
             "formatted": f"{adjusted_amount:,.2f} {to_curr}"
         }
-        
+
     if custom_rate is not None:
         if not rate_date:
             raise ValueError("rate_date must be explicitly specified when providing a custom_rate.")
@@ -53,7 +52,7 @@ def convert_currency(
         effective_rate = None
         effective_date = None
         source = None
-        
+
         try:
             ticker = yf.Ticker(pair)
             hist = ticker.history(period="5d")
@@ -72,12 +71,12 @@ def convert_currency(
                     source = f"Yahoo Finance (Derived 1 / {inv_pair} market quote)"
         except Exception as e:
             raise ValueError(f"Could not fetch market FX quote for {from_curr}->{to_curr}: {e}. Provide custom_rate and rate_date.")
-            
+
         if effective_rate is None or effective_date is None:
             raise ValueError(f"No market quote found for {from_curr} to {to_curr}.")
-        
+
     converted_amount = adjusted_amount * effective_rate
-    
+
     return {
         "result": converted_amount,
         "rate": effective_rate,

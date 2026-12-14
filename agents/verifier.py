@@ -11,7 +11,7 @@ import json
 import hashlib
 import datetime
 from html.parser import HTMLParser
-from typing import Dict, Any, List, Tuple, Optional
+from typing import Dict, Any, List, Tuple
 from tools.ledger import ProvenanceLedger
 from tools.calc import (
     yoy_growth, cagr, margin, roic, roe, free_cash_flow,
@@ -110,7 +110,7 @@ class ReportVerifier:
 
         with open(self.report_path, "r", encoding="utf-8") as f:
             self.report_text = f.read()
-            
+
         rfy_match = re.search(r'(?:^#+\s+.*?\b(FY\d{4})\b|\b(?:Period|Fiscal Year):\s*(FY\d{4})\b)', self.report_text, re.MULTILINE | re.IGNORECASE)
         self.report_fiscal_year = (rfy_match.group(1) or rfy_match.group(2)).upper() if rfy_match else None
         rpe_match = re.search(r'(?:^#+\s+.*?\b(20\d{2}-\d{2}-\d{2})\b|\b(?:Period End|Date):\s*(20\d{2}-\d{2}-\d{2})\b)', self.report_text, re.MULTILINE | re.IGNORECASE)
@@ -127,7 +127,7 @@ class ReportVerifier:
                 self.report_period_end = f"{y_str}-{m_str}-{d_str}"
             else:
                 self.report_period_end = None
-            
+
         if os.path.exists(self.ledger_path):
             self.ledger = ProvenanceLedger.load_sidecar(self.ledger_path)
         else:
@@ -219,19 +219,19 @@ class ReportVerifier:
         tool = entry.get("tool", "")
         inputs = entry.get("inputs", {})
         expected_val = entry.get("raw_value")
-        
+
         try:
             if tool == "edgar.get_facts":
                 import urllib.request
                 import json as json_lib
-                
+
                 ticker = inputs.get("ticker", "AAPL").upper()
                 concept = inputs.get("concept") or inputs.get("metric") or ""
                 period = inputs.get("period", "")
                 period_end = inputs.get("period_end") or inputs.get("end_date")
                 form_type = inputs.get("form", "10-K")
                 concept_clean = concept.replace("us-gaap:", "")
-                
+
                 # Independent Code Path 1: Primary filing's own HTML/iXBRL document verification
                 safe_ticker = re.sub(r"[^A-Za-z0-9._-]", "", str(ticker))
                 safe_period = re.sub(r"[^A-Za-z0-9._-]", "", str(period)) if period else ""
@@ -257,7 +257,7 @@ class ReportVerifier:
                     try:
                         with open(local_filing_path, "r", encoding="utf-8", errors="ignore") as f_doc:
                             doc_content = f_doc.read()
-                        
+
                         # Match iXBRL nonFraction tags in the primary document directly
                         c_candidates = [concept_clean]
                         if "Revenue" in concept_clean:
@@ -334,9 +334,9 @@ class ReportVerifier:
                             return (passes, live_val, source_info)
                     except Exception:
                         continue
-                        
+
                 return (False, None, f"Fact not found in independent SEC re-fetch for {concept_clean}")
-                
+
             elif tool.startswith("tools.calc."):
                 fn_name = tool.split(".")[-1]
                 calc_tools = {
@@ -380,7 +380,7 @@ class ReportVerifier:
                                 pass
                         return (True, scalar_val, "Recomputed Calc Tool")
                     return (abs(float(recomputed_val) - float(expected_val)) < 1e-4, recomputed_val, "Recomputed Calc Tool")
-                    
+
             elif tool in ("yfinance.quote", "data_layer.get_quote"):
                 from tools.data_layer import get_data_layer
                 dl = get_data_layer()
@@ -472,10 +472,10 @@ class ReportVerifier:
                     is_match = diff < 1.0 or (float(expected_val) > 0 and (diff / float(expected_val)) < 0.01)
                     return (is_match, fund_val, f"Data Layer Fundamentals Re-fetch ({target_metric})")
                 return (fund_val is not None, fund_val, "Data Layer Fundamentals Re-fetch")
-                
+
         except Exception as e:
             return (False, None, f"REFETCH_ERROR: {e}")
-            
+
         return (False, None, f"Independent live re-fetch endpoint not configured for tool '{tool}'")
 
     def _split_into_units(self, text: str) -> List[Tuple[int, str, str]]:
@@ -486,7 +486,7 @@ class ReportVerifier:
         """
         units = []
         lines = text.splitlines()
-        
+
         in_audit_section = False
         for line_idx, line in enumerate(lines, start=1):
             s = line.strip()
@@ -497,15 +497,15 @@ class ReportVerifier:
             if s.startswith("## 🛡️ I. Verification Audit Results") or s.startswith("## I. Verification Audit Results"):
                 in_audit_section = True
                 continue
-            if in_audit_section and s.startswith("## ") and not ("Verification Audit" in s):
+            if in_audit_section and s.startswith("## ") and "Verification Audit" not in s:
                 in_audit_section = False
             if in_audit_section:
                 continue
-                
+
             # Skip purely structural markdown dividers
             if s.startswith("| :---") or s.startswith("---") or s.startswith("==="):
                 continue
-                
+
             # Document metadata headers
             if re.match(r'^\*\*[A-Za-z\s]+:\*\*', s) or (s.startswith("*") and s.endswith("*") and "[" not in s):
                 continue
@@ -541,7 +541,7 @@ class ReportVerifier:
                 if re.search(r'(\b(?:grew|rose|declined|expanded|jumped|fell|surged)\b|\$\d|\£\d|\€\d|\₹\d|\d+%)', heading_text, re.IGNORECASE):
                     units.append((line_idx, "heading", heading_raw))
                 continue
-                
+
             # 4. Footnotes: [^1]: Footnote text
             if re.match(r'^\[\^\d+\]:\s*', line_clean):
                 fn_text = re.sub(r'^\[\^\d+\]:\s*', '', line_clean)
@@ -559,19 +559,19 @@ class ReportVerifier:
                         continue
                 units.append((line_idx, "table_row", line_clean))
                 continue
-                
+
             # 6. Bullet Items & Narrative Paragraphs
             line_body = re.sub(r'^\s*(?:\d+\.|\([a-zA-Z0-9]+\)|[-*])\s+', '', line_clean)
             if not line_body:
                 continue
-                
+
             # Split paragraph into discrete sentences, keeping citation tags attached to preceding sentence
             raw_sentences = re.split(r'(?<=[.!?])\s+(?=[A-Z0-9\(\"\|]|\[(?!LEDGER_\d+|UNVERIFIED|ANALYSIS))', line_body)
             for sent in raw_sentences:
                 sent_clean = sent.strip()
                 if sent_clean and not re.match(r'^\d+\.?$', sent_clean):
                     units.append((line_idx, "sentence", sent_clean))
-                    
+
         return units
 
     def _extract_numbers(self, text: str) -> List[Tuple[str, str, str, str]]:
@@ -581,7 +581,7 @@ class ReportVerifier:
         Returns list of (full_token, currency, number_str, suffix).
         """
         found = []
-        
+
         # 1. First extract written word numbers (e.g., "six percent", "93.7 billion dollars")
         word_num_pattern = re.compile(
             r'\b(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)\s*(percent|percentage points|billion dollars|million dollars|billion|million)\b',
@@ -629,21 +629,21 @@ class ReportVerifier:
             curr = m.group(2) or ""
             num_str = m.group(3)
             suffix = (m.group(4) or "").strip()
-            
+
             # Skip empty or punctuation-only tokens
             if not token or token in ('|', '||', '-', '+', '.', ','):
                 continue
-                
+
             # Skip leading numbered list indices like '1.' in '1. Apple...'
             if not curr and not suffix and re.match(r'^\d+\.?$', token):
                 if "|" not in text:
                     continue
-                
+
             if sign_prefix == "-" and not num_str.startswith("-"):
                 num_str = f"-{num_str}"
-                
+
             found.append((token, curr, num_str, suffix))
-            
+
         return found
 
     def audit(self) -> Dict[str, Any]:
@@ -655,7 +655,7 @@ class ReportVerifier:
         self.confirmed.clear()
         self.wrong.clear()
         self.unverifiable.clear()
-        
+
         # 1. Check Ledger Cryptographic HMAC Integrity
         if self.ledger:
             filings_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "library", "filings")
@@ -808,7 +808,7 @@ class ReportVerifier:
                                         "source": entry.get("source"),
                                         "failure_reason": f"Filing document '{os.path.basename(norm_cand)}' SHA-256 ({actual_hash}) does not match sidecar metadata ({expected_hash})!"
                                     })
-                                
+
                                 # Verify http_status == 200
                                 http_status = meta_data.get("http_status")
                                 if http_status != 200:
@@ -857,7 +857,7 @@ class ReportVerifier:
 
         units = self._split_into_units(self.report_text)
         self.not_refetched = []
-        
+
         for line_idx, unit_type, unit_str in units:
             unit_confirmed = []
             unit_wrong = []
@@ -887,11 +887,11 @@ class ReportVerifier:
             # Check Tags
             has_memory_tag = bool(re.search(r'\[UNVERIFIED:\s*model memory\]', unit_str, re.IGNORECASE))
             has_analysis_tag = bool(re.search(r'\[ANALYSIS\]', unit_str, re.IGNORECASE))
-            
+
             # Check for malformed citations like [ledger_0001], (Ledger_0001), or (LEDGER_0001)
             all_ledger_refs = re.findall(r'(\[[a-zA-Z0-9_]+\]|\([a-zA-Z0-9_]+\))', unit_str)
             malformed_citations = [
-                ref for ref in all_ledger_refs 
+                ref for ref in all_ledger_refs
                 if "ledger" in ref.lower() and not re.match(r'^\[LEDGER_\d+\]$', ref)
             ]
             if malformed_citations:
@@ -903,11 +903,11 @@ class ReportVerifier:
                 })
                 self.unverifiable.extend(unit_unverifiable)
                 continue
-                
+
             # Extract valid ledger IDs [LEDGER_XXXX]
             ledger_matches = re.findall(r'\[(LEDGER_\d+)\]', unit_str)
             numbers_found = self._extract_numbers(unit_str)
-            
+
             # --- DEFAULT-DENY ENFORCEMENT ---
             if not ledger_matches and not has_memory_tag and not has_analysis_tag:
                 if ("not checked" in unit_str.lower() or "data unavailable" in unit_str.lower() or "not applicable" in unit_str.lower() or "not reported" in unit_str.lower()) and not numbers_found:
@@ -944,7 +944,7 @@ class ReportVerifier:
                     })
                 self.unverifiable.extend(unit_unverifiable)
                 continue
-                
+
             # If tagged with [UNVERIFIED: model memory]
             # Rule 1: A [UNVERIFIED: model memory] sentence may contain NO numbers, percentages, currency, or dates beyond a year
             if has_memory_tag:
@@ -964,7 +964,7 @@ class ReportVerifier:
                     })
                 self.unverifiable.extend(unit_unverifiable)
                 continue
-                
+
             # If tagged with [ANALYSIS]
             # Rule 2: An [ANALYSIS] sentence may contain only numbers that carry ledger IDs, and no untagged factual/strategic assertions
             if has_analysis_tag:
@@ -1034,7 +1034,7 @@ class ReportVerifier:
                         "error_type": "MISSING_LEDGER_ENTRY"
                     })
                     continue
-                    
+
                 entry = self.ledger.entries[l_id]
                 expected_raw = entry.get("raw_value")
                 entry_ticker = entry.get("ticker")
@@ -1059,7 +1059,7 @@ class ReportVerifier:
                 else:
                     unit_lower = unit_str.lower()
                 entry_concept = str(entry.get("inputs", {}).get("concept") or entry.get("inputs", {}).get("metric") or entry.get("notes") or "").lower()
-                
+
                 metric_keywords = {
                     "net income": ["net income", "profit for the year", "net profit", "bottom line"],
                     "revenue": ["revenue", "revenues", "sales", "net sales", "turnover", "top line"],
@@ -1068,7 +1068,7 @@ class ReportVerifier:
                     "capital expenditure": ["capex", "capital expenditure", "capital expenditures", "additions to ppe"],
                     "free cash flow": ["free cash flow", "fcf"]
                 }
-                
+
                 metric_conflict = False
                 for target_m, aliases in metric_keywords.items():
                     if any(alias in unit_lower for alias in aliases):
@@ -1167,7 +1167,7 @@ class ReportVerifier:
                 period_mismatch = False
                 entry_period_end = entry.get("period_end")
                 entry_fiscal_year = entry.get("fiscal_year") or entry_period
-                
+
                 if entry_fiscal_year or entry_period_end:
                     period_matches_in_text = re.findall(r'\b(FY\d{4}|Q[1-4]\s*\d{4}|\d{4})\b', unit_str, re.IGNORECASE)
                     for pm in period_matches_in_text:
@@ -1242,7 +1242,7 @@ class ReportVerifier:
                 # 4. Metric Type Mismatch Check
                 idx_l = unit_str.find(f"[{l_id}]")
                 preceding_text = unit_str[:idx_l].strip() if idx_l != -1 else unit_str.strip()
-                
+
                 has_percent_for_this_id = False
                 if re.search(r'(\d+(?:\.\d+)?\s*%|\bpercent\b|\bbps\b|\bpoints\b)\s*$', preceding_text, re.IGNORECASE):
                     has_percent_for_this_id = True
@@ -1251,12 +1251,12 @@ class ReportVerifier:
                         has_percent_for_this_id = True
 
                 tool_is_growth_calc = bool(
-                    "growth" in str(tool_name).lower() or "cagr" in str(tool_name).lower() or 
-                    "margin" in str(tool_name).lower() or "yield" in str(tool_name).lower() or 
+                    "growth" in str(tool_name).lower() or "cagr" in str(tool_name).lower() or
+                    "margin" in str(tool_name).lower() or "yield" in str(tool_name).lower() or
                     "working_capital" in str(tool_name).lower() or "liquidity" in str(tool_name).lower() or
                     "concentration" in str(tool_name).lower() or "filing_notes" in str(tool_name).lower()
                 )
-                
+
                 if has_percent_for_this_id and not tool_is_growth_calc and expected_raw is not None and float(expected_raw) > 1000:
                     unit_wrong.append({
                         "line": line_idx,
@@ -1347,8 +1347,8 @@ class ReportVerifier:
                 if matched_val:
                     # Determine 4-Tier Provenance Classification
                     is_calc = bool(
-                        "calc" in str(tool_name).lower() or "dcf" in str(tool_name).lower() or 
-                        "margin" in str(tool_name).lower() or "growth" in str(tool_name).lower() or 
+                        "calc" in str(tool_name).lower() or "dcf" in str(tool_name).lower() or
+                        "margin" in str(tool_name).lower() or "growth" in str(tool_name).lower() or
                         "cagr" in str(tool_name).lower() or "yield" in str(tool_name).lower()
                     )
                     if self.perform_refetch and refetch_ok:
@@ -1392,7 +1392,7 @@ class ReportVerifier:
         total_wrong = len(self.wrong)
         non_memory_unverifiable = [u for u in self.unverifiable if u.get("error_type") != "MODEL_MEMORY_TAGGED"]
         memory_claims = [u for u in self.unverifiable if u.get("error_type") == "MODEL_MEMORY_TAGGED"]
-        
+
         if total_wrong == 0 and len(non_memory_unverifiable) == 0:
             if len(memory_claims) > 0:
                 report_status = "PASS WITH FLAGS"
@@ -1426,7 +1426,7 @@ class ReportVerifier:
             "wrong": self.wrong,
             "unverifiable": self.unverifiable
         }
-        
+
         self._save_audit_report(audit_result)
         return audit_result
 
@@ -1439,13 +1439,13 @@ class ReportVerifier:
         reconciliations = []
         if not self.ledger:
             return reconciliations
-            
+
         entries = self.ledger.entries
         derived_fcf = None
         headline_fcf = None
         derived_margin = None
         headline_margin = None
-        
+
         for k, e in entries.items():
             metric_name = str(e.get("inputs", {}).get("metric") or e.get("notes") or "")
             if "DerivedFreeCashFlow" in metric_name or (e.get("tool") == "tools.calc.free_cash_flow"):
@@ -1456,7 +1456,7 @@ class ReportVerifier:
                 derived_margin = (k, e.get("raw_value"))
             elif "HeadlineOperatingMargin" in metric_name:
                 headline_margin = (k, e.get("raw_value"))
-                
+
         if derived_fcf and headline_fcf:
             diff_fcf = float(derived_fcf[1]) - float(headline_fcf[1])
             reconciliations.append({
@@ -1470,7 +1470,7 @@ class ReportVerifier:
                 "status": "UNRECONCILED",
                 "explanation": "Statutory derived FCF (₹44,971 Cr derived as OCF ₹48,908 Cr - Capex ₹3,937 Cr) differs from company headline FCF (₹46,449 Cr, delta: -₹1,478 Cr) due to operating capex adjustments and working capital definitions not itemized in condensed releases."
             })
-            
+
         if derived_margin and headline_margin:
             diff_margin = float(derived_margin[1]) - float(headline_margin[1])
             reconciliations.append({
@@ -1483,7 +1483,7 @@ class ReportVerifier:
                 "status": "RECONCILED",
                 "explanation": "Derived EBIT margin (24.40%) includes all operating other income line items, whereas headline operating margin (24.3%) reflects core segment EBIT."
             })
-            
+
         return reconciliations
 
     def _save_audit_report(self, audit_result: Dict[str, Any]) -> str:
@@ -1497,12 +1497,12 @@ class ReportVerifier:
         summary = audit_result["summary"]
         reconciliations = audit_result.get("reconciliations", [])
         tiers = summary.get("tiers", {})
-        
+
         opt_out_notice = "\n> ⚠️ **INDEPENDENT RE-FETCH DISABLED: Figures verified against ledger sidecar only, not verified against primary documents.**\n" if not self.perform_refetch else ""
 
         md_content = f"""# Verification Audit Report
-**Target Report:** `{os.path.basename(self.report_path)}`  
-**Audit Timestamp:** {audit_result['audited_at']}  
+**Target Report:** `{os.path.basename(self.report_path)}`
+**Audit Timestamp:** {audit_result['audited_at']}
 **Overall Status:** **{summary['status']}** ({summary['total_confirmed']} Confirmed, {summary['total_wrong']} Wrong, {summary['total_unverifiable']} Unverifiable)  {opt_out_notice}
 
 ### 📊 Four-Tier Provenance Classification

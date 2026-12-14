@@ -6,7 +6,6 @@ and macOS window chrome specifications with Framer Motion hover physics.
 """
 
 import html
-from typing import Optional
 
 
 def render_stat_card(
@@ -27,7 +26,7 @@ def render_stat_card(
     safe_change = html.escape(str(change))
     safe_note = html.escape(str(note)) if note else ""
     safe_icon = str(icon)  # May contain HTML entities or icons
-    
+
     change_color = "#10B981" if is_positive else "#F43F5E"
     arrow = "↗" if is_positive else "↘"
     note_html = f'<span style="font-size:0.74rem; color:rgba(255,255,255,0.4);">{safe_note}</span>' if safe_note else ""

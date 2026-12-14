@@ -3,9 +3,6 @@ Unit tests for Skeptic Agent (/agents/skeptic.py) and adversarial review verific
 Tests both weak-thesis (vulnerable) and solid-thesis (robust) scenarios and verifies all outputs.
 """
 
-import os
-import json
-import pytest
 from tools.ledger import ProvenanceLedger
 from agents.skeptic import SkepticAgent
 from agents.verifier import ReportVerifier

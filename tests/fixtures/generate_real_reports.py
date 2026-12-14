@@ -21,7 +21,7 @@ import yfinance as yf
 from tools.ledger import ProvenanceLedger
 from tools.filing import FilingExtractor
 from tools.calc import (
-    margin, free_cash_flow, fcf_yield, dcf, reverse_dcf, cagr, yoy_growth
+    margin, free_cash_flow, fcf_yield, dcf, reverse_dcf, yoy_growth
 )
 from agents.verifier import ReportVerifier
 from agents.skeptic import SkepticAgent
@@ -33,7 +33,7 @@ def generate_aapl():
     ledger = ProvenanceLedger(run_id="aapl_live_run")
     ticker = "AAPL"
     extractor = FilingExtractor()
-    
+
     # 1. Fetch SEC XBRL Facts
     cik = "0000320193"
     url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
@@ -66,7 +66,7 @@ def generate_aapl():
     total_debt_val = m_bs["TotalDebt"]["val_raw"]
     l_tot_debt = m_bs["TotalDebt"]["ledger_id"]
     st_debt_val = m_bs["ShortTermDebt"]["val_raw"]
-    l_st_debt = m_bs["ShortTermDebt"]["ledger_id"]
+    m_bs["ShortTermDebt"]["ledger_id"]
     net_debt_val = m_bs["NetDebt"]["val_raw"] # -$36,988,000,000
     l_net_debt = m_bs["NetDebt"]["ledger_id"]
 
@@ -96,7 +96,7 @@ def generate_aapl():
         notes="Apple FY2025 Total Net Sales"
     )
 
-    l_rev_prev = ledger.record(
+    ledger.record(
         tool="edgar.get_facts",
         ticker=ticker,
         currency="USD",
@@ -288,9 +288,9 @@ def generate_aapl():
 
     # Write Analyst Report
     rep_text = f"""# Equity Research Report: Apple Inc. (AAPL)
-**Filing Reference:** SEC Form 10-K (Fiscal Year Ended September 27, 2025)  
-**Report Date:** {datetime.datetime.now().strftime('%Y-%m-%d')}  
-**Analyst:** Autonomous Research System  
+**Filing Reference:** SEC Form 10-K (Fiscal Year Ended September 27, 2025)
+**Report Date:** {datetime.datetime.now().strftime('%Y-%m-%d')}
+**Analyst:** Autonomous Research System
 
 ---
 
@@ -412,13 +412,13 @@ def generate_tcs():
     ledger = ProvenanceLedger(run_id="tcs_live_run")
     ticker = "TCS.NS"
     extractor = FilingExtractor()
-    
+
     # 1. Fetch live market quote from Yahoo Finance / NSE
     t = yf.Ticker(ticker)
     info = t.info
     current_price = float(info.get("currentPrice") or info.get("regularMarketPrice") or 2114.4)
     shares_out = float(info.get("sharesOutstanding") or 3618088000.0)
-    market_cap = current_price * shares_out
+    current_price * shares_out
 
     # 2. Extract verified financials from audited release via FilingExtractor
     tcs_filing = extractor.fetch_tcs_fy25_audited_financials(ledger=ledger)
@@ -427,7 +427,7 @@ def generate_tcs():
     rev_inr = m["Revenue"]["val_raw"]
     l_rev = m["Revenue"]["ledger_id"]
     rev_prev_inr = m["PriorRevenue"]["val_raw"]
-    l_rev_prev = m["PriorRevenue"]["ledger_id"]
+    m["PriorRevenue"]["ledger_id"]
 
     ebit_inr = m["OperatingIncome"]["val_raw"]
     l_ebit = m["OperatingIncome"]["ledger_id"]
@@ -436,8 +436,8 @@ def generate_tcs():
 
     net_inr = m["AttributableNetProfit"]["val_raw"]
     l_net = m["AttributableNetProfit"]["ledger_id"]
-    net_prev_inr = m["PriorAttributableNetProfit"]["val_raw"]
-    l_net_prev = m["PriorAttributableNetProfit"]["ledger_id"]
+    m["PriorAttributableNetProfit"]["val_raw"]
+    m["PriorAttributableNetProfit"]["ledger_id"]
 
     ocf_inr = m["OperatingCashFlow"]["val_raw"]
     l_ocf = m["OperatingCashFlow"]["ledger_id"]
@@ -454,14 +454,14 @@ def generate_tcs():
     tot_debt_inr = m["TotalDebt"]["val_raw"]
     l_tot_debt = m["TotalDebt"]["ledger_id"]
     st_debt_inr = m["ShortTermDebt"]["val_raw"]
-    l_st_debt = m["ShortTermDebt"]["ledger_id"]
+    m["ShortTermDebt"]["ledger_id"]
     net_debt_inr = m["NetDebt"]["val_raw"] # -₹30,450 Cr net cash buffer
     l_net_debt = m["NetDebt"]["ledger_id"]
 
     rec_inr = m["TradeReceivables"]["val_raw"]
-    l_rec = m["TradeReceivables"]["ledger_id"]
+    m["TradeReceivables"]["ledger_id"]
     rec_prev_inr = m["PriorTradeReceivables"]["val_raw"]
-    l_rec_prev = m["PriorTradeReceivables"]["ledger_id"]
+    m["PriorTradeReceivables"]["ledger_id"]
 
     # Record Market Quote in Ledger with currency="INR"
     l_price = ledger.record(
@@ -567,9 +567,9 @@ def generate_tcs():
 
     # Write Analyst Report with Reconciliations
     rep_text = f"""# Equity Research Report: Tata Consultancy Services Ltd. (TCS.NS)
-**Filing Reference:** Audited Annual Consolidated Financial Statements (FY2025)  
-**Report Date:** {datetime.datetime.now().strftime('%Y-%m-%d')}  
-**Analyst:** Autonomous Research System  
+**Filing Reference:** Audited Annual Consolidated Financial Statements (FY2025)
+**Report Date:** {datetime.datetime.now().strftime('%Y-%m-%d')}
+**Analyst:** Autonomous Research System
 
 ---
 

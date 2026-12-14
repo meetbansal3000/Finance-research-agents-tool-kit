@@ -10,13 +10,12 @@ Fully integrated with:
   - Deterministic offline recovery mode
 """
 
-import os
 import re
 import datetime
 from typing import Dict, Any, List, Optional
 
 from tools.ledger import ProvenanceLedger
-from tools.nvidia_client import NvidiaNimClient, DEFAULT_MODEL, SUPPORTED_MODELS, ACTIVE_MODELS
+from tools.nvidia_client import NvidiaNimClient, DEFAULT_MODEL, ACTIVE_MODELS
 
 
 class NvidiaResearchAgent:

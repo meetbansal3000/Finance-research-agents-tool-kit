@@ -8,6 +8,7 @@ Paper Trading Engine to external AI clients (Claude Desktop, Claude Code, Cursor
 import sys
 import os
 import json
+import datetime
 import traceback
 from typing import Dict, Any, List, Optional
 
@@ -21,8 +22,7 @@ from tools.multi_asset_data import MultiAssetDataEngine
 from tools.calc.derivatives_math import BlackScholesEngine
 from tools.calc.probability_simulator import (
     EconometricProbabilitySimulator,
-    cornish_fisher_quantile,
-    hitting_time_touch_probability
+    cornish_fisher_quantile
 )
 from tools.paper_trading import get_paper_trading_engine, INITIAL_PORTFOLIO_CASH
 from agents.meridian_orchestrator import MeridianMultiAssetOrchestrator

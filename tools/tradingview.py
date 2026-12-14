@@ -9,7 +9,6 @@ Generates embeddable, responsive TradingView widgets for Streamlit:
 
 import subprocess
 import os
-from typing import Optional
 
 
 def launch_tradingview_desktop() -> bool:

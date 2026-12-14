@@ -6,7 +6,6 @@ and Streamlit Community Cloud.
 
 from __future__ import annotations
 
-import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -197,7 +196,6 @@ def build_pdf_memo(
     f = report.fundamentals
     s = report.sentiment
     v = report.verdict
-    d = report.debate
     date_disp = report.generated_at[:10]
 
     pdf = _ConvictionPDF(report.ticker)

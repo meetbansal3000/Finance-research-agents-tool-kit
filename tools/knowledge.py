@@ -12,13 +12,11 @@ and formats exact citations for research agents.
 import os
 import sys
 import re
-import json
 import hashlib
 import datetime
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, List, Optional
 
 import chromadb
-from chromadb.config import Settings
 
 # Ensure project root is in sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -84,7 +82,7 @@ class LocalKnowledgeBase:
                     page_label = f"Page {page_idx}"
                     page_chunks = self._chunk_text_block(page_text, page_label, chunk_size, chunk_overlap)
                     chunks.extend(page_chunks)
-        except Exception as e:
+        except Exception:
             # Fallback if pdfplumber fails
             chunks = self._extract_text(filepath, chunk_size, chunk_overlap)
         return chunks
@@ -185,7 +183,7 @@ class LocalKnowledgeBase:
         start = 0
         while start < len(text):
             end = min(start + chunk_size, len(text))
-            
+
             # Snap to sentence or word boundary if possible
             if end < len(text):
                 boundary = text.rfind(". ", start, end)
@@ -277,11 +275,16 @@ class LocalKnowledgeBase:
             raise FileNotFoundError(f"File not found: {filepath}")
 
         user_meta = {}
-        if document_type: user_meta["document_type"] = document_type
-        if ticker: user_meta["ticker"] = ticker.upper()
-        if company: user_meta["company"] = company
-        if date: user_meta["date"] = date
-        if source_url: user_meta["source_url"] = source_url
+        if document_type:
+            user_meta["document_type"] = document_type
+        if ticker:
+            user_meta["ticker"] = ticker.upper()
+        if company:
+            user_meta["company"] = company
+        if date:
+            user_meta["date"] = date
+        if source_url:
+            user_meta["source_url"] = source_url
 
         base_meta = self.infer_metadata(filepath, user_meta)
         chunks = self.extract_document_chunks(filepath)
@@ -290,7 +293,7 @@ class LocalKnowledgeBase:
             return 0
 
         doc_hash = hashlib.md5(f"{filepath}_{os.path.getmtime(filepath)}".encode("utf-8")).hexdigest()[:8]
-        
+
         ids = []
         documents = []
         metadatas = []

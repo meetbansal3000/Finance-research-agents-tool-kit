@@ -196,7 +196,6 @@ def render_backtesting_tab(render_tab_info_guide: Optional[Callable] = None) -> 
     with ch1:
         fig_sc = go.Figure()
         if matured:
-            y_metric_choice = "alpha"
             for reg in list(dict.fromkeys(r.divergence_regime for r in matured)):
                 sub = [r for r in matured if r.divergence_regime == reg]
                 y_vals = [float(r.alpha_30d_pct if use_30 else r.alpha_7d_pct) for r in sub]

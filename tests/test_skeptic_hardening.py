@@ -6,14 +6,13 @@ Unit tests verifying Skeptic institutional hardening rules:
 3. Verdict strictly follows written policy without being overridden by unverified qualitative memory claims.
 """
 
-import pytest
 from agents.skeptic import SkepticAgent
 from tools.ledger import ProvenanceLedger
 
 def test_skeptic_immaterial_inventory_and_verdict_policy():
     ledger = ProvenanceLedger(run_id="test_skeptic_rules")
     skeptic = SkepticAgent(ledger=ledger)
-    
+
     # Run evaluation where inventory is immaterial (<2% of revenue) and all checks pass
     res = skeptic.evaluate_thesis(
         ticker="TCS.NS",
@@ -32,16 +31,16 @@ def test_skeptic_immaterial_inventory_and_verdict_policy():
             "Wage inflation and delivery cost pressure"
         ]
     )
-    
+
     # 1. Immaterial / Software business inventory must be NOT APPLICABLE
     inv_row = [r for r in res["checklist_rows"] if r[0] == "Inventory Divergence"][0]
     assert inv_row[3] == "NOT APPLICABLE"
-    
+
     # 2. Customer concentration must display "<10%"
     cust_row = [r for r in res["checklist_rows"] if r[0] == "Customer Concentration"][0]
     assert "<10%" in cust_row[1]
     assert "0.0%" not in cust_row[1]
-    
+
     # 3. Verdict must be ROBUST because 0 quantitative failures occurred (unverified memory claims do NOT flip verdict to VULNERABLE)
     assert res["verdict_text"] == "ROBUST / NO STRONG COUNTER-EVIDENCE FOUND"
     assert "VULNERABLE" not in res["verdict_text"]
@@ -51,7 +50,7 @@ def test_nvidia_customer_concentration_detection():
     from agents.note_extractor import NoteExtractorAgent
     agent = NoteExtractorAgent()
     res = agent.extract_notes_disclosure("NVDA", "0001045810")
-    
+
     assert res["status"] == "SUCCESS"
     assert res["has_concentration_above_10"] is True
     assert res["max_customer_concentration_pct"] >= 10.0

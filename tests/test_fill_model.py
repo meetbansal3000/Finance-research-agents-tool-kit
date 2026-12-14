@@ -19,7 +19,6 @@ import datetime
 import zoneinfo
 import pytest
 
-from tools.fill_model import RealisticFillModel
 from tools.paper_trading import PaperTradingEngine
 from tools.broker_client import ExecutionCostModel, MultiExchangeRouter
 

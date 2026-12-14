@@ -4,7 +4,6 @@ Run 11 hold-out sentences before code modifications to capture raw output.
 """
 import sys
 sys.path.insert(0, ".")
-import json
 from tools.ledger import ProvenanceLedger
 from agents.verifier import ReportVerifier
 

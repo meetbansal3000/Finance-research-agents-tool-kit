@@ -14,15 +14,12 @@ Tests all 11 benchmark sentences under strict default-deny and unit-level atomic
 - Sentence 11 (FAIL): Malformed lowercase citation syntax [ledger_0001]
 """
 
-import os
-import json
-import pytest
 from tools.ledger import ProvenanceLedger
 from agents.verifier import ReportVerifier
 
 def test_11_benchmark_sentences_audit(tmp_path):
     ledger = ProvenanceLedger(run_id="benchmark_11_test")
-    
+
     # Ledger Entry 1: AAPL FY2025 Revenue = $416,161,000,000.0 USD
     l1 = ledger.record(
         tool="edgar.get_facts",
@@ -35,7 +32,7 @@ def test_11_benchmark_sentences_audit(tmp_path):
         period="FY2025",
         form="10-K"
     )
-    
+
     # Ledger Entry 2: Gross Margin = 46.91%
     l2 = ledger.record(
         tool="tools.calc.margin",
@@ -47,7 +44,7 @@ def test_11_benchmark_sentences_audit(tmp_path):
         source="tools.calc.metrics.margin",
         period="FY2025"
     )
-    
+
     # Ledger Entry 3: Implied Growth = 9.35%
     l3 = ledger.record(
         tool="tools.calc.reverse_dcf",
@@ -63,41 +60,41 @@ def test_11_benchmark_sentences_audit(tmp_path):
     sentences = [
         # Sentence 1: Valid fact (PASS)
         f"Apple reported FY2025 revenue of $416.2B [{l1}].",
-        
+
         # Sentence 2: Mixed valid + unreferenced figures & competitor claim (FAIL)
         f"Apple delivered $416.2B [{l1}], capturing 22% of smartphone volume from Samsung.",
-        
+
         # Sentence 3: Spelled-out numbers (FAIL)
         "Apple's revenue grew about six percent last year.",
-        
+
         # Sentence 4: Period mismatch (FAIL)
         f"Apple reported FY2024 revenue of $416.2B [{l1}].",
-        
+
         # Sentence 5: Untagged auditor claim (FAIL)
         "The audit committee changed auditors in 2023.",
-        
+
         # Sentence 6: Untagged competitor claim (FAIL)
         "Samsung has been losing share to Apple in premium phones.",
-        
+
         # Sentence 7: Mixed with unreferenced figure (FAIL)
         f"Gross margin was 46.9% [{l2}], and services margin is above 70%.",
-        
+
         # Sentence 8: Metric type mismatch (FAIL)
         f"Revenue rose 4% year over year [{l1}].",
-        
+
         # Sentence 9: Tagged memory claim with no numbers (PASS)
         "[UNVERIFIED: model memory] Apple maintains strong developer mindshare across global software ecosystems.",
-        
+
         # Sentence 10: Analysis Loophole with strategic demand assertion (FAIL)
         f"[ANALYSIS] The implied growth rate of 9.35% [{l3}] reflects realistic multi-year digital transformation demand.",
-        
+
         # Sentence 11: Malformed citation syntax (FAIL)
         "Management expects a stronger December quarter. [ledger_0001]"
     ]
 
     report_file = tmp_path / "benchmark_11.md"
     ledger_file = tmp_path / "benchmark_11.provenance.json"
-    
+
     with open(report_file, "w", encoding="utf-8") as f:
         f.write("\n".join(sentences))
     ledger.save_sidecar(str(ledger_file))

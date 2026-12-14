@@ -28,7 +28,7 @@ def test_yoy_growth():
     res = yoy_growth(current_period=115.0, prior_period=100.0)
     assert pytest.approx(res["result"], rel=1e-6) == expected
     assert "+15.00%" in res["formatted"]
-    
+
     # Negative growth: (80 - 100) / 100 = -20.0%
     expected_neg = ((80.0 - 100.0) / 100.0) * 100.0
     res_neg = yoy_growth(current_period=80.0, prior_period=100.0)
@@ -53,7 +53,7 @@ def test_roic_and_roe():
     expected_roic = (18.0 / 120.0) * 100.0
     res_roic = roic(nopat=18.0, invested_capital=120.0)
     assert pytest.approx(res_roic["result"], rel=1e-6) == expected_roic
-    
+
     # Hand calculation: 25 / 100 = 25.0%
     expected_roe = (25.0 / 100.0) * 100.0
     res_roe = roe(net_income=25.0, shareholders_equity=100.0)
@@ -64,7 +64,7 @@ def test_fcf_and_yield():
     expected_fcf = 150.0 - 30.0
     res_fcf = free_cash_flow(operating_cash_flow=150.0, capital_expenditures=30.0)
     assert pytest.approx(res_fcf["result"], rel=1e-6) == expected_fcf
-    
+
     # Hand calculation: 120 / 2400 = 5.0%
     expected_yield = (expected_fcf / 2400.0) * 100.0
     res_yield = fcf_yield(free_cash_flow_val=expected_fcf, market_cap=2400.0)
@@ -75,7 +75,7 @@ def test_debt_and_coverage():
     expected_leverage = (100.0 - 20.0) / 40.0
     res_nd = net_debt_to_ebitda(total_debt=100.0, cash_and_equivalents=20.0, ebitda=40.0)
     assert pytest.approx(res_nd["result"], rel=1e-6) == expected_leverage
-    
+
     # Hand calculation: 80 / 8 = 10.0x
     expected_cov = 80.0 / 8.0
     res_cov = interest_coverage(operating_income_or_ebit=80.0, interest_expense=8.0)
@@ -92,7 +92,7 @@ def test_enterprise_value_and_multiples():
     expected_ev = 1000.0 + 250.0 - 50.0
     res_ev = enterprise_value(market_cap=1000.0, total_debt=250.0, cash_and_equivalents=50.0)
     assert pytest.approx(res_ev["result"], rel=1e-6) == expected_ev
-    
+
     # Hand calculation: 1200 / 120 = 10.0x, 1200 / 600 = 2.0x, 1200 / 100 = 12.0x
     res_mult = ev_multiples(ev=expected_ev, ebitda=120.0, revenue=600.0, ebit=100.0)
     assert pytest.approx(res_mult["result"]["ev_ebitda"], rel=1e-6) == expected_ev / 120.0

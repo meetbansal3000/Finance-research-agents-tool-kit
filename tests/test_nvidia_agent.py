@@ -10,11 +10,9 @@ Tests:
   - Integration with SkepticAgent adversarial reports
 """
 
-import os
-import pytest
 from urllib.parse import urlparse
 from tools.ledger import ProvenanceLedger
-from tools.nvidia_client import NvidiaNimClient, DEFAULT_MODEL, SUPPORTED_MODELS
+from tools.nvidia_client import NvidiaNimClient, DEFAULT_MODEL
 from agents.nvidia_agent import NvidiaResearchAgent
 from agents.skeptic import SkepticAgent
 

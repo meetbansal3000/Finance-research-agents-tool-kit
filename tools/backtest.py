@@ -6,8 +6,6 @@ Saves backtest reports and results to /backtests/.
 """
 
 import os
-import sys
-import json
 import datetime
 from typing import Dict, Any, List, Optional
 import numpy as np
@@ -535,7 +533,7 @@ class BacktestSandbox:
 
     def _save_backtest_report(self, filepath: str, summary: Dict[str, Any]):
         lines = [
-            f"# Quantitative Backtest Simulation Report",
+            "# Quantitative Backtest Simulation Report",
             f"**Generated:** {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}  ",
             f"**Tested Portfolio:** {', '.join(summary['tickers'])}  ",
             f"**Benchmark:** {summary['benchmark']}  ",

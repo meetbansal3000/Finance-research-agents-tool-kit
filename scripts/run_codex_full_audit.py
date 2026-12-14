@@ -123,10 +123,10 @@ def main():
     print(f"Elapsed Time: {res.get('elapsed_seconds')}s")
 
     report_content = f"""# Independent Code & Use-Case Audit Report (OpenAI Codex)
-**Generated:** {datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}  
-**Auditor Engine:** OpenAI Codex CLI (Model: {res.get('model', 'ChatGPT-Connected')})  
-**Session ID:** `{res.get('session_id', 'N/A')}`  
-**Provenance Ledger ID:** `[{res.get('ledger_id', 'N/A')}]`  
+**Generated:** {datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+**Auditor Engine:** OpenAI Codex CLI (Model: {res.get('model', 'ChatGPT-Connected')})
+**Session ID:** `{res.get('session_id', 'N/A')}`
+**Provenance Ledger ID:** `[{res.get('ledger_id', 'N/A')}]`
 
 ---
 

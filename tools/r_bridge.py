@@ -11,7 +11,7 @@ import sys
 import json
 import shutil
 import subprocess
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, Optional
 
 if hasattr(sys.stdout, "reconfigure"):
     try:
@@ -122,7 +122,7 @@ class RStudioBridge:
         lines = [line.strip() for line in res["stdout"].splitlines() if line.strip().startswith("{")]
         if not lines:
             raise ValueError(f"Could not parse JSON result from R script: {res['stdout']}")
-        
+
         parsed = json.loads(lines[-1])
 
         ledger_id = None

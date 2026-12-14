@@ -13,7 +13,7 @@ import hashlib
 import datetime
 import urllib.request
 import urllib.error
-from typing import Dict, Any, Optional, Tuple, List, Union
+from typing import Dict, Any, Optional, Tuple, List
 from tools.ledger import ProvenanceLedger
 
 CACHE_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "library", "filings")
@@ -186,7 +186,7 @@ class FilingExtractor:
         # 2. Cash Flow Items
         m_ocf = re.search(r'Net cash flows generated from operating activities\s+([0-9,]+)\s+([0-9,]+)', p_cf_text)
         ocf_fy26 = float(m_ocf.group(1).replace(",", "")) if m_ocf else None
-        ocf_fy25 = float(m_ocf.group(2).replace(",", "")) if m_ocf else None
+        float(m_ocf.group(2).replace(",", "")) if m_ocf else None
 
         m_ppe = re.search(r'Payment for purchase of property, plant and equipment\s+\(([0-9,]+)\)\s+\(([0-9,]+)\)', p_cf_text)
         ppe_capex = float(m_ppe.group(1).replace(",", "")) if m_ppe else None
@@ -208,23 +208,22 @@ class FilingExtractor:
         # Cash and cash equivalents
         m_cce = re.search(r'Cash and cash equivalents\s+([0-9,]+)\s+([0-9,]+)', p_bs_text)
         cce_fy26 = float(m_cce.group(1).replace(",", "")) if m_cce else None
-        cce_fy25 = float(m_cce.group(2).replace(",", "")) if m_cce else None
+        float(m_cce.group(2).replace(",", "")) if m_cce else None
 
         # Other balances with banks
         m_bank = re.search(r'Other balances with banks\s+([0-9,]+)\s+([0-9,]+)', p_bs_text)
         bank_fy26 = float(m_bank.group(1).replace(",", "")) if m_bank else None
-        bank_fy25 = float(m_bank.group(2).replace(",", "")) if m_bank else None
+        float(m_bank.group(2).replace(",", "")) if m_bank else None
 
         # Current Investments
         inv_matches = list(re.finditer(r'Investments\s+([0-9,]+)\s+([0-9,]+)', p_bs_text))
         if len(inv_matches) >= 2:
             m_cur_inv = inv_matches[1]
             cur_inv_fy26 = float(m_cur_inv.group(1).replace(",", ""))
-            cur_inv_fy25 = float(m_cur_inv.group(2).replace(",", ""))
+            float(m_cur_inv.group(2).replace(",", ""))
         else:
             m_cur_inv = None
             cur_inv_fy26 = None
-            cur_inv_fy25 = None
 
         # Total liquid assets (Cash + Bank balances + Current investments)
         if cce_fy26 is not None and bank_fy26 is not None and cur_inv_fy26 is not None:
@@ -1037,7 +1036,7 @@ class FilingExtractor:
         ni_fact = get_period_matched_fact("NetIncome", ["ProfitLoss", "ProfitLossAttributableToOwnersOfParent"], is_instant=False)
         ocf_fact = get_period_matched_fact("OperatingCashFlow", ["CashFlowsFromUsedInOperatingActivities"], is_instant=False)
         capex_fact = get_period_matched_fact("Capex", ["PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities", "PaymentsToAcquirePropertyPlantAndEquipment"], is_instant=False)
-        
+
         # Extract period-matched balance sheet instant metrics
         cash_fact = get_period_matched_fact("CashAndCashEquivalents", ["CashAndCashEquivalents"], is_instant=True)
         direct_borrowings_fact = get_period_matched_fact("TotalDebt", ["Borrowings", "BorrowingsNoncurrentAndCurrent"], is_instant=True)

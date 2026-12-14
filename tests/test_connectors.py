@@ -8,7 +8,6 @@ Comprehensive test suite for Meridian External AI Connectors:
 import os
 import json
 import pytest
-from typing import Dict, Any
 
 from connectors.mcp_server import (
     MCP_TOOLS,

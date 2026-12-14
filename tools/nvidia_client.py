@@ -696,11 +696,11 @@ class NvidiaNimClient:
 
             if is_diversified and (not detected_pct or float(detected_pct) <= 10.0):
                 return (
-                    f"### NVIDIA NIM Footnote Audit Analysis\n\n"
-                    f"- **Extraction Verdict**: Confirmed diversified customer base (<10% single customer threshold).\n"
-                    f"- **Regulatory Standard**: ASC 280 / IFRS 8.\n"
-                    f"- **Risk Classification**: LOW / DIVERSIFIED.\n"
-                    f"- **Synthesized Observation**: No individual customer accounts for 10% or more of consolidated revenues."
+                    "### NVIDIA NIM Footnote Audit Analysis\n\n"
+                    "- **Extraction Verdict**: Confirmed diversified customer base (<10% single customer threshold).\n"
+                    "- **Regulatory Standard**: ASC 280 / IFRS 8.\n"
+                    "- **Risk Classification**: LOW / DIVERSIFIED.\n"
+                    "- **Synthesized Observation**: No individual customer accounts for 10% or more of consolidated revenues."
                 )
             elif detected_pct and float(detected_pct) > 0:
                 return (
@@ -713,10 +713,10 @@ class NvidiaNimClient:
                 )
             else:
                 return (
-                    f"### NVIDIA NIM Footnote Audit Analysis\n\n"
-                    f"- **Extraction Verdict**: Qualitative footnote review executed.\n"
-                    f"- **Observation**: Unstructured notes evaluated against ASC 280 & ASC 842. "
-                    f"No anomalous counterparty exposures detected above reporting thresholds."
+                    "### NVIDIA NIM Footnote Audit Analysis\n\n"
+                    "- **Extraction Verdict**: Qualitative footnote review executed.\n"
+                    "- **Observation**: Unstructured notes evaluated against ASC 280 & ASC 842. "
+                    "No anomalous counterparty exposures detected above reporting thresholds."
                 )
 
         # 2. Adversarial Stress-Test / Skeptic Bear Case

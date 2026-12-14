@@ -13,9 +13,6 @@ Permanent pytest test for the 10 New Hold-Out Sentences:
 10. [UNVERIFIED: model memory] Apple designs its own processors. -> PASS WITH FLAGS (MODEL_MEMORY_TAGGED)
 """
 
-import os
-import json
-import pytest
 from tools.ledger import ProvenanceLedger
 from agents.verifier import ReportVerifier
 
@@ -61,7 +58,7 @@ def test_new_ten_holdout_sentences(tmp_path):
         source="tools.calc.metrics.fcf_yield",
         period="FY2025"
     )
-    l5 = ledger.record(
+    ledger.record(
         tool="filing.financials",
         ticker="TCS.NS",
         currency="INR",

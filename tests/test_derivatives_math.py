@@ -11,7 +11,6 @@ Tests all financial models across:
 
 import math
 import pytest
-import numpy as np
 
 from tools.calc.derivatives_math import (
     BlackScholesEngine,

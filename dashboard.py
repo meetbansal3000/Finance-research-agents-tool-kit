@@ -30,13 +30,10 @@ from tools.calc.dcf import dcf, reverse_dcf
 from tools.backtest import BacktestSandbox
 from tools.data_layer import DataLayer
 from tools.alerts import AlertMonitor
-from tools.calc.portfolio_opt import PortfolioQPOptimizer
 from tools.calc.supply_chain_opt import SupplyChainLogisticsOptimizer
 from tools.ticker_search import (
-    search_company_tickers,
     lookup_primary_ticker,
     load_saved_watchlist,
-    save_watchlist,
     add_to_watchlist,
     remove_from_watchlist,
     reset_watchlist,
@@ -53,7 +50,6 @@ from tools.tradingview import (
     render_tradingview_advanced_chart,
     render_tradingview_technical_analysis,
     render_tradingview_financials,
-    render_tradingview_company_profile,
     launch_tradingview_desktop,
     get_tradingview_web_url
 )
@@ -392,7 +388,7 @@ st.markdown("""
         background: #2997FF !important;
         box-shadow: 0 0 8px #2997FF !important;
     }
-    
+
     /* Zero double scrollbars */
     ::-webkit-scrollbar {
         display: none !important;
@@ -1379,7 +1375,7 @@ def get_agent_and_market_prediction(ticker: str):
     yielding structured predictions, risk evaluation, and actionable 'What To Do' guidance.
     """
     clean_sym = ticker.strip().upper()
-    
+
     # 1. Market consensus from yfinance
     market_data = {
         "current_price": 0.0,
@@ -1392,7 +1388,7 @@ def get_agent_and_market_prediction(ticker: str):
         "pe_forward": None,
         "currency": "USD"
     }
-    
+
     try:
         curr_p = 0.0
         try:
@@ -1420,26 +1416,26 @@ def get_agent_and_market_prediction(ticker: str):
 
         market_data["current_price"] = curr_p
         market_data["currency"] = (getattr(fi, "currency", None) if fi else None) or "USD"
-        
+
         info = {}
         try:
             info = t.info or {}
         except Exception:
             info = {}
-            
+
         t_mean = info.get("targetMeanPrice")
         t_high = info.get("targetHighPrice")
         t_low = info.get("targetLowPrice")
         rec = info.get("recommendationKey", "N/A")
         n_analysts = info.get("numberOfAnalystOpinions", 0)
-        
+
         market_data["target_mean"] = float(t_mean) if t_mean is not None else None
         market_data["target_high"] = float(t_high) if t_high is not None else None
         market_data["target_low"] = float(t_low) if t_low is not None else None
         market_data["consensus_recommendation"] = rec.replace("_", " ").upper() if isinstance(rec, str) else "N/A"
         market_data["analyst_count"] = int(n_analysts) if n_analysts else 0
         market_data["pe_forward"] = info.get("forwardPE")
-        
+
         if curr_p > 0 and t_mean is not None and t_mean > 0:
             market_data["implied_upside_pct"] = ((t_mean - curr_p) / curr_p) * 100.0
     except Exception:
@@ -1597,7 +1593,7 @@ st.sidebar.markdown(
 # INSTITUTIONAL STATSCARD & MACOS WINDOW CHROME COMPONENT HELPERS
 # Derived from React JSX specifications (media_1793211276027_741cac94.jpg, media_1793211276048_dd2e871f.jpg)
 # =============================================================================
-from tools.ui_components import render_stat_card, render_mac_window_header
+from tools.ui_components import render_stat_card
 
 
 if "pending_page" in st.session_state:
@@ -1743,9 +1739,9 @@ st.sidebar.markdown("**📥 Data Ingestion & Developer Code**")
 with st.sidebar.popover("💻 Get Data (RStudio / Python / CSV)", use_container_width=True):
     st.markdown("#### 📥 Ingest Data into RStudio or Python")
     st.caption("Access your audited research data, models, and screening universe programmatically in RStudio, Python, or as direct CSV downloads.")
-    
+
     dev_tab_r, dev_tab_py, dev_tab_dl, dev_tab_cli = st.tabs(["📊 R / RStudio", "🐍 Python SDK", "💾 Download CSV", "💻 CLI"])
-    
+
     with dev_tab_r:
         st.markdown("##### 📊 Integration for R & RStudio")
         st.markdown("**Option 1: Ingest Exported CSV directly in RStudio**")
@@ -3085,7 +3081,7 @@ elif "Market Terminal & Charts" in nav_choice:
                 )
                 components.html(chart_html, height=670, scrolling=False)
             else:
-                st.info(f"External TradingView stream paused. View instant OHLCV candlestick & SMAs in the first tab, or enable TradingView embeds on the left.")
+                st.info("External TradingView stream paused. View instant OHLCV candlestick & SMAs in the first tab, or enable TradingView embeds on the left.")
 
         with tv_tab3:
             st.caption(f"Technical consensus gauge across 26 technical indicators for **{tv_symbol}**.")
@@ -3419,7 +3415,7 @@ elif "Intrinsic Valuation" in nav_choice:
         verdict_color = "#F59E0B"
         verdict_bg = "rgba(245, 158, 11, 0.12)"
         verdict_badge = "🟡 FAIR VALUE EQUILIBRIUM"
-        verdict_desc = f"Market price closely tracks projected fundamental cash flows (within +/-10% of par value). Neutral risk/reward."
+        verdict_desc = "Market price closely tracks projected fundamental cash flows (within +/-10% of par value). Neutral risk/reward."
     elif upside_pct >= -25.0:
         verdict_color = "#F97316"
         verdict_bg = "rgba(249, 115, 22, 0.12)"
@@ -3429,7 +3425,7 @@ elif "Intrinsic Valuation" in nav_choice:
         verdict_color = "#EF4444"
         verdict_bg = "rgba(239, 68, 68, 0.12)"
         verdict_badge = "🔴 SEVERE OVERVALUATION ALERT"
-        verdict_desc = f"Market price implies aggressive growth expectations that exceed conservative fundamental cash flow trajectories."
+        verdict_desc = "Market price implies aggressive growth expectations that exceed conservative fundamental cash flow trajectories."
 
     st.markdown(f"""
     <div style="background: {verdict_bg}; border: 1px solid {verdict_color}; border-radius: var(--radius-sm); padding: 12px 18px; margin: 10px 0 20px 0; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;">
@@ -3596,8 +3592,8 @@ elif "Intrinsic Valuation" in nav_choice:
 
             st.markdown(f"""
             <div style="background: rgba(14, 18, 26, 0.7); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); padding: 12px 16px; font-size: 0.88rem; line-height: 1.5; color: var(--text-secondary); margin-top: 6px;">
-                <b>Candlestick Valuation Context:</b> Latest market close is <b>{currency_sym}{last_close:,.2f}</b>. 
-                Base DCF Fair Value sits at <b>{currency_sym}{fair_val:,.2f}</b> ({pct_to_fair:+.1f}% distance). 
+                <b>Candlestick Valuation Context:</b> Latest market close is <b>{currency_sym}{last_close:,.2f}</b>.
+                Base DCF Fair Value sits at <b>{currency_sym}{fair_val:,.2f}</b> ({pct_to_fair:+.1f}% distance).
                 The 20% Margin of Safety accumulation target is <b>{currency_sym}{mos_target:,.2f}</b> ({pct_to_mos:+.1f}% distance).
                 {"🟢 <b>Current price is trading inside the attractive Margin of Safety accumulation zone.</b>" if last_close <= fair_val and last_close >= mos_target else ("🟢 <b>Current price is trading at a deep discount below the 20% MoS entry threshold!</b>" if last_close < mos_target else "🔴 <b>Current price is trading at a premium above DCF fair value.</b>")}
             </div>
@@ -5061,7 +5057,7 @@ elif "Portfolio Construction Lab" in nav_choice:
     st.markdown(f"""
     <div style="background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.28); border-radius: 6px; padding: 10px 16px; margin: 10px 0 16px 0; display: flex; justify-content: space-between; align-items: center; font-size: 0.88rem;">
         <div>
-            <span style="color: #10B981; font-weight: 700;">🟢 LIVE FINANCIAL MARKET FEED ACTIVE</span> &nbsp;|&nbsp; 
+            <span style="color: #10B981; font-weight: 700;">🟢 LIVE FINANCIAL MARKET FEED ACTIVE</span> &nbsp;|&nbsp;
             <span style="color: var(--text-secondary);">Direct API connection to Yahoo Finance • Real-time quotes & live daily closes.</span>
         </div>
         <div style="color: var(--text-muted); font-size: 0.82rem; font-family: monospace;">
@@ -5155,7 +5151,7 @@ elif "Portfolio Construction Lab" in nav_choice:
         else:
             # Interactive Weights Sliders
             st.markdown("###### ⚖️ Asset Weight Allocations (%)")
-            
+
             # Fetch cached fast quotes for tickers (eliminates blocking loops on slider moves)
             live_quotes = get_cached_fast_quotes(tuple(parsed_tickers))
 
@@ -5293,7 +5289,7 @@ elif "Portfolio Construction Lab" in nav_choice:
         st.markdown("---")
 
         # Executive Live Performance Banner
-        st.markdown(f"#### 📊 Portfolio Valuation & Performance Overview")
+        st.markdown("#### 📊 Portfolio Valuation & Performance Overview")
         st.caption(f"Trading Window: **{start_date} → {end_date}** ({trading_days} trading days) • Benchmark: **S&P 500 (SPY)** • Initial Capital: **${sim_capital:,.2f}**")
 
         col_c1, col_c2, col_c3, col_c4 = st.columns(4)
@@ -5435,7 +5431,7 @@ elif "Portfolio Construction Lab" in nav_choice:
             with col_dep1:
                 st.markdown(f"""
                 <div style="background: rgba(14, 18, 26, 0.75); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); padding: 12px 16px; font-size: 0.88rem; color: var(--text-secondary);">
-                    <b>Execution Summary:</b> Total Capital Deployed: <b>${total_cash_deployed:,.2f}</b> ({(total_cash_deployed/sim_capital)*100:.1f}%) • 
+                    <b>Execution Summary:</b> Total Capital Deployed: <b>${total_cash_deployed:,.2f}</b> ({(total_cash_deployed/sim_capital)*100:.1f}%) •
                     Unallocated Cash Reserve: <b>${cash_reserve:,.2f}</b> ({(cash_reserve/sim_capital)*100:.1f}%)
                 </div>
                 """, unsafe_allow_html=True)
@@ -5903,7 +5899,7 @@ elif "Supply Chain & Logistics Risk" in nav_choice:
     st.markdown(f"""
     <div style="background: rgba(14, 18, 26, 0.7); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); padding: 14px 18px; font-size: 0.88rem; line-height: 1.6; color: var(--text-secondary);">
         <b>1. Margin Pass-Through & Contractual Protection:</b>
-        When researching retail, automotive, or industrial companies, check SEC Form 10-K (Item 7: MD&A) for <b>Fuel Surcharge Mechanisms</b>. 
+        When researching retail, automotive, or industrial companies, check SEC Form 10-K (Item 7: MD&A) for <b>Fuel Surcharge Mechanisms</b>.
         Companies with strong pricing power (e.g. FedEx, Apple) pass freight spikes to customers with minimal margin dilution. Low-pricing-power retailers (e.g. Target, Dollar Tree) must absorb cost increases, compressing quarterly EBITDA.<br><br>
         <b>2. DCF Terminal Margin Adjustments:</b>
         If crude oil or freight indices (e.g. Baltic Dry Index, Cass Freight Index) indicate persistent supply bottlenecks, adjust your DCF Operating Margins downward by <b>{margin_drag_bps:.0f} bps</b> to avoid overly optimistic terminal value estimates.<br><br>
@@ -6315,24 +6311,24 @@ elif "Investment Decision Journal" in nav_choice:
         col_jm2.metric("Active Open Positions", open_count)
 
         st.markdown("### 📚 Logged Decision History")
-        
+
         # Display selected summary columns in table
         show_cols = [c for c in ["decision_id", "date", "ticker", "action", "entry_price", "target_price", "stop_loss", "conviction", "status", "return_pct"] if c in df_journal.columns]
         st.dataframe(df_journal[show_cols], use_container_width=True, hide_index=True)
 
         st.markdown("### 🔍 Comparative Decision Inspector")
         st.caption("Select any logged decision to compare what the AI agents and market predicted against what you independently thought.")
-        
+
         dec_options = [f"{d['decision_id']} - {d['ticker']} ({d['action']} on {d['date']})" for d in decisions_list]
         selected_dec_str = st.selectbox("Select Decision to Inspect", dec_options)
         selected_id = selected_dec_str.split(" - ")[0]
-        
+
         target_dec = next((d for d in decisions_list if d["decision_id"] == selected_id), None)
         if target_dec:
             with st.container(border=True):
                 st.markdown(f"#### Inspection: `{target_dec['decision_id']}` — **{target_dec['ticker']}** ({target_dec['action']})")
                 st.caption(f"Status: **{target_dec['status']}** | Logged: `{target_dec['date']}` | Conviction: `{target_dec['conviction']}`")
-                
+
                 insp_c1, insp_c2 = st.columns(2)
                 with insp_c1:
                     st.markdown("##### 🤖 What the Agents & Market Said")

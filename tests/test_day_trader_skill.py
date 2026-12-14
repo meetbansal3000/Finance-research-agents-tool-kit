@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-import datetime
 from unittest.mock import MagicMock
 
 import numpy as np
 import pandas as pd
-import pytest
 
 from tools.alpaca_committee_investor import ALPACA_PAPER_URL, AlpacaCommitteeInvestor
 from tools.auto_portfolio_manager import AutoPilotConfig, AutoPortfolioManager

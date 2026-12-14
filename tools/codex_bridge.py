@@ -9,11 +9,10 @@ Enables bidirectional communication between Autonomous Agents and OpenAI Codex C
 
 import os
 import sys
-import json
 import subprocess
 import datetime
 import shutil
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional
 
 # Ensure project root is in sys.path
 PROJECT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -80,7 +79,7 @@ class CodexBridge:
                 shell=False
             )
             elapsed = (datetime.datetime.now() - start_time).total_seconds()
-            
+
             output = res.stdout.strip()
             error = res.stderr.strip()
             success = (res.returncode == 0)

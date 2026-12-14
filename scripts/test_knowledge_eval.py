@@ -51,10 +51,10 @@ def run_evaluation():
     ]
 
     for q in questions:
-        print(f"-----------------------------------------------------------------")
+        print("-----------------------------------------------------------------")
         print(f"❓ Question {q['num']} [{q['title']}]:")
         print(f"   \"{q['prompt']}\"")
-        print(f"-----------------------------------------------------------------")
+        print("-----------------------------------------------------------------")
         hits = kb.search(q["search_query"], ticker="AAPL", top_k=2)
         if not hits:
             print("   No matching passages found.\n")

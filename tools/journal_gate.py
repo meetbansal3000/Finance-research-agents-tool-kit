@@ -13,8 +13,12 @@ No paper order is permitted to execute without passing all four checks.
 
 import os
 import csv
+import math
+import logging
 import datetime
 from typing import Dict, Any, Optional, Tuple, Union
+
+logger = logging.getLogger(__name__)
 
 
 PROJECT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -76,29 +80,43 @@ class JournalGate:
 
         # 3. Position Sizing Rule Check
         cost = max(0.0, float(order_cost))
-        equity = float(total_equity)
         max_rule = float(max_position_size_pct) if max_position_size_pct is not None else cls.DEFAULT_MAX_POSITION_SIZE_PCT
 
-        if equity > 0:
-            size_pct = round(cost / equity, 4)
-            if size_pct > max_rule:
-                return (
-                    False,
-                    f"Journal Gate Refusal: Position size breach. Order cost of {currency_symbol}{cost:,.2f} {currency} "
-                    f"({size_pct * 100:.1f}%) exceeds maximum permitted size rule of {max_rule * 100:.1f}% "
-                    f"of total portfolio equity ({currency_symbol}{equity:,.2f} {currency}).",
-                    {
-                        "gate": "position_size_rule",
-                        "status": "REJECTED_JOURNAL_GATE",
-                        "reason": "POSITION_SIZE_BREACH",
-                        "order_cost": cost,
-                        "total_equity": equity,
-                        "position_size_pct": size_pct,
-                        "max_position_size_pct": max_rule
-                    }
-                )
-        else:
-            size_pct = 0.0
+        try:
+            equity = float(total_equity)
+        except (TypeError, ValueError):
+            equity = float("nan")
+
+        if total_equity is None or not math.isfinite(equity) or equity <= 0.0:
+            return (
+                False,
+                "Journal Gate Refusal: Invalid or non-positive total_equity; blocking trade fail-closed.",
+                {
+                    "gate": "position_size_rule",
+                    "status": "REJECTED_JOURNAL_GATE",
+                    "reason": "INVALID_OR_NON_POSITIVE_TOTAL_EQUITY",
+                    "order_cost": cost,
+                    "total_equity": total_equity,
+                }
+            )
+
+        size_pct = round(cost / equity, 4)
+        if size_pct > max_rule:
+            return (
+                False,
+                f"Journal Gate Refusal: Position size breach. Order cost of {currency_symbol}{cost:,.2f} {currency} "
+                f"({size_pct * 100:.1f}%) exceeds maximum permitted size rule of {max_rule * 100:.1f}% "
+                f"of total portfolio equity ({currency_symbol}{equity:,.2f} {currency}).",
+                {
+                    "gate": "position_size_rule",
+                    "status": "REJECTED_JOURNAL_GATE",
+                    "reason": "POSITION_SIZE_BREACH",
+                    "order_cost": cost,
+                    "total_equity": equity,
+                    "position_size_pct": size_pct,
+                    "max_position_size_pct": max_rule
+                }
+            )
 
         # 4. Review Date Check
         if not review_date:
@@ -173,7 +191,8 @@ class JournalGate:
         thesis: str,
         invalidation_condition: str,
         review_date: str,
-        journal_csv_path: str = JOURNAL_CSV_PATH
+        journal_csv_path: str = JOURNAL_CSV_PATH,
+        raise_on_error: bool = False,
     ) -> bool:
         """Append an audited trade record into journal/journal.csv."""
         try:
@@ -213,5 +232,8 @@ class JournalGate:
                     writer.writeheader()
                 writer.writerow(row)
             return True
-        except Exception:
+        except Exception as exc:
+            logger.exception("Failed to append journal record to %s: %s", journal_csv_path, exc)
+            if raise_on_error:
+                raise
             return False

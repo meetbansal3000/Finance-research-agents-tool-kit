@@ -12,8 +12,6 @@ Verifies:
 8. Clear sample size warning when fewer than 30 trades are logged.
 """
 
-import pytest
-import numpy as np
 import tempfile
 import os
 from tools.trading_analytics import TradingAnalytics

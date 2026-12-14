@@ -26,7 +26,6 @@ from data.quant_compute import FundamentalSnapshot, compute_fundamental_snapshot
 from data.sentiment_ingest import (
     DEFAULT_DB_PATH,
     IngestionBundle,
-    SocialPost,
     SourceStatus,
     get_sentiment_history,
     ingest_ticker_sentiment,

@@ -37,7 +37,7 @@ class PortfolioQPOptimizer:
         """
         if cov_matrix.ndim != 2 or cov_matrix.shape[0] != cov_matrix.shape[1]:
             raise ValueError(f"Covariance matrix must be square 2D, got shape {cov_matrix.shape}")
-        
+
         # Symmetrize to eliminate machine precision asymmetries
         sym_cov = 0.5 * (cov_matrix + cov_matrix.T)
         eigenvalues = np.linalg.eigvalsh(sym_cov)
@@ -85,7 +85,7 @@ class PortfolioQPOptimizer:
 
         var = float(w.T @ cov_matrix @ w)
         vol = float(np.sqrt(max(var, 0.0)))
-        
+
         exp_ret = float(expected_returns @ w) if expected_returns is not None else 0.0
         sharpe = (exp_ret - self.risk_free_rate) / vol if vol > 1e-6 else 0.0
 
@@ -210,10 +210,10 @@ class PortfolioQPOptimizer:
         """
         n = len(weights)
         w = np.copy(weights)
-        
+
         # Clip negatives (long-only) and concentration caps
         w = np.clip(w, 0.0, max_weight)
-        
+
         for _ in range(20):
             total = np.sum(w)
             if abs(total - 1.0) < 1e-7:

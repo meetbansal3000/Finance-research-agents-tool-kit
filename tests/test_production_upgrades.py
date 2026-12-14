@@ -9,7 +9,6 @@ tests/test_production_upgrades.py - Comprehensive Verification for Production Up
 
 import os
 import sys
-import pytest
 import datetime
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -101,7 +100,7 @@ def test_token_bucket_rate_limiter_and_quota():
     """Verify rate limiter wait interval and Alpha Vantage 25 daily call quota tracking."""
     cache_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "library", "cache")
     limiter = TokenBucketRateLimiter(cache_dir=cache_dir)
-    
+
     # Test min interval pacing
     t0 = datetime.datetime.now()
     limiter.wait_if_needed("yfinance")

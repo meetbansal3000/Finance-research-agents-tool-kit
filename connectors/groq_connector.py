@@ -91,7 +91,7 @@ def run_groq_agent(
     if not groq_key:
         if verbose:
             print("[Groq Connector] Note: GROQ_API_KEY not set. Running in offline tool-dispatch mode.")
-        
+
         # Offline intelligent parsing: check if prompt mentions symbols or common actions
         simulated_tools_called = []
         lower_p = prompt.lower()
@@ -104,7 +104,7 @@ def run_groq_agent(
                 target = "NVDA"
             elif "tesla" in lower_p or "tsla" in lower_p:
                 target = "TSLA"
-            
+
             res_resolve = execute_tool_call("resolve_ticker", {"query": target})
             simulated_tools_called.append({"tool": "resolve_ticker", "args": {"query": target}, "output": res_resolve})
 

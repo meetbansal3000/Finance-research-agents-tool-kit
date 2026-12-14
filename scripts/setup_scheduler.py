@@ -108,8 +108,8 @@ def main():
                 print(f"Warning: {res.stderr}")
         else:
             print("\nTo install automatically, run:")
-            print(f"  .\\.venv\\Scripts\\python.exe scripts\\setup_scheduler.py --install")
-            print(f"Or execute directly:")
+            print("  .\\.venv\\Scripts\\python.exe scripts\\setup_scheduler.py --install")
+            print("Or execute directly:")
             print(f"  powershell.exe -ExecutionPolicy Bypass -File {ps1_file}")
     else:
         cron_file = generate_cron_snippet()

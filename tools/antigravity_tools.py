@@ -19,7 +19,7 @@ def get_stock_quote(symbol: str) -> dict:
         fast_info = ticker.fast_info
         current_price = fast_info.get("last_price") or info.get("currentPrice") or info.get("regularMarketPrice")
         previous_close = fast_info.get("previous_close") or info.get("previousClose")
-        
+
         change = round(current_price - previous_close, 2) if (current_price and previous_close) else None
         change_pct = round((change / previous_close) * 100, 2) if (change and previous_close) else None
 

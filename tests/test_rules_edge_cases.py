@@ -7,9 +7,6 @@ Unit tests for Verifier rules and edge cases:
 - Status logic: PASS, PASS WITH FLAGS, PASS WITH FLAGS (NOT RE-FETCHED), FAIL
 """
 
-import os
-import json
-import pytest
 from tools.ledger import ProvenanceLedger
 from agents.verifier import ReportVerifier
 
@@ -26,7 +23,7 @@ def test_currency_mismatch_detection(tmp_path):
         source="NSE Quote",
         period="FY2025"
     )
-    
+
     report_file = tmp_path / "currency_mismatch.md"
     ledger_file = tmp_path / "currency_mismatch.provenance.json"
     ledger.save_sidecar(str(ledger_file))
@@ -55,7 +52,7 @@ def test_headings_and_html_comments_enforcement(tmp_path):
         source="SEC 10-K",
         period="FY2025"
     )
-    
+
     report_file = tmp_path / "headings_comments.md"
     ledger_file = tmp_path / "headings_comments.provenance.json"
     ledger.save_sidecar(str(ledger_file))

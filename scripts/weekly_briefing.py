@@ -6,7 +6,6 @@ Saves output to reports/weekly_briefing_<YYYYMMDD>.md.
 
 import os
 import sys
-import datetime
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -23,7 +22,7 @@ def main():
     generator = WeeklyBriefingGenerator()
     report_file = generator.generate_briefing()
 
-    print(f"\n✅ Weekly Briefing generated successfully!")
+    print("\n✅ Weekly Briefing generated successfully!")
     print(f"📄 Output saved to: {report_file}")
     if os.path.exists(report_file):
         with open(report_file, "r", encoding="utf-8") as f:

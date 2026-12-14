@@ -14,7 +14,7 @@ from typing import List, Optional
 from fpdf import FPDF
 
 from agents.conviction_pipeline import ConvictionReport
-from agents.watchlist_screener import WatchlistBatchResult, WatchlistRow
+from agents.watchlist_screener import WatchlistBatchResult
 from reports.memo_builder import _fmt_num, _pdf_safe
 
 

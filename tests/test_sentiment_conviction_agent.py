@@ -1,20 +1,11 @@
 from __future__ import annotations
 
 import datetime
-import json
-from pathlib import Path
 from unittest.mock import patch
 
-import pandas as pd
-import pytest
 
 from agents.conviction_pipeline import (
-    CatalystExtractionResult,
-    CatalystItem,
     ConvictionReport,
-    InvestmentVerdict,
-    RedTeamDebate,
-    SideCase,
     run_conviction_pipeline,
     score_dual_lens_sentiment,
     score_financial_text,

@@ -3,7 +3,6 @@ tests/test_multi_asset_data.py - Unit and Integration Tests for MultiAssetDataEn
 """
 
 import pytest
-import datetime
 from tools.multi_asset_data import MultiAssetDataEngine, ASSET_SPECIFICATIONS
 
 

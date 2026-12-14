@@ -22,14 +22,14 @@ def build_catalog():
     green_fill = PatternFill(start_color="274E13", end_color="274E13", fill_type="solid")
     purple_fill = PatternFill(start_color="4A235A", end_color="4A235A", fill_type="solid")
     gray_fill = PatternFill(start_color="F2F2F2", end_color="F2F2F2", fill_type="solid")
-    accent_fill = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
-    
+    PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
+
     header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
     title_font = Font(name="Calibri", size=16, bold=True, color="1F497D")
     sub_title_font = Font(name="Calibri", size=11, italic=True, color="595959")
     bold_font = Font(name="Calibri", size=11, bold=True)
     regular_font = Font(name="Calibri", size=10)
-    
+
     thin_border = Border(
         left=Side(style='thin', color='D9D9D9'),
         right=Side(style='thin', color='D9D9D9'),
@@ -42,7 +42,7 @@ def build_catalog():
     # =========================================================================
     ws_summary = wb.create_sheet(title="Executive Summary")
     ws_summary.views.sheetView[0].showGridLines = True
-    
+
     ws_summary["B2"] = "Finance Research Agents & Skills Master Catalog"
     ws_summary["B2"].font = title_font
     ws_summary["B3"] = "Enterprise Multi-Agent Ecosystem, NVIDIA Acceleration, RStudio & Codex Integration"
@@ -89,7 +89,7 @@ def build_catalog():
         "Trigger Condition / Mechanism", "Access Path / Command", "Inputs / Dependencies",
         "Output / Deliverable", "Audit / Provenance Integration"
     ]
-    
+
     ws_agents.row_dimensions[1].height = 28
     for col_idx, h in enumerate(agent_headers, start=1):
         cell = ws_agents.cell(row=1, column=col_idx, value=h)
@@ -247,7 +247,7 @@ def build_catalog():
         "Skill Name", "Type / Namespace", "Category", "Core Domain & Capabilities",
         "Trigger Conditions & Keywords", "File System Location", "Integration with Agents"
     ]
-    
+
     ws_skills.row_dimensions[1].height = 28
     for col_idx, h in enumerate(skill_headers, start=1):
         cell = ws_skills.cell(row=1, column=col_idx, value=h)
@@ -618,7 +618,7 @@ def build_catalog():
                 val = str(cell.value or "")
                 # Handle multi-line strings
                 lines = val.split("\n")
-                line_max = max(len(l) for l in lines) if lines else 0
+                line_max = max(len(line) for line in lines) if lines else 0
                 if line_max > max_len:
                     max_len = line_max
             ws.column_dimensions[col_letter].width = min(max(max_len + 3, 14), 52)

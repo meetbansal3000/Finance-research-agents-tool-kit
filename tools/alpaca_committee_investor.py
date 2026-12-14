@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import re
 from dataclasses import asdict, dataclass, field
@@ -31,11 +32,18 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from agents.cross_asset_risk_officer import CrossAssetRiskOfficer
-from tools.broker_client import AlpacaBrokerClient
+from data.storage import StorageWriteError, get_storage, get_tenant_id
+from tools.broker_client import (
+    AlpacaBrokerClient,
+    generate_client_order_id,
+    is_kill_switch_active,
+)
 from tools.calc.portfolio_opt import PortfolioQPOptimizer
 from tools.day_trader_skill import DayTraderSkillBridge
 from tools.gs_quant_bridge import GsQuantBridge
 from tools.ledger import ProvenanceLedger
+
+logger = logging.getLogger(__name__)
 
 PROJECT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DEFAULT_REPORTS_DIR = os.path.join(PROJECT_DIR, "reports")
@@ -521,6 +529,13 @@ class AlpacaCommitteeInvestor:
         Execute the full 6-gate institutional committee workflow and Alpaca Paper rebalance.
         """
         report = CommitteeExecutionReport()
+        killed, kill_reason = is_kill_switch_active()
+        if killed:
+            logger.critical("Committee rebalance aborted by global kill switch: %s", kill_reason)
+            report.status = "BLOCKED_BY_KILL_SWITCH"
+            report.error = kill_reason
+            return report
+
         dossier_overrides = dossier_overrides or {}
         screener_rows = screener_rows or {}
         expected_returns_map = expected_returns_map or {}
@@ -698,37 +713,49 @@ class AlpacaCommitteeInvestor:
             dts_status = "SKIPPED"
             rr_val = round((tp_px - px) / max(0.01, px - sl_px), 2)
             max_loss_val = round(shares * max(0.01, px - sl_px), 2)
-            if self.enforce_day_trader_skill and self.day_trader_bridge.is_available():
-                dts_res = self.day_trader_bridge.plan_and_size_trade(
-                    symbol=sym,
-                    entry_price=px,
-                    stop_loss_price=sl_px,
-                    take_profit_price=tp_px,
-                    equity_usd=self.budget_usd,
-                    cash_usd=self.budget_usd,
-                    side="BUY",
-                    max_risk_per_trade_pct=self.day_trader_max_risk_per_trade_pct,
-                    max_position_pct=max(35.0, self.max_weight * 100.0 + 5.0),
-                    cash_buffer_pct=max(5.0, self.cash_reserve_pct * 100.0 * 0.25),
-                    min_reward_risk=self.day_trader_min_rr,
-                    enforce_entry_window=False,
-                )
-                dts_checks[sym] = {
-                    "status": dts_res.get("status"),
-                    "passed": dts_res.get("passed"),
-                    "reasons": dts_res.get("reasons", []),
-                    "recommended_shares": dts_res.get("recommended_shares", 0),
-                    "reward_risk_ratio": dts_res.get("reward_risk_ratio", rr_val),
-                }
-                if not dts_res.get("passed"):
-                    report.rejected_tickers[sym] = f"DayTraderSkill BLOCK: {'; '.join(dts_res.get('reasons') or ['Risk limit'])}"
+            if self.enforce_day_trader_skill:
+                if self.day_trader_bridge.is_available():
+                    dts_res = self.day_trader_bridge.plan_and_size_trade(
+                        symbol=sym,
+                        entry_price=px,
+                        stop_loss_price=sl_px,
+                        take_profit_price=tp_px,
+                        equity_usd=self.budget_usd,
+                        cash_usd=self.budget_usd,
+                        side="BUY",
+                        max_risk_per_trade_pct=self.day_trader_max_risk_per_trade_pct,
+                        max_position_pct=max(35.0, self.max_weight * 100.0 + 5.0),
+                        cash_buffer_pct=max(5.0, self.cash_reserve_pct * 100.0 * 0.25),
+                        min_reward_risk=self.day_trader_min_rr,
+                        enforce_entry_window=False,
+                    )
+                    dts_checks[sym] = {
+                        "status": dts_res.get("status"),
+                        "passed": dts_res.get("passed"),
+                        "reasons": dts_res.get("reasons", []),
+                        "recommended_shares": dts_res.get("recommended_shares", 0),
+                        "reward_risk_ratio": dts_res.get("reward_risk_ratio", rr_val),
+                    }
+                    if not dts_res.get("passed"):
+                        report.rejected_tickers[sym] = f"DayTraderSkill BLOCK: {'; '.join(dts_res.get('reasons') or ['Risk limit'])}"
+                        continue
+                    rec_sh = int(dts_res.get("recommended_shares") or 0)
+                    if rec_sh >= 1:
+                        shares = min(shares, rec_sh)
+                    dts_status = str(dts_res.get("status") or "PASS")
+                    rr_val = float(dts_res.get("reward_risk_ratio") or rr_val)
+                    max_loss_val = round(shares * max(0.01, px - sl_px), 2)
+                elif not dry_run or not self.broker.is_paper:
+                    msg_block = "DayTraderSkill BLOCK: day_trader_bridge unavailable in live execution mode"
+                    dts_checks[sym] = {
+                        "status": "BLOCKED",
+                        "passed": False,
+                        "reasons": [msg_block],
+                        "recommended_shares": 0,
+                        "reward_risk_ratio": rr_val,
+                    }
+                    report.rejected_tickers[sym] = msg_block
                     continue
-                rec_sh = int(dts_res.get("recommended_shares") or 0)
-                if rec_sh >= 1:
-                    shares = min(shares, rec_sh)
-                dts_status = str(dts_res.get("status") or "PASS")
-                rr_val = float(dts_res.get("reward_risk_ratio") or rr_val)
-                max_loss_val = round(shares * max(0.01, px - sl_px), 2)
 
             plans.append(
                 CommitteeOrderPlan(
@@ -758,7 +785,19 @@ class AlpacaCommitteeInvestor:
         # Gate 6: Submit bracket orders on Alpaca Paper
         if not dry_run:
             report.account = self.broker.get_account()
+            mode_str = "paper" if self.broker.is_paper else "live"
+            tenant = get_tenant_id()
             for plan in plans:
+                cid = generate_client_order_id(
+                    tenant_id=tenant,
+                    mode=mode_str,
+                    strategy_name="AlpacaCommitteeInvestor",
+                    ticker=plan.ticker,
+                    side="BUY",
+                    qty=plan.shares,
+                    run_id=self.ledger.run_id,
+                )
+                rationale = f"Committee-gated bracket order (RR={plan.reward_risk_ratio})"
                 ok, msg, resp = self.broker.submit_order(
                     symbol=plan.ticker,
                     quantity=plan.shares,
@@ -769,11 +808,50 @@ class AlpacaCommitteeInvestor:
                     order_class="bracket",
                     take_profit_price=plan.take_profit_price,
                     stop_loss_price=plan.stop_loss_price,
+                    client_order_id=cid,
+                    strategy_name="AlpacaCommitteeInvestor",
+                    rationale=rationale,
                 )
+                resp = resp if isinstance(resp, dict) else {}
                 lid = resp.get("provenance_ledger_id")
                 if lid:
                     report.ledger_ids.append(lid)
-                report.submitted_orders.append({
+                ledger_persisted = resp.get("ledger_persisted")
+                ledger_warning = resp.get("ledger_warning")
+                if ok and "ledger_persisted" not in resp:
+                    try:
+                        get_storage().record_trade(
+                            {
+                                "client_order_id": resp.get("client_order_id") or cid,
+                                "mode": mode_str,
+                                "ticker": plan.ticker,
+                                "side": "BUY",
+                                "quantity": plan.shares,
+                                "entry_price": plan.spot_price,
+                                "stop_loss": plan.stop_loss_price,
+                                "take_profit": plan.take_profit_price,
+                                "status": str(resp.get("status") or "SUBMITTED"),
+                                "strategy_name": "AlpacaCommitteeInvestor",
+                                "rationale": rationale,
+                                "metadata": {
+                                    "order_id": resp.get("id") or resp.get("order_id"),
+                                    "provenance_ledger_id": lid,
+                                },
+                            }
+                        )
+                        ledger_persisted = True
+                    except StorageWriteError as exc:
+                        logger.error(
+                            "Failed to persist committee order %s (%s) to trade_ledger: %s",
+                            cid,
+                            plan.ticker,
+                            exc,
+                            exc_info=True,
+                        )
+                        ledger_persisted = False
+                        ledger_warning = str(exc)
+
+                order_entry = {
                     "symbol": plan.ticker,
                     "shares": plan.shares,
                     "spot_price": plan.spot_price,
@@ -782,9 +860,14 @@ class AlpacaCommitteeInvestor:
                     "ok": ok,
                     "message": msg,
                     "order_id": resp.get("id") or resp.get("order_id"),
+                    "client_order_id": resp.get("client_order_id") or cid,
                     "status": resp.get("status"),
                     "ledger_id": lid,
-                })
+                    "ledger_persisted": ledger_persisted,
+                }
+                if ledger_warning:
+                    order_entry["ledger_warning"] = ledger_warning
+                report.submitted_orders.append(order_entry)
             report.status = "EXECUTED"
         else:
             report.status = "DRY_RUN_READY"

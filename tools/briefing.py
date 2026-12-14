@@ -17,7 +17,6 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 import yfinance as yf
 from tools.data_layer import DataLayer
-from tools.sec_cik import is_us_company, resolve_company_name
 
 WATCHLIST_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "watchlist.txt")
 REPORTS_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "reports")
@@ -68,7 +67,7 @@ class WeeklyBriefingGenerator:
             t = yf.Ticker(ticker)
             hist = t.history(period="1y")
             close_series = hist["Close"].dropna() if ("Close" in hist and not hist.empty) else None
-            
+
             if close_series is None or len(close_series) < 5:
                 q = self.data_layer.get_quote(ticker)
                 p = float(q.get("price") or 0.0)
@@ -160,8 +159,8 @@ class WeeklyBriefingGenerator:
         macro = self.get_macro_overview()
 
         lines = [
-            f"# Weekly Watchlist Research Briefing",
-            f"**Workflow:** Research Playbook v2 (Workflow 10)  ",
+            "# Weekly Watchlist Research Briefing",
+            "**Workflow:** Research Playbook v2 (Workflow 10)  ",
             f"**Briefing Date:** {date_str}  ",
             f"**Coverage Universe:** {len(self.watchlist_items)} Watchlist Securities  ",
             "",
@@ -183,7 +182,6 @@ class WeeklyBriefingGenerator:
             "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |"
         ]
 
-        table_rows = []
         detailed_sections = []
 
         for item in self.watchlist_items:

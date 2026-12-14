@@ -9,7 +9,7 @@ Specialized quantitative desk agent for continuous digital asset derivatives:
 """
 
 import datetime
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, Optional
 from tools.ledger import ProvenanceLedger
 from tools.calc.derivatives_math import CryptoDerivativesEngine
 

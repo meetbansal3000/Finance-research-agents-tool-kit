@@ -8,7 +8,6 @@ Tests:
 5. Free-tier rate limits and regional market coverage reporting.
 """
 
-import time
 import pytest
 from tools.data_layer import DataLayer, DiskCache
 from tools.ledger import ProvenanceLedger
@@ -22,7 +21,7 @@ def data_layer(tmp_path):
 def test_disk_cache_basic(tmp_path):
     cache = DiskCache(cache_dir=str(tmp_path / "test_cache"))
     cache.set("test_key", {"val": 42.0}, ttl_seconds=10)
-    
+
     cached = cache.get("test_key")
     assert cached is not None
     assert cached["val"] == 42.0
@@ -36,7 +35,7 @@ def test_disk_cache_basic(tmp_path):
 
 def test_data_layer_live_quote_and_caching(data_layer):
     ledger = ProvenanceLedger(run_id="test_data_layer_run")
-    
+
     # 1. First fetch: live
     res1 = data_layer.get_quote("AAPL", ledger=ledger)
     assert res1["price"] > 0

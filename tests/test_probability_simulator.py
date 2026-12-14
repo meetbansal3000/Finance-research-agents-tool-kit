@@ -12,7 +12,6 @@ Unit and integration tests for Econometric Probability Simulator:
 
 import math
 import pytest
-import numpy as np
 
 from tools.calc.probability_simulator import (
     EconometricProbabilitySimulator,

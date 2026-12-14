@@ -2,7 +2,6 @@
 tests/test_tradingview.py - Unit tests for TradingView integration
 """
 
-import pytest
 from tools.tradingview import (
     format_tradingview_symbol,
     render_tradingview_advanced_chart,

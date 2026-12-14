@@ -16,18 +16,130 @@ Provides unified execution and market routing across:
 import os
 import sys
 import json
-import time
 import math
+import uuid
+import hashlib
+import logging
 import datetime
 import urllib.request
 import urllib.error
-from typing import Dict, Any, List, Optional, Tuple, Union
+from typing import Dict, Any, List, Optional, Sequence, Tuple, Union
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+from data.storage import StorageWriteError, get_storage, get_tenant_id
 from tools.ledger import ProvenanceLedger
 
+logger = logging.getLogger(__name__)
+PROJECT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DEFAULT_LEDGER = ProvenanceLedger(run_id="broker_router")
+
+_TRUTHY_VALUES = {"1", "true", "yes", "on"}
+
+
+class TradingKillSwitchError(RuntimeError):
+    """Raised when the global trading kill switch is active and blocks order execution."""
+
+
+def is_kill_switch_active(
+    sentinel_paths: Optional[Sequence[str]] = None,
+) -> Tuple[bool, str]:
+    """
+    Check whether the global trading kill switch is active.
+
+    Trips if:
+    1. Environment variable TRADING_KILL_SWITCH is truthy (1, true, yes, on), OR
+    2. Any kill switch sentinel file exists on disk (default: alerts/KILL_SWITCH, journal/KILL_SWITCH).
+    """
+    env_val = os.getenv("TRADING_KILL_SWITCH", "").strip().lower()
+    if env_val in _TRUTHY_VALUES:
+        return True, f"TRADING_KILL_SWITCH environment variable is active ({env_val!r})"
+
+    if sentinel_paths is None:
+        candidates = [
+            os.path.join(PROJECT_DIR, "alerts", "KILL_SWITCH"),
+            os.path.join(PROJECT_DIR, "journal", "KILL_SWITCH"),
+            os.path.join(os.getcwd(), "alerts", "KILL_SWITCH"),
+            os.path.join(os.getcwd(), "journal", "KILL_SWITCH"),
+        ]
+        paths_to_check: List[str] = []
+        seen = set()
+        for p in candidates:
+            norm = os.path.abspath(p)
+            if norm not in seen:
+                seen.add(norm)
+                paths_to_check.append(p)
+    else:
+        paths_to_check = list(sentinel_paths)
+
+    for path in paths_to_check:
+        if path and os.path.exists(path):
+            return True, f"Kill switch sentinel file exists: {path}"
+
+    return False, ""
+
+
+def validate_trading_mode_guard(
+    is_paper: bool,
+    base_url: str,
+    allow_live: bool = False,
+) -> None:
+    """
+    Enforce strict paper-by-default trading mode guard.
+
+    Permits live mode / live URLs ONLY when ALL THREE are explicitly true:
+    - allow_live=True
+    - TRADING_MODE=live
+    - LIVE_TRADING_ENABLED=true
+    """
+    normalized = (base_url or "").strip().lower()
+    is_live_url = (
+        ("api.alpaca.markets" in normalized and "paper-api.alpaca.markets" not in normalized)
+        or ("live" in normalized and "paper" not in normalized)
+    )
+
+    live_opt_in = (
+        bool(allow_live)
+        and os.getenv("TRADING_MODE", "paper").strip().lower() == "live"
+        and os.getenv("LIVE_TRADING_ENABLED", "false").strip().lower() == "true"
+    )
+
+    if not is_paper and not live_opt_in:
+        raise ValueError(
+            "Live trading is strictly prohibited unless allow_live=True, "
+            "TRADING_MODE=live, and LIVE_TRADING_ENABLED=true."
+        )
+
+    if is_live_url and (is_paper or not live_opt_in):
+        raise ValueError(
+            f"Live trading URL '{base_url}' is refused unless allow_live=True, "
+            "is_paper=False, TRADING_MODE=live, and LIVE_TRADING_ENABLED=true."
+        )
+
+
+def generate_client_order_id(
+    tenant_id: str,
+    mode: str,
+    strategy_name: str,
+    ticker: str,
+    side: str,
+    qty: float,
+    run_id: Optional[str] = None,
+) -> str:
+    """
+    Generate a deterministic, collision-resistant Alpaca client_order_id (<= 48 chars).
+    """
+    canonical = "|".join([
+        str(tenant_id or "default").strip(),
+        str(mode or "paper").strip().lower(),
+        str(strategy_name or "default").strip(),
+        str(ticker or "").strip().upper(),
+        str(side or "").strip().upper(),
+        f"{abs(float(qty)):.8f}",
+        str(run_id or "").strip(),
+    ])
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return f"fg-{digest[:45]}"
 
 
 # =============================================================================
@@ -194,31 +306,32 @@ class AlpacaBrokerClient(BaseBrokerClient):
         secret_key: Optional[str] = None,
         is_paper: bool = True,
         base_url: Optional[str] = None,
-        ledger: Optional[ProvenanceLedger] = None
+        ledger: Optional[ProvenanceLedger] = None,
+        allow_live: bool = False,
     ):
-        if not is_paper:
-            raise ValueError("Live trading is strictly prohibited. AlpacaBrokerClient only permits paper trading (is_paper=True).")
+        self.allow_live = bool(allow_live)
+        self.is_paper = bool(is_paper)
 
         self.api_key = api_key if api_key is not None else os.getenv("APCA_API_KEY_ID", "")
         self.secret_key = secret_key if secret_key is not None else os.getenv("APCA_API_SECRET_KEY", "")
-        self.is_paper = True
 
         raw_base = (base_url or os.getenv("APCA_API_BASE_URL", "")).strip().rstrip("/")
         if raw_base.lower().endswith("/v2"):
             raw_base = raw_base[:-3]
-        target_url = raw_base if raw_base else self.PAPER_URL
-        self._validate_not_live_url(target_url)
+        default_url = self.PAPER_URL if self.is_paper else self.LIVE_URL
+        target_url = raw_base if raw_base else default_url
+        validate_trading_mode_guard(
+            is_paper=self.is_paper,
+            base_url=target_url,
+            allow_live=self.allow_live,
+        )
         self._base_url = target_url
         self.ledger = ledger or DEFAULT_LEDGER
 
     @classmethod
     def _validate_not_live_url(cls, url: str) -> None:
         """Refuse any attempt to use a live trading URL."""
-        normalized = (url or "").strip().lower()
-        if "api.alpaca.markets" in normalized and "paper-api.alpaca.markets" not in normalized:
-            raise ValueError(f"Live trading URL '{url}' is refused. Only paper trading sandbox endpoints are permitted.")
-        if "live" in normalized and "paper" not in normalized:
-            raise ValueError(f"Live trading URL '{url}' is refused. Only paper trading sandbox endpoints are permitted.")
+        validate_trading_mode_guard(is_paper=True, base_url=url, allow_live=False)
 
     @property
     def base_url(self) -> str:
@@ -229,7 +342,11 @@ class AlpacaBrokerClient(BaseBrokerClient):
         clean = (url or "").strip().rstrip("/")
         if clean.lower().endswith("/v2"):
             clean = clean[:-3]
-        self._validate_not_live_url(clean)
+        validate_trading_mode_guard(
+            is_paper=self.is_paper,
+            base_url=clean,
+            allow_live=self.allow_live,
+        )
         self._base_url = clean
 
     @property
@@ -311,8 +428,63 @@ class AlpacaBrokerClient(BaseBrokerClient):
                         "current_price": float(p.get("current_price", 0.0))
                     })
                 return positions
-        except Exception:
+        except Exception as exc:
+            logger.warning("Failed to fetch Alpaca positions: %s", exc)
             return []
+
+    def _persist_trade_to_ledger(
+        self,
+        rec: Dict[str, Any],
+        client_order_id: str,
+        sym: str,
+        side: str,
+        qty: float,
+        entry_price: Optional[float],
+        stop_loss_price: Optional[float],
+        take_profit_price: Optional[float],
+        status: str,
+        strategy_name: Optional[str],
+        rationale: Optional[str],
+        strict_ledger: bool,
+    ) -> None:
+        """Persist submitted trade to unified trade_ledger without silently swallowing StorageWriteError."""
+        mode = "paper" if self.is_paper else "live"
+        try:
+            get_storage().record_trade(
+                {
+                    "client_order_id": client_order_id,
+                    "mode": mode,
+                    "ticker": sym,
+                    "side": side.upper(),
+                    "quantity": qty,
+                    "entry_price": entry_price,
+                    "stop_loss": stop_loss_price,
+                    "take_profit": take_profit_price,
+                    "status": status,
+                    "strategy_name": strategy_name or "AlpacaBrokerClient",
+                    "rationale": rationale or f"Alpaca {mode} order {side.upper()} {qty} {sym}",
+                    "metadata": {
+                        "order_id": rec.get("order_id") or rec.get("id"),
+                        "broker": rec.get("broker", "Alpaca Markets"),
+                        "provenance_ledger_id": rec.get("provenance_ledger_id"),
+                    },
+                }
+            )
+            rec["ledger_persisted"] = True
+        except StorageWriteError as exc:
+            logger.error(
+                "Failed to persist trade %s (%s %s %s) to trade_ledger: %s",
+                client_order_id,
+                side.upper(),
+                qty,
+                sym,
+                exc,
+                exc_info=True,
+            )
+            rec["ledger_persisted"] = False
+            rec["ledger_warning"] = str(exc)
+            if strict_ledger:
+                raise
 
     def submit_order(
         self,
@@ -328,13 +500,35 @@ class AlpacaBrokerClient(BaseBrokerClient):
         stop_loss_price: Optional[float] = None,
         stop_price: Optional[float] = None,
         trail_percent: Optional[float] = None,
+        client_order_id: Optional[str] = None,
+        strategy_name: Optional[str] = None,
+        rationale: Optional[str] = None,
+        strict_ledger: bool = False,
     ) -> Tuple[bool, str, Dict[str, Any]]:
         """Submit an order to Alpaca Markets (supports market, limit, trailing_stop, and bracket orders)."""
+        killed, kill_reason = is_kill_switch_active()
+        if killed:
+            logger.critical("Order blocked by global kill switch: %s", kill_reason)
+            raise TradingKillSwitchError(kill_reason)
+
         sym = (symbol or "").strip().upper()
         clean_side = side.lower()
         qty = abs(float(quantity))
         o_type = order_type.lower()
         tif = time_in_force.lower()
+        mode_str = "paper" if self.is_paper else "live"
+        resolved_client_order_id = (
+            str(client_order_id).strip()[:48]
+            if client_order_id and str(client_order_id).strip()
+            else generate_client_order_id(
+                tenant_id=get_tenant_id(),
+                mode=mode_str,
+                strategy_name=strategy_name or "alpaca_broker_client",
+                ticker=sym,
+                side=clean_side,
+                qty=qty,
+            )
+        )
 
         timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
@@ -347,9 +541,10 @@ class AlpacaBrokerClient(BaseBrokerClient):
                 quantity=qty,
                 price=ref_px
             )
-            sim_order_id = f"sim_apca_{int(time.time() * 100)}"
+            sim_order_id = f"sim-{uuid.uuid4().hex[:16]}"
             rec = {
                 "order_id": sim_order_id,
+                "client_order_id": resolved_client_order_id,
                 "broker": "Alpaca Markets (Simulation Sandbox)",
                 "symbol": sym,
                 "quantity": qty,
@@ -365,13 +560,27 @@ class AlpacaBrokerClient(BaseBrokerClient):
             }
             ledger_id = self.ledger.record(
                 tool="AlpacaBrokerClient.submit_order",
-                inputs={"symbol": sym, "qty": qty, "side": side, "type": o_type},
+                inputs={"symbol": sym, "qty": qty, "side": side, "type": o_type, "client_order_id": resolved_client_order_id},
                 output=rec,
                 source="Alpaca Execution Client",
                 ticker=sym,
                 notes=f"Alpaca Order Fill: {side} {qty} {sym} @ ${tca['effective_price']:,.2f} USD (Friction: ${tca['total_friction_usd']:,.2f})"
             )
             rec["provenance_ledger_id"] = ledger_id
+            self._persist_trade_to_ledger(
+                rec=rec,
+                client_order_id=resolved_client_order_id,
+                sym=sym,
+                side=side,
+                qty=qty,
+                entry_price=tca["effective_price"],
+                stop_loss_price=stop_loss_price,
+                take_profit_price=take_profit_price,
+                status="FILLED",
+                strategy_name=strategy_name,
+                rationale=rationale,
+                strict_ledger=strict_ledger,
+            )
             return True, f"✅ Sim Fill: {side.upper()} {qty} {sym} @ ${tca['effective_price']:,.2f} USD", rec
 
         # Live Alpaca API Order Dispatch
@@ -381,7 +590,8 @@ class AlpacaBrokerClient(BaseBrokerClient):
             "qty": str(int(qty) if qty.is_integer() else qty),
             "side": clean_side,
             "type": o_type,
-            "time_in_force": tif
+            "time_in_force": tif,
+            "client_order_id": resolved_client_order_id,
         }
         if o_type in ("limit", "stop_limit") and price:
             payload["limit_price"] = str(round(float(price), 2))
@@ -400,6 +610,7 @@ class AlpacaBrokerClient(BaseBrokerClient):
         try:
             with urllib.request.urlopen(req, timeout=12) as resp:
                 order_resp = json.loads(resp.read().decode("utf-8"))
+                order_resp.setdefault("client_order_id", resolved_client_order_id)
                 order_id = order_resp.get("id", "N/A")
                 status = order_resp.get("status", "NEW")
                 ledger_id = self.ledger.record(
@@ -411,6 +622,20 @@ class AlpacaBrokerClient(BaseBrokerClient):
                     notes=f"Live Alpaca Order Submitted: {side} {qty} {sym} (ID: {order_id})"
                 )
                 order_resp["provenance_ledger_id"] = ledger_id
+                self._persist_trade_to_ledger(
+                    rec=order_resp,
+                    client_order_id=resolved_client_order_id,
+                    sym=sym,
+                    side=side,
+                    qty=qty,
+                    entry_price=float(order_resp["filled_avg_price"]) if order_resp.get("filled_avg_price") else price,
+                    stop_loss_price=stop_loss_price,
+                    take_profit_price=take_profit_price,
+                    status=str(status),
+                    strategy_name=strategy_name,
+                    rationale=rationale,
+                    strict_ledger=strict_ledger,
+                )
                 return True, f"✅ Order Submitted to Alpaca [{order_id}]: {status}", order_resp
         except urllib.error.HTTPError as e:
             err_body = e.read().decode("utf-8")
@@ -426,7 +651,7 @@ class AlpacaBrokerClient(BaseBrokerClient):
         url = f"{self.base_url}/v2/orders/{order_id}"
         req = urllib.request.Request(url, headers=self._headers(), method="DELETE")
         try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with urllib.request.urlopen(req, timeout=10):
                 return True, f"Order {order_id} cancelled successfully."
         except Exception as e:
             return False, f"Failed to cancel order: {str(e)}"
@@ -452,7 +677,8 @@ class AlpacaBrokerClient(BaseBrokerClient):
         try:
             with urllib.request.urlopen(req, timeout=8) as resp:
                 return json.loads(resp.read().decode("utf-8"))
-        except Exception:
+        except Exception as exc:
+            logger.warning("Failed to fetch Alpaca orders: %s", exc)
             return []
 
     def close_position(self, symbol: str) -> Tuple[bool, str, Dict[str, Any]]:
@@ -510,8 +736,8 @@ class AlpacaBrokerClient(BaseBrokerClient):
                     px = float(db.get("c") or pb.get("c") or 0.0)
                 if px > 0:
                     out[sym.upper()] = px
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to fetch Alpaca latest snapshots for %s: %s", clean, exc)
         return out
 
 
@@ -604,7 +830,7 @@ class InteractiveBrokersClient(BaseBrokerClient):
             quantity=quantity,
             price=ref_px
         )
-        sim_id = f"ibkr_{int(time.time() * 100)}"
+        sim_id = f"ibkr-{uuid.uuid4().hex[:16]}"
         res = {
             "order_id": sim_id,
             "broker": "Interactive Brokers (SMART Router)",
@@ -704,6 +930,11 @@ class MultiExchangeRouter:
         - Dispatches order to selected broker gateway.
         - Emits signed provenance ledger confirmation.
         """
+        killed, kill_reason = is_kill_switch_active()
+        if killed:
+            logger.critical("MultiExchangeRouter order blocked by global kill switch: %s", kill_reason)
+            raise TradingKillSwitchError(kill_reason)
+
         if self.active_mode not in self.AVAILABLE_MODES:
             return False, f"❌ Execution mode '{self.active_mode}' is not permitted. Only {self.AVAILABLE_MODES} are allowed.", {}
 
@@ -757,7 +988,7 @@ class MultiExchangeRouter:
 
         else:
             # SIMULATION_PAPER mode with high-precision institutional TCA execution
-            sim_fill_id = f"sim_route_{int(time.time() * 100)}"
+            sim_fill_id = f"sim-route-{uuid.uuid4().hex[:16]}"
             rec = {
                 "order_id": sim_fill_id,
                 "execution_mode": "SIMULATION_PAPER",

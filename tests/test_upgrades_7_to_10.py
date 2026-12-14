@@ -8,7 +8,6 @@ Comprehensive unit test suite for:
 """
 
 import os
-import shutil
 import pytest
 from tools.alerts import AlertMonitor
 from tools.briefing import WeeklyBriefingGenerator

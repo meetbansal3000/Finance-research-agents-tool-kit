@@ -14,7 +14,6 @@ live mark-to-market valuations, real-time P&L tracking, and HMAC-SHA256 provenan
 import os
 import json
 import datetime
-import math
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, Any, List, Optional, Tuple, Union
 import yfinance as yf
@@ -1089,7 +1088,7 @@ class PaperTradingEngine:
         triggered_orders: List[Tuple[Dict[str, Any], float]] = []
 
         for ord_rec in open_orders:
-            sym = str(ord_rec.get("symbol") or "").strip().upper()
+            str(ord_rec.get("symbol") or "").strip().upper()
             asset = str(ord_rec.get("asset_class") or "Equities").strip().capitalize()
             otype = str(ord_rec.get("order_type") or "MARKET").strip().lower()
             side = str(ord_rec.get("side") or "BUY").strip().upper()

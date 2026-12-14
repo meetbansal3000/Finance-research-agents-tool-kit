@@ -13,11 +13,10 @@ import sys
 import re
 import json
 import urllib.request
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, Optional
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from tools.sec_cik import resolve_cik, is_us_company
 
 FILINGS_CACHE_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "library", "filings")
 
@@ -140,7 +139,7 @@ class FilingNoteParser:
             r'(?:sales to\s+)?(?:one|another|a\s+single|each|two|three|[a-z0-9]+)?\s*(?:direct\s+)?customer[s]?\s*(?:each\s+)?(?:represented|accounted\s+for|contributed)\s+(\d{1,2}(?:\.\d+)?)\s*%',
             re.IGNORECASE
         )
-        
+
         # Check if there is a section for the most recent fiscal year
         fy_match = re.search(r'For fiscal year (\d{4}),\s*(.+?)(?=For fiscal year \d{4}|$)', clean_text, re.IGNORECASE)
         search_scope = clean_text

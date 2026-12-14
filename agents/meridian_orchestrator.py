@@ -52,7 +52,7 @@ class MeridianMultiAssetOrchestrator:
     def __init__(self, ledger: Optional[ProvenanceLedger] = None, run_id: Optional[str] = None):
         rid = run_id or f"meridian_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}"
         self.ledger = ledger or ProvenanceLedger(run_id=rid)
-        
+
         # Instantiate desks and committee agents
         self.options_desk = OptionsGreekStrategist(ledger=self.ledger)
         self.futures_desk = FuturesCommodityAgent(ledger=self.ledger)

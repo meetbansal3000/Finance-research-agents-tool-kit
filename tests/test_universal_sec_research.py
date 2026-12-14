@@ -4,7 +4,6 @@ Tests universal SEC EDGAR CIK resolution, dynamic financial fact extraction for 
 Skeptic inventory materiality threshold, and uncapped multi-source pipeline execution.
 """
 
-import pytest
 from tools.sec_cik import SecCikResolver, resolve_cik, resolve_company_name, is_us_company
 from agents.analyst import AnalystAgent
 from agents.verifier import ReportVerifier
@@ -82,7 +81,7 @@ def test_skeptic_inventory_materiality_check():
 def test_universal_sec_verifier_refetch():
     """Verify that ReportVerifier can re-fetch facts for any US ticker using SecCikResolver."""
     verifier = ReportVerifier.__new__(ReportVerifier)
-    
+
     # Test NVDA revenue re-fetch directly from SEC EDGAR
     entry = {
         "tool": "edgar.get_facts",

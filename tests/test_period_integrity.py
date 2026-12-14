@@ -5,8 +5,6 @@ Validates Period Integrity requirements under institutional audit rules:
 2. Apple FY2025 balance sheet net cash integrity (re-pulled from September 27, 2025 Form 10-K).
 """
 
-import os
-import pytest
 from tools.ledger import ProvenanceLedger
 from agents.verifier import ReportVerifier
 from tools.filing import FilingExtractor
@@ -17,7 +15,7 @@ def test_planted_prior_year_balance_sheet_caught(tmp_path):
     Confirms verifier flags it as PERIOD_MISMATCH.
     """
     ledger = ProvenanceLedger(run_id="period_integrity_test")
-    
+
     # Prior year cash entry planted with 2024-09-28 period_end
     l_planted = ledger.record(
         tool="tools.filing.extract_metric",
@@ -32,7 +30,7 @@ def test_planted_prior_year_balance_sheet_caught(tmp_path):
         period_end="2024-09-28",
         fiscal_year="FY2024"
     )
-    
+
     # Valid FY2025 Revenue entry with 2025-09-27 period_end
     l_valid = ledger.record(
         tool="edgar.get_facts",
@@ -47,7 +45,7 @@ def test_planted_prior_year_balance_sheet_caught(tmp_path):
         period_end="2025-09-27",
         fiscal_year="FY2025"
     )
-    
+
     report_content = f"""# Equity Research Report: Apple Inc. (AAPL)
 **Period End: 2025-09-27**
 **Fiscal Year: FY2025**
@@ -58,20 +56,20 @@ def test_planted_prior_year_balance_sheet_caught(tmp_path):
 
     report_file = tmp_path / "planted_report.md"
     sidecar_file = tmp_path / "planted_report.provenance.json"
-    
+
     with open(report_file, "w", encoding="utf-8") as f:
         f.write(report_content)
     ledger.save_sidecar(str(sidecar_file))
-    
+
     verifier = ReportVerifier(report_path=str(report_file), ledger_path=str(sidecar_file))
     audit = verifier.audit()
-    
+
     # Assert planted prior-year value failed with PERIOD_MISMATCH
     wrong_entries = audit["wrong"]
     period_mismatches = [w for w in wrong_entries if w.get("error_type") == "PERIOD_MISMATCH" and w.get("ledger_id") == l_planted]
     assert len(period_mismatches) == 1, f"Expected PERIOD_MISMATCH on planted {l_planted}, got: {wrong_entries}"
     assert "differs from report stated period" in period_mismatches[0]["failure_reason"]
-    
+
     # Assert valid FY2025 revenue passed
     confirmed_ids = [c.get("ledger_id") for c in audit["confirmed"]]
     assert l_valid in confirmed_ids
@@ -86,7 +84,7 @@ def test_apple_sept_27_2025_balance_sheet_net_cash():
     fe = FilingExtractor()
     fin = fe.fetch_apple_fy25_audited_financials()
     m = fin["metrics"]
-    
+
     assert m["CashAndEquivalents"]["val_raw"] == 35934000000.0
     assert m["ShortTermDebt"]["val_raw"] == 12350000000.0
     assert m["LongTermDebtNonCurrent"]["val_raw"] == 78328000000.0

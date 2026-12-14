@@ -13,7 +13,7 @@ import hashlib
 import datetime
 import warnings
 import secrets
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +27,7 @@ def get_hmac_key() -> bytes:
     key_str = os.getenv("LEDGER_HMAC_KEY")
     if key_str:
         return key_str.encode("utf-8")
-    
+
     strict = os.getenv("LEDGER_HMAC_STRICT", "").lower() in ("1", "true", "yes")
     if strict:
         raise ValueError("LEDGER_HMAC_KEY environment variable is required in strict mode.")
@@ -135,10 +135,10 @@ class ProvenanceLedger:
         """
         ledger_id = f"LEDGER_{self._counter:04d}"
         self._counter += 1
-        
+
         val = raw_value if raw_value is not None else output
         ts = datetime.datetime.now().isoformat()
-        
+
         resolved_ticker = ticker or inputs.get("ticker") or inputs.get("symbol")
         resolved_currency = currency or inputs.get("currency")
         if not resolved_currency:
@@ -155,7 +155,7 @@ class ProvenanceLedger:
             elif inputs.get("unit") in ("USD", "INR", "EUR", "GBP"):
                 resolved_currency = inputs.get("unit")
         resolved_unit = unit or inputs.get("unit") or "base"
-        
+
         resolved_period_end = period_end or inputs.get("period_end") or inputs.get("end_date") or inputs.get("end")
         resolved_fiscal_year = fiscal_year or inputs.get("fiscal_year") or inputs.get("fy")
         if not resolved_fiscal_year and period and ("FY" in str(period) or str(period).startswith("20")):
@@ -165,7 +165,7 @@ class ProvenanceLedger:
 
         resolved_accession = accession or inputs.get("accession") or inputs.get("accession_number")
         resolved_url = url or inputs.get("url") or (str(source) if str(source).startswith("http") else None)
-            
+
         resolved_source_tag = source_tag
         if not resolved_source_tag:
             src_str = str(source).lower()
@@ -204,7 +204,7 @@ class ProvenanceLedger:
             source_tag=resolved_source_tag,
             form=form
         )
-        
+
         entry = {
             "ledger_id": ledger_id,
             "run_id": self.run_id,
@@ -236,7 +236,7 @@ class ProvenanceLedger:
         entry = self.entries.get(ledger_id)
         if not entry or "integrity_hash" not in entry:
             return False
-            
+
         expected_hash = compute_entry_hash(
             ledger_id=entry["ledger_id"],
             tool=entry["tool"],
@@ -306,10 +306,10 @@ class ProvenanceLedger:
             raise ValueError(f"Path traversal detected for sidecar path: {filepath!r}")
         if not os.path.isfile(sidecar_path):
             raise FileNotFoundError(f"Provenance sidecar not found at {sidecar_path}")
-            
+
         with open(sidecar_path, "r", encoding="utf-8") as f:
             data = json.load(f)
-            
+
         instance = cls(run_id=data.get("run_id"))
         instance.entries = data.get("entries", {})
         if instance.entries:

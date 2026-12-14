@@ -9,12 +9,12 @@ Institutional Multi-Asset Quantitative Models for Meridian Terminal:
 """
 
 import math
-from typing import Dict, Any, List, Optional, Tuple, Union
+from typing import Dict, Any, List, Optional, Tuple
 import numpy as np
 from scipy.stats import norm
 from scipy.optimize import brentq
 
-from tools.calc.volatility_surface import SABRModel, SVIModel, VolatilitySurfaceEngine
+from tools.calc.volatility_surface import VolatilitySurfaceEngine
 
 
 # =============================================================================
@@ -39,7 +39,7 @@ class BlackScholesEngine:
     ) -> Tuple[float, float]:
         if spot <= 0 or strike <= 0 or volatility <= 0 or time_to_expiry <= 0:
             raise ValueError("Spot, strike, volatility, and time to expiry must be strictly positive.")
-        
+
         sigma_sqrt_t = volatility * math.sqrt(time_to_expiry)
         d1 = (math.log(spot / strike) + (risk_free_rate - dividend_yield + 0.5 * volatility ** 2) * time_to_expiry) / sigma_sqrt_t
         d2 = d1 - sigma_sqrt_t

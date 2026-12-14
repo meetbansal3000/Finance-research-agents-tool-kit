@@ -5,13 +5,8 @@ Verifies Discord, Slack, Telegram, and Generic REST payloads, throttling,
 HMAC-SHA256 provenance signing, and integration with the Risk Sentry.
 """
 
-import os
-import json
 import pytest
-import tempfile
 from tools.alert_dispatcher import WebhookAlertDispatcher
-from tools.risk_sentry import PortfolioRiskSentry
-from tools.paper_trading import PaperTradingEngine
 
 
 @pytest.fixture

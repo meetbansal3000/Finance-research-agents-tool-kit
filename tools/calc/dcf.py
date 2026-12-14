@@ -23,7 +23,7 @@ def dcf(
     ledger: Optional[Any] = None
 ) -> Dict[str, Any]:
     """Calculate Discounted Cash Flow (DCF) Enterprise & Equity Value per share.
-    
+
     Args:
         base_fcf: Most recent fiscal year Free Cash Flow (FCFF or FCFE).
         growth_rates: List of expected annual FCF growth rates.
@@ -81,7 +81,7 @@ def dcf(
         raise ValueError("Discount rate must be strictly greater than terminal growth rate.")
     if shares_outstanding <= 0:
         raise ValueError("Shares outstanding must be positive.")
-    
+
     warnings = []
     negative_fcf_risk = False
     if base_fcf <= 0:
@@ -91,7 +91,7 @@ def dcf(
     projected_fcf = []
     pv_fcf = []
     current_fcf = base_fcf
-    
+
     try:
         for i, g in enumerate(growth_rates, start=1):
             current_fcf = current_fcf * (1.0 + g)
@@ -100,13 +100,13 @@ def dcf(
             pv = current_fcf / discount_factor
             projected_fcf.append(current_fcf)
             pv_fcf.append(pv)
-            
+
         n_years = len(growth_rates)
         terminal_fcf = projected_fcf[-1] * (1.0 + terminal_growth_rate)
         terminal_value = terminal_fcf / (discount_rate - terminal_growth_rate)
         tv_period = (n_years - 0.5) if mid_year else float(n_years)
         pv_terminal_value = terminal_value / ((1.0 + discount_rate) ** tv_period)
-        
+
         pv_explicit_cf = sum(pv_fcf)
 
         if cash_flow_type == "FCFF":
@@ -119,10 +119,10 @@ def dcf(
         fair_value_per_share = equity_value / shares_outstanding
     except (OverflowError, FloatingPointError):
         raise ValueError("DCF projection resulted in arithmetic overflow.")
-        
+
     if not math.isfinite(fair_value_per_share) or not math.isfinite(equity_value) or not math.isfinite(enterprise_value):
         raise ValueError("DCF projection resulted in arithmetic overflow or non-finite valuation values.")
-    
+
     formula_desc = (
         "FCFF Model: EV = PV(FCFF) + PV(TV); Equity Value = EV - Net Debt; Fair Value = Equity Value / Shares"
         if cash_flow_type == "FCFF" else
@@ -238,9 +238,9 @@ def reverse_dcf(
         raise ValueError("Current price and shares outstanding must be positive.")
     if not isinstance(projection_years, int) or isinstance(projection_years, bool) or projection_years < 1 or projection_years > 30:
         raise ValueError("Projection horizon must be an integer between 1 and 30 years.")
-        
+
     target_equity_value = (current_price * shares_outstanding)
-    
+
     def price_diff(g: float) -> float:
         # DCF valuation with constant growth rate g for projection_years
         growth_rates = [g] * projection_years
@@ -255,14 +255,14 @@ def reverse_dcf(
             currency_symbol=currency_symbol
         )
         return res["result"]["equity_value"] - target_equity_value
-        
+
     # Initial search range for growth rate
     low = -0.50
     high = 2.00
-    
+
     diff_low = price_diff(low)
     diff_high = price_diff(high)
-    
+
     # Adaptive dynamic bound expansion (elasticity)
     expand_iter = 0
     while diff_high < 0 and high < 20.0 and expand_iter < 10:
@@ -305,7 +305,7 @@ def reverse_dcf(
         residual = diff_mid
         if solver_status == "UNCONVERGED":
             solver_status = "MAX_ITERATIONS_REACHED"
-        
+
     implied_g_pct = implied_g * 100.0
     res = {
         "result": {
@@ -386,7 +386,7 @@ def dcf_sensitivity_matrix(
     currency_symbol: str = "$"
 ) -> Dict[str, Any]:
     """Generates a 2D valuation sensitivity grid (WACC / Discount Rate vs Perpetual Terminal Growth).
-    
+
     Returns a matrix where each row corresponds to a discount rate and each column
     corresponds to a terminal growth rate, reporting the calculated fair value per share.
     Cells where terminal_growth_rate >= discount_rate are marked as None.
@@ -458,7 +458,7 @@ def dcf_sensitivity_matrix(
     g_map = {g: make_rate_label(g, seen_g) for g in sorted(terminal_growth_rates)}
 
     matrix: Dict[str, Dict[str, Optional[float]]] = {}
-    
+
     for r in sorted(discount_rates):
         r_label = r_map[r]
         matrix[r_label] = {}

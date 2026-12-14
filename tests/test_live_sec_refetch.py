@@ -19,12 +19,12 @@ def test_live_sec_xbrl_refetch_apple_fy2025(tmp_path):
     url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
     user_agent = os.getenv("SEC_EDGAR_USER_AGENT", "ResearchAnalyst research@example.com")
     req = urllib.request.Request(url, headers={"User-Agent": user_agent})
-    
+
     with urllib.request.urlopen(req, timeout=15) as resp:
         facts_data = json.loads(resp.read().decode("utf-8"))
-        
+
     us_gaap = facts_data["facts"]["us-gaap"]
-    
+
     # Helper to select fact by form type and period end date
     def get_fact_by_end_date(concept_name: str, form_type: str = "10-K", end_date: str = "2025-09-27"):
         units = us_gaap[concept_name]["units"]["USD"]
@@ -44,7 +44,7 @@ def test_live_sec_xbrl_refetch_apple_fy2025(tmp_path):
 
     # 2. Record in Provenance Ledger
     ledger = ProvenanceLedger(run_id="live_aapl_test")
-    
+
     l_rev = ledger.record(
         tool="edgar.get_facts",
         ticker="AAPL",

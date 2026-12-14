@@ -1,4 +1,3 @@
-from tools.ui_components import render_stat_card, render_mac_window_header
 """
 tools/meridian_desk_ui.py
 Institutional Streamlit Web Terminal Module for Meridian Multi-Asset Master Orchestrator:
@@ -13,7 +12,7 @@ Institutional Streamlit Web Terminal Module for Meridian Multi-Asset Master Orch
 import math
 import json
 import datetime
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List
 import streamlit as st
 import numpy as np
 import pandas as pd
@@ -21,23 +20,8 @@ import plotly.graph_objects as go
 import plotly.express as px
 
 from agents.meridian_orchestrator import MeridianMultiAssetOrchestrator
-from agents.options_greek_agent import OptionsGreekStrategist
-from agents.futures_commodity_agent import FuturesCommodityAgent
-from agents.fixed_income_macro_agent import FixedIncomeMacroAgent
-from agents.crypto_derivatives_agent import CryptoDerivativesAgent
-from agents.cross_asset_risk_officer import CrossAssetRiskOfficer
-from tools.calc.derivatives_math import (
-    BlackScholesEngine,
-    FuturesCommodityEngine,
-    FixedIncomeMacroEngine,
-    CryptoDerivativesEngine,
-    CrossAssetRiskEngine
-)
 from tools.calc.probability_simulator import (
-    EconometricProbabilitySimulator,
-    cornish_fisher_quantile,
-    hitting_time_touch_probability,
-    calculate_kelly_fraction
+    EconometricProbabilitySimulator
 )
 from plotly.subplots import make_subplots
 import yfinance as yf
@@ -45,9 +29,9 @@ from tools.ticker_search import lookup_primary_ticker, search_company_tickers, l
 from tools.data_layer import get_data_layer
 from tools.multi_asset_data import MultiAssetDataEngine
 from tools.paper_trading import get_paper_trading_engine, INITIAL_PORTFOLIO_CASH
-from tools.broker_client import ExecutionCostModel, MultiExchangeRouter, AlpacaBrokerClient, InteractiveBrokersClient
-from tools.alert_dispatcher import get_alert_dispatcher, WebhookAlertDispatcher
-from tools.calc.walk_forward_backtest import WalkForwardBacktester, AlgoOpportunityScanner
+from tools.broker_client import ExecutionCostModel, MultiExchangeRouter
+from tools.alert_dispatcher import get_alert_dispatcher
+from tools.calc.walk_forward_backtest import AlgoOpportunityScanner
 from tools.backtest import BacktestSandbox
 
 
@@ -1251,7 +1235,7 @@ def render_meridian_multi_asset_desk():
                 )
 
                 opt_vol_val = int(live_asset.get("volume", 0) or 0)
-                opt_avg_vol = int(live_asset.get("avg_volume", 0) or 0)
+                int(live_asset.get("avg_volume", 0) or 0)
                 opt_vol_k = opt_vol_val / 1000.0
                 opt_vol_disp = f"{opt_vol_k/1000.0:.2f}M" if opt_vol_k >= 1000.0 else (f"{opt_vol_k:.1f}K" if opt_vol_k >= 1.0 else (f"{opt_vol_val:,}" if opt_vol_val > 0 else "N/A"))
                 opt_ctr_disp = f" · Contract: <b>{active_contract_sym}</b>" if ("Single Option" in deal_structure and active_contract_sym) else f" · Open-Mkt Vol: <b>{opt_vol_disp}</b>"
@@ -1370,7 +1354,7 @@ def render_meridian_multi_asset_desk():
                 with sb_col_btn:
                     st.write("")
                     st.write("")
-                    sb_sync = st.button("🔄 Sync", key="sb_sync_btn", use_container_width=True)
+                    st.button("🔄 Sync", key="sb_sync_btn", use_container_width=True)
 
                 wl = load_saved_watchlist()
                 if wl:
@@ -1455,7 +1439,7 @@ def render_meridian_multi_asset_desk():
                 st.markdown("#### 🎛️ Dynamic Target Date & IV Sliders")
                 sb_target_day = st.slider("Target Date (Days from Today)", 0, int(sb_dte), int(sb_dte // 2), key=f"sb_td_slider_{sb_live['symbol']}")
                 sb_iv_shift = st.slider("Implied Volatility Shift (%)", -40.0, 40.0, 0.0, 1.0, key=f"sb_iv_slider_{sb_live['symbol']}")
-                sb_target_spot = st.number_input("Target Evaluation Spot ($)", value=float(sb_spot), step=1.0, key=f"sb_tsp_{sb_live['symbol']}")
+                st.number_input("Target Evaluation Spot ($)", value=float(sb_spot), step=1.0, key=f"sb_tsp_{sb_live['symbol']}")
                 sb_use_sabr = st.checkbox(
                     "Apply Parametric SABR Smile Surface",
                     value=True,
@@ -1606,7 +1590,7 @@ def render_meridian_multi_asset_desk():
                 # 95% & 99% Cornish-Fisher VaR price markers
                 e_cones = econo["standard_deviation_cones"]["econometric_adjusted"]
                 cf_var_95_px = e_cones.get("minus_2_sigma_cf")
-                cf_var_99_px = e_cones.get("minus_3_sigma_cf")
+                e_cones.get("minus_3_sigma_cf")
                 if cf_var_95_px and cf_var_95_px > min(tda["spot_grid"]):
                     fig_sb.add_vline(
                         x=cf_var_95_px,
@@ -1981,7 +1965,7 @@ def render_meridian_multi_asset_desk():
             st.markdown("#### ⚡ Execute Evaluated Deal into Portfolio ($1,000,000 Simulation Capital)")
             pe_sb = get_paper_trading_engine()
             p_data_sb = pe_sb.load_portfolio()
-            p_cash_sb = float(p_data_sb.get("cash_balance", INITIAL_PORTFOLIO_CASH))
+            float(p_data_sb.get("cash_balance", INITIAL_PORTFOLIO_CASH))
 
             sc1, sc2, sc3 = st.columns([1, 1, 1.5])
             with sc1:
@@ -2443,7 +2427,7 @@ def render_meridian_multi_asset_desk():
             st.markdown("##### ⚡ Execute Stock Shares into Portfolio ($1,000,000 Capital Balance)")
             pe_eq = get_paper_trading_engine()
             eq_port = pe_eq.load_portfolio()
-            eq_cash = float(eq_port.get("cash_balance", INITIAL_PORTFOLIO_CASH))
+            float(eq_port.get("cash_balance", INITIAL_PORTFOLIO_CASH))
 
             eq_b1, eq_b2, eq_b3 = st.columns([1, 1, 1.5])
             with eq_b1:
@@ -2461,8 +2445,8 @@ def render_meridian_multi_asset_desk():
                     quantity=float(eq_qty),
                     price=float(eq_sp)
                 )
-                eq_vol = int(live_eq.get("volume", 0) or 0)
-                eq_avg_vol = int(live_eq.get("avg_volume", 0) or 0)
+                eq_vol = int(eq_live.get("volume", 0) or 0)
+                eq_avg_vol = int(eq_live.get("avg_volume", 0) or 0)
                 eq_rvol = (eq_vol / eq_avg_vol) if eq_avg_vol > 0 else 0.0
                 def _fmt_vol_short(v_int: int) -> str:
                     if v_int <= 0:
@@ -2780,7 +2764,7 @@ def render_meridian_multi_asset_desk():
         st.markdown("##### ⚡ Execute Futures Contract into Portfolio ($1,000,000 Capital Balance)")
         pe_fut = get_paper_trading_engine()
         fut_p = pe_fut.load_portfolio()
-        fut_cash = float(fut_p.get("cash_balance", INITIAL_PORTFOLIO_CASH))
+        float(fut_p.get("cash_balance", INITIAL_PORTFOLIO_CASH))
 
         fc_e1, fc_e2, fc_e3 = st.columns([1, 1, 1.5])
         with fc_e1:
@@ -3083,7 +3067,7 @@ def render_meridian_multi_asset_desk():
         st.markdown("#### ⚡ Execute Crypto Perpetual Deal into Portfolio ($1,000,000 Capital Balance)")
         pe_cr = get_paper_trading_engine()
         cr_p = pe_cr.load_portfolio()
-        cr_cash = float(cr_p.get("cash_balance", INITIAL_PORTFOLIO_CASH))
+        float(cr_p.get("cash_balance", INITIAL_PORTFOLIO_CASH))
 
         cr_e1, cr_e2, cr_e3 = st.columns([1, 1, 1.5])
         with cr_e1:
@@ -3382,8 +3366,8 @@ def render_meridian_multi_asset_desk():
                         <span style="background:{badge_fg}; color:#0F172A; font-weight:800; font-size:0.75rem; padding:3px 10px; border-radius:4px;">{wfe.get('robustness_verdict', 'N/A')}</span>
                     </div>
                     <div style="font-size:0.80rem; color:#94A3B8; margin-top:4px;">
-                        In-Sample Avg Sharpe: <b style="color:#F8FAFC;">{wfe.get('in_sample_avg_sharpe', 0.0):.2f}</b> | 
-                        Out-of-Sample Avg Sharpe: <b style="color:#F8FAFC;">{wfe.get('out_of_sample_avg_sharpe', 0.0):.2f}</b> | 
+                        In-Sample Avg Sharpe: <b style="color:#F8FAFC;">{wfe.get('in_sample_avg_sharpe', 0.0):.2f}</b> |
+                        Out-of-Sample Avg Sharpe: <b style="color:#F8FAFC;">{wfe.get('out_of_sample_avg_sharpe', 0.0):.2f}</b> |
                         Standard Threshold: WFE &ge; 0.50 denotes non-overfitted institutional alpha.
                     </div>
                 </div>
