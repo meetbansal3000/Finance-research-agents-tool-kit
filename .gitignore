@@ -23,6 +23,12 @@ data/*.db
 .Rhistory
 .RData
 alerts/dispatched_webhooks.jsonl
+alerts/alerts_log.jsonl
+alerts/alerts_state.json
+audit_system_results.json
+agents_and_skills_catalog.xlsx
+phase*_review/
+phase*_review.zip
 backtests/
 test_*_raw.*
 graphify-out/

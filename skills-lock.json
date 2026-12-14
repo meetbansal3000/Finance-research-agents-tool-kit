@@ -12,12 +12,6 @@
       "sourceType": "github",
       "skillPath": "skills/cuopt-routing-api-python/SKILL.md",
       "computedHash": "1dfd929ce24971accfe01a00d3ae5b8be7e017cc288df2687c201284e54d15fd"
-    },
-    "tilegym-cutile-autotuning": {
-      "source": "NVIDIA/skills",
-      "sourceType": "github",
-      "skillPath": "skills/tilegym-cutile-autotuning/SKILL.md",
-      "computedHash": "d05120f1aa3fd8062a1a2260d78272fb90b4c44e9e41d31e44d5dbee12222283"
     }
   }
 }

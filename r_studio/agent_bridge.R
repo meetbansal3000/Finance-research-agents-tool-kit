@@ -281,28 +281,3 @@ solve_supply_chain_routing <- function(cost_matrix, demands, vehicle_capacity, n
   })
 }
 
-#' Run NVIDIA TileGym Autotuned Monte Carlo Risk Simulation from RStudio
-#'
-#' @param weights Numeric vector of asset weights
-#' @param expected_returns Numeric vector of asset mean returns
-#' @param cov_matrix Numeric covariance matrix
-#' @param num_simulations Total simulation paths (default 10000)
-#' @return List with VaR 95%, CVaR 95%, distribution parameters, and kernel execution metrics
-run_autotuned_monte_carlo <- function(weights, expected_returns, cov_matrix, num_simulations = 10000) {
-  py_exe <- .get_python_path()
-  w_json <- jsonlite::toJSON(as.numeric(weights))
-  mu_json <- jsonlite::toJSON(as.numeric(expected_returns))
-  c_json <- jsonlite::toJSON(as.matrix(cov_matrix))
-
-  code <- sprintf(
-    "import json, numpy as np; from tools.calc.gpu_autotune_sim import FinancialKernelAutotuner; tuner = FinancialKernelAutotuner(); w = np.array(json.loads('%s')); mu = np.array(json.loads('%s')); cov = np.array(json.loads('%s')); res = tuner.run_monte_carlo_portfolio_sim(w, mu, cov, num_simulations=%d); print(json.dumps(res))",
-    w_json, mu_json, c_json, as.integer(num_simulations)
-  )
-  out <- system2(py_exe, args = c("-c", shQuote(code)), stdout = TRUE, stderr = TRUE)
-  tryCatch({
-    jsonlite::fromJSON(paste(out, collapse = "\n"))
-  }, error = function(e) {
-    list(error = paste("Autotuned MC simulation error:", paste(out, collapse = "\n")))
-  })
-}
-

@@ -271,13 +271,6 @@ def build_catalog():
             ".agents/skills/cuopt-routing-api-python/SKILL.md",
             "Powers SupplyChainLogisticsOptimizer in tools/calc/supply_chain_opt.py for gross margin elasticity"
         ],
-        [
-            "tilegym-cutile-autotuning", "NVIDIA Skills (.agents/skills)", "GPU Kernel Optimization",
-            "CuTile kernel autotuning with tune-once/cache/launch pattern. Occupancy search space [1,2,4,8], DISABLE_AUTOTUNE fallback",
-            "GPU autotuning, CUDA tile tuning, Monte Carlo acceleration, fast covariance estimation, kernel latency",
-            ".agents/skills/tilegym-cutile-autotuning/SKILL.md",
-            "Powers FinancialKernelAutotuner in tools/calc/gpu_autotune_sim.py for high-speed risk simulations"
-        ],
         # Data & Financial Analytics
         [
             "ml-best-practices", "Global (config/skills)", "Machine Learning & Stats",
@@ -417,11 +410,6 @@ def build_catalog():
             "cuOpt Supply Chain VRP", "SupplyChainLogisticsOptimizer", "Distribution Logistics & Cost Sensitivity",
             "cuOpt routing formulation (CVRP / TSP)", "Fleet capacity constraints, cost per delivered unit, fuel inflation shocks (+10%, +20%)",
             "tools.calc.supply_chain_opt.SupplyChainLogisticsOptimizer()", "SUPPLY_CHAIN_OPT"
-        ],
-        [
-            "TileGym CuTile Autotuning", "FinancialKernelAutotuner", "GPU Kernel Speedup for Risk Simulations",
-            "CuTile tune-once/cache/launch pattern", "Occupancy sweep [1,2,4,8], module cache, Monte Carlo Cholesky paths, VaR/CVaR 95%",
-            "tools.calc.gpu_autotune_sim.FinancialKernelAutotuner()", "AUTOTUNE_SIM"
         ],
         [
             "NVIDIA NIM Reasoning LLM", "nvidia/nemotron-3-ultra-550b-a55b", "Ultra-Scale Investment Thesis Stress-Test",

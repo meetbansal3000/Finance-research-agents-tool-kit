@@ -1,6 +1,6 @@
 # synthetic fixture, not for reports
 """
-scripts/run_holdout_v2.py
+tests/fixtures/run_holdout_v2.py
 Runs the verbatim 10 hold-out sentences from tests/holdout_v2.txt against the ReportVerifier
 and prints each sentence beside its verification result.
 """
@@ -9,7 +9,7 @@ import os
 import sys
 import tempfile
 
-PROJECT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+PROJECT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 if PROJECT_DIR not in sys.path:
     sys.path.insert(0, PROJECT_DIR)
 

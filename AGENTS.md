@@ -45,16 +45,13 @@ The system operates as an autonomous committee of specialized agents:
 ---
 
 ## 3. NVIDIA Optimization & Simulation Suite
-Three specialized skills provide GPU-grade mathematical and algorithmic modeling:
+Two specialized skills provide GPU-grade mathematical and algorithmic modeling:
 1. **`cuopt-numerical-optimization-formulation` (`tools/calc/portfolio_opt.py`):**
    - Implements `PortfolioQPOptimizer` for Markowitz mean-variance and Global Minimum Variance portfolio allocation.
    - Enforces $Q \succeq 0$ positive semi-definiteness and extracts dual sensitivity multipliers.
 2. **`cuopt-routing-api-python` (`tools/calc/supply_chain_opt.py`):**
    - Implements `SupplyChainLogisticsOptimizer` for Capacitated Vehicle Routing Problems (CVRP).
    - Computes delivery cost per unit, fleet utilization, and gross margin elasticity under fuel shocks (+10%, +20%).
-3. **`tilegym-cutile-autotuning` (`tools/calc/gpu_autotune_sim.py`):**
-   - Implements `FinancialKernelAutotuner` following the tune-once/cache/launch pattern with occupancy sweep `[1, 2, 4, 8]`.
-   - Accelerates Monte Carlo Cholesky path simulations and covariance estimations.
 
 ---
 
@@ -65,7 +62,7 @@ The platform automatically discovers skills and agents across two layers:
    - To activate workspace scope: Open the workspace directory `D:\AI-Workspace\finance agents for research`.
 2. **Global Scope:** Located in the global configuration directory:
    - Location: `C:\Users\HP\.gemini\config\skills\`
-   - All 3 NVIDIA skills (`cuopt-numerical-optimization-formulation`, `cuopt-routing-api-python`, `tilegym-cutile-autotuning`) are duplicated here, ensuring global availability regardless of active workspace.
+   - Both NVIDIA skills (`cuopt-numerical-optimization-formulation`, `cuopt-routing-api-python`) are duplicated here, ensuring global availability regardless of active workspace.
 
 ---
 

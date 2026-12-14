@@ -3,9 +3,8 @@ tests/test_nvidia_skills_integration.py - Integration Tests for NVIDIA Skills
 Tests the mathematical formulations and integration of:
 1. cuopt-numerical-optimization-formulation (PortfolioQPOptimizer)
 2. cuopt-routing-api-python (SupplyChainLogisticsOptimizer)
-3. tilegym-cutile-autotuning (FinancialKernelAutotuner)
-4. BacktestSandbox with QP optimization
-5. ProvenanceLedger audit trails
+3. BacktestSandbox with QP optimization
+4. ProvenanceLedger audit trails
 """
 
 import os
@@ -13,7 +12,6 @@ import pytest
 import numpy as np
 from tools.calc.portfolio_opt import PortfolioQPOptimizer
 from tools.calc.supply_chain_opt import SupplyChainLogisticsOptimizer
-from tools.calc.gpu_autotune_sim import FinancialKernelAutotuner, _autotune_cache
 from tools.ledger import ProvenanceLedger
 from tools.backtest import BacktestSandbox
 
@@ -144,48 +142,6 @@ def test_supply_chain_infeasible_capacity_guard():
     optimizer = SupplyChainLogisticsOptimizer()
     with pytest.raises(ValueError, match="Infeasible demand"):
         optimizer.solve_capacitated_vrp(cost_matrix, demands, vehicle_capacity=20.0, num_vehicles=2)
-
-
-def test_gpu_autotune_monte_carlo_tune_once_cache():
-    """Test TileGym tune-once/cache/launch pattern and risk simulation."""
-    ledger = ProvenanceLedger(run_id="test_autotune_mc")
-    _autotune_cache.clear()
-    tuner = FinancialKernelAutotuner()
-
-    w = np.array([0.5, 0.5])
-    mu = np.array([0.10, 0.12])
-    cov = np.array([[0.04, 0.01], [0.01, 0.05]])
-
-    # Call 1: Should benchmark search space and populate cache
-    res1 = tuner.run_monte_carlo_portfolio_sim(w, mu, cov, num_simulations=1000, ledger=ledger)
-    assert res1["selected_occupancy"] in [1, 2, 4, 8]
-    assert res1["selected_block_size"] in [128, 256, 512, 1024]
-    assert res1["was_cached"] is True
-    # CVaR is more severe than or equal to VaR in tail losses
-    assert res1["conditional_var_95_pct"] <= res1["value_at_risk_95_pct"]
-
-    # Call 2: Immediate cache hit with zero benchmark overhead
-    res2 = tuner.run_monte_carlo_portfolio_sim(w, mu, cov, num_simulations=1000, ledger=ledger)
-    assert res2["was_cached"] is True
-    assert res2["selected_occupancy"] == res1["selected_occupancy"]
-
-    # Verify ledger provenance
-    assert "ledger_id" in res1
-    assert ledger.verify_entry_integrity(res1["ledger_id"]) is True
-
-
-def test_gpu_autotune_disable_flag(monkeypatch):
-    """Test DISABLE_AUTOTUNE=1 environment variable handling."""
-    monkeypatch.setenv("DISABLE_AUTOTUNE", "1")
-    tuner = FinancialKernelAutotuner()
-    w = np.array([0.5, 0.5])
-    mu = np.array([0.10, 0.12])
-    cov = np.array([[0.04, 0.01], [0.01, 0.05]])
-
-    res = tuner.run_monte_carlo_portfolio_sim(w, mu, cov, num_simulations=500)
-    assert res["autotune_disabled"] is True
-    assert res["was_cached"] is False
-    assert res["selected_occupancy"] == 1
 
 
 def test_backtest_with_qp_optimization(monkeypatch):
