@@ -6,6 +6,7 @@ source URL, input parameters, timestamp, raw output, and SHA-256 integrity signa
 
 import re
 import json
+import logging
 import os
 import hmac
 import hashlib
@@ -13,6 +14,8 @@ import datetime
 import warnings
 import secrets
 from typing import Dict, Any, Optional, List
+
+logger = logging.getLogger(__name__)
 
 _SESSION_HMAC_KEY: Optional[bytes] = None
 KEY_FILE_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".provenance_key.sec")
@@ -31,6 +34,12 @@ def get_hmac_key() -> bytes:
 
     # Explicit test/legacy override mode
     if os.getenv("LEDGER_HMAC_STRICT") == "0":
+        msg = (
+            "LEDGER_HMAC_KEY is unset and LEDGER_HMAC_STRICT=0; using insecure fallback HMAC key "
+            "for dev/test compatibility. Set LEDGER_HMAC_KEY in production."
+        )
+        logger.warning(msg)
+        warnings.warn(msg, RuntimeWarning, stacklevel=2)
         return DEFAULT_HMAC_KEY
 
     # Persistent workspace key ensures cross-process verifier consistency

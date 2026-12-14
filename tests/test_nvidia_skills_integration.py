@@ -131,6 +131,9 @@ def test_supply_chain_vrp_formulation():
     # Verify ledger provenance
     assert "ledger_id" in res
     assert ledger.verify_entry_integrity(res["ledger_id"]) is True
+    entry = ledger.get_entry(res["ledger_id"])
+    assert entry is not None
+    assert entry["source"] == "Local Clarke-Wright Savings CVRP Heuristic"
 
 
 def test_supply_chain_infeasible_capacity_guard():
@@ -142,6 +145,28 @@ def test_supply_chain_infeasible_capacity_guard():
     optimizer = SupplyChainLogisticsOptimizer()
     with pytest.raises(ValueError, match="Infeasible demand"):
         optimizer.solve_capacitated_vrp(cost_matrix, demands, vehicle_capacity=20.0, num_vehicles=2)
+
+
+def test_supply_chain_invalid_inputs_and_fleet_infeasibility():
+    """Test input validation and post-merge fleet size infeasibility."""
+    coords = [(0, 0), (1, 0), (0, 1), (-1, 0)]
+    cost_matrix = SupplyChainLogisticsOptimizer.build_euclidean_cost_matrix(coords)
+    optimizer = SupplyChainLogisticsOptimizer()
+
+    with pytest.raises(ValueError, match="vehicle_capacity must be positive"):
+        optimizer.solve_capacitated_vrp(cost_matrix, [0.0, 10.0, 10.0, 10.0], vehicle_capacity=0.0, num_vehicles=2)
+
+    with pytest.raises(ValueError, match="num_vehicles must be positive"):
+        optimizer.solve_capacitated_vrp(cost_matrix, [0.0, 10.0, 10.0, 10.0], vehicle_capacity=50.0, num_vehicles=0)
+
+    with pytest.raises(ValueError, match="non-negative"):
+        optimizer.solve_capacitated_vrp(cost_matrix, [0.0, -5.0, 10.0, 10.0], vehicle_capacity=50.0, num_vehicles=2)
+
+    # Total demand = 180 <= 2 * 100 = 200, but each customer requires 60 so none can merge -> 3 routes > 2 vehicles
+    with pytest.raises(ValueError, match="Infeasible fleet size"):
+        optimizer.solve_capacitated_vrp(
+            cost_matrix, [0.0, 60.0, 60.0, 60.0], vehicle_capacity=100.0, num_vehicles=2
+        )
 
 
 def test_backtest_with_qp_optimization(monkeypatch):

@@ -58,7 +58,7 @@ class SupplyChainLogisticsOptimizer:
         """
         Solves Capacitated Vehicle Routing Problem (CVRP) via deterministic savings heuristic
         with capacity and fleet constraints.
-        
+
         :param cost_matrix: (N x N) distance or cost matrix.
         :param demands: Demand per node. Index depot_index is 0.
         :param vehicle_capacity: Maximum load per vehicle.
@@ -67,8 +67,14 @@ class SupplyChainLogisticsOptimizer:
         :param ledger: Optional ProvenanceLedger instance.
         """
         n = cost_matrix.shape[0]
+        if vehicle_capacity <= 0:
+            raise ValueError(f"vehicle_capacity must be positive (got {vehicle_capacity})")
+        if num_vehicles <= 0:
+            raise ValueError(f"num_vehicles must be positive (got {num_vehicles})")
         if len(demands) != n:
             raise ValueError(f"Demands length ({len(demands)}) must match cost matrix dimension ({n})")
+        if any(d < 0 for d in demands):
+            raise ValueError("Demands must be non-negative")
 
         total_demand = sum(demands[i] for i in range(n) if i != depot_index)
         max_possible_capacity = num_vehicles * vehicle_capacity
@@ -133,6 +139,11 @@ class SupplyChainLogisticsOptimizer:
                     routes.pop(min(r_i_idx, r_j_idx))
                     routes.append(merged)
 
+        if len(routes) > num_vehicles:
+            raise ValueError(
+                f"Infeasible fleet size: required {len(routes)} routes exceeds num_vehicles ({num_vehicles})"
+            )
+
         detailed_routes = []
         total_distance = 0.0
 
@@ -182,7 +193,7 @@ class SupplyChainLogisticsOptimizer:
                 inputs={"num_nodes": n, "vehicle_capacity": vehicle_capacity, "num_vehicles": num_vehicles},
                 output=result,
                 raw_value=total_transport_cost,
-                source="NVIDIA cuOpt Routing API formulation",
+                source="Local Clarke-Wright Savings CVRP Heuristic",
                 notes=f"Total Cost: ${total_transport_cost:.2f}, Dist: {total_distance:.1f}, Cost/Unit: ${cost_per_unit:.4f}",
                 source_tag="SUPPLY_CHAIN_OPT"
             )

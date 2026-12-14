@@ -313,3 +313,31 @@ def test_solid_reasoning_gate_rejects_downtrend_and_allows_conditional_bypass(tm
     assert opens[0]["day_trader_skill"]["status"] == "BYPASSED_SOLID_REASONING"
     assert opens[0]["day_trader_skill"]["bypass_applied"] is True
 
+
+def test_day_trader_skill_no_legacy_local_path_and_margin_warning(caplog, monkeypatch):
+    import tools.day_trader_skill as dts
+
+    assert not hasattr(dts, "_LEGACY_LOCAL_SKILL_DIR")
+    monkeypatch.delenv("DAY_TRADER_SKILL_DIR", raising=False)
+    assert dts._resolve_skill_dir() == dts.VENDORED_DAY_TRADER_SKILL_DIR
+
+    bridge = DayTraderSkillBridge()
+    with caplog.at_level("WARNING", logger="tools.day_trader_skill"):
+        res_margin = bridge.plan_and_size_trade(
+            symbol="NVDA",
+            entry_price=150.0,
+            stop_loss_price=135.0,
+            take_profit_price=180.0,
+            equity_usd=100_000.0,
+            cash_usd=500.0,
+            side="BUY",
+            min_reward_risk=1.5,
+            allow_margin=True,
+            buying_power_usd=100_000.0,
+        )
+    assert res_margin["passed"] is True
+    assert len(res_margin["reasons"]) == 0
+    assert any("Margin buying power utilized" in w for w in res_margin["warnings"])
+    assert any("Margin buying power utilized" in rec.message for rec in caplog.records)
+
+

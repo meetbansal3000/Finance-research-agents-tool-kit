@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from data.signal_ledger import clear_demo_signals, fetch_signals, record_signal
-from data.storage import DEFAULT_DB_PATH, SQLiteStorage, SupabaseStorage, get_storage
+from data.storage import DEFAULT_DB_PATH, SQLiteStorage, StorageWriteError, SupabaseStorage, get_storage
 from scripts.migrate_sqlite_to_supabase import load_sqlite_export, migrate_sqlite_to_supabase
 
 
@@ -93,10 +93,16 @@ def test_supabase_storage_upsert_retry_and_fallback(monkeypatch):
 
     supa.set_cached_sentiment("NVDA::default", "NVDA", {"ticker": "NVDA"})
     mock_tbl.upsert.assert_called()
-    assert mock_tbl.upsert.call_args.kwargs["on_conflict"] == "cache_key"
+    assert mock_tbl.upsert.call_args.kwargs["on_conflict"] == "tenant_id,cache_key"
 
     supa.upsert_sentiment_snapshot("NVDA", "2026-11-28", 150.0, 10.0, 35.0, 25)
-    assert mock_tbl.upsert.call_args.kwargs["on_conflict"] == "ticker,snapshot_date"
+    assert mock_tbl.upsert.call_args.kwargs["on_conflict"] == "tenant_id,ticker,snapshot_date"
+
+    # None price must be omitted from upsert payload so stored prices are not overwritten with NULL
+    supa.upsert_sentiment_snapshot("NVDA", "2026-11-29", None, 12.0, 40.0, 18)
+    upserted_snap = mock_tbl.upsert.call_args.args[0]
+    assert "price" not in upserted_snap
+    assert upserted_snap["tenant_id"] == "default"
 
     supa.record_signal(
         {
@@ -114,11 +120,62 @@ def test_supabase_storage_upsert_retry_and_fallback(monkeypatch):
             "is_demo": True,
         }
     )
-    assert mock_tbl.upsert.call_args.kwargs["on_conflict"] == "ticker,signal_date,is_demo"
+    assert mock_tbl.upsert.call_args.kwargs["on_conflict"] == "tenant_id,ticker,signal_date,is_demo"
 
-    # Simulate temporary network error on execute() -> returns cleanly without raising
+    supa.record_signal(
+        {
+            "signal_date": "2026-11-29",
+            "run_timestamp": now_iso,
+            "ticker": "NVDA",
+            "entry_price": None,
+            "conviction_score": 75,
+            "stance": "Accumulate / Watchlist",
+            "retail_sentiment": 5.0,
+            "specialist_sentiment": 25.0,
+            "divergence_spread": 20.0,
+            "divergence_regime": "Smart-Money Accumulation",
+            "sentiment_velocity_7d": 3.0,
+            "is_demo": False,
+        }
+    )
+    upserted_sig = mock_tbl.upsert.call_args.args[0]
+    assert "entry_price" not in upserted_sig
+
+    supa.record_trade(
+        {
+            "client_order_id": "ord-123",
+            "mode": "paper",
+            "ticker": "NVDA",
+            "side": "BUY",
+            "quantity": 10,
+            "entry_price": 150.0,
+        }
+    )
+    assert mock_tbl.upsert.call_args.kwargs["on_conflict"] == "tenant_id,client_order_id"
+
+    # Simulate temporary network error on execute() -> reads return cleanly, critical writes raise StorageWriteError
     mock_tbl.execute.side_effect = RuntimeError("temporary network blip")
     assert supa.fetch_signals(include_demo=True) == []
+    with pytest.raises(StorageWriteError):
+        supa.upsert_sentiment_snapshot("NVDA", "2026-11-30", 151.0, 10.0, 30.0, 15)
+    with pytest.raises(StorageWriteError):
+        supa.record_signal(
+            {
+                "signal_date": "2026-11-30",
+                "run_timestamp": now_iso,
+                "ticker": "NVDA",
+                "conviction_score": 80,
+                "stance": "High-Conviction Buy",
+                "retail_sentiment": 10.0,
+                "specialist_sentiment": 30.0,
+                "divergence_spread": 20.0,
+                "divergence_regime": "Neutral",
+            }
+        )
+    with pytest.raises(StorageWriteError):
+        supa.record_trade({"client_order_id": "ord-fail", "ticker": "NVDA", "side": "BUY", "quantity": 1})
+    with pytest.raises(StorageWriteError):
+        supa.clear_demo_signals()
 
 
 def test_migration_script_normalizes_booleans_and_batches(tmp_path):
@@ -168,3 +225,101 @@ def test_zero_raw_sqlite3_leaks_outside_storage_and_migrator():
     for fp in checked_files:
         content = fp.read_text(encoding="utf-8")
         assert "sqlite3" not in content, f"Found raw sqlite3 reference in {fp}"
+
+
+def test_get_sentiment_history_returns_newest_30_days_ascending(tmp_path):
+    db_file = tmp_path / "history_45.db"
+    st_eng = SQLiteStorage(db_file)
+    base_date = datetime.date(2026, 1, 1)
+    all_dates = [(base_date + datetime.timedelta(days=i)).isoformat() for i in range(45)]
+
+    for idx, d_str in enumerate(all_dates):
+        st_eng.upsert_sentiment_snapshot("NVDA", d_str, 100.0 + idx, float(idx), float(idx + 5), idx + 1)
+
+    hist = st_eng.get_sentiment_history("NVDA", days=30)
+    assert len(hist) == 30
+    assert [row["date"] for row in hist] == all_dates[-30:]
+    assert hist[0]["date"] == all_dates[15]
+    assert hist[-1]["date"] == all_dates[-1]
+
+    # Verify SupabaseStorage reverses DESC-ordered rows back to ascending order
+    mock_client = MagicMock()
+    mock_tbl = MagicMock()
+    mock_client.table.return_value = mock_tbl
+    for method in ("select", "eq", "order", "limit"):
+        getattr(mock_tbl, method).return_value = mock_tbl
+    desc_rows = [
+        {
+            "snapshot_date": d_str,
+            "ticker": "NVDA",
+            "price": 100.0 + idx,
+            "retail_sentiment": float(idx),
+            "specialist_sentiment": float(idx + 5),
+            "post_volume": idx + 1,
+        }
+        for idx, d_str in reversed(list(enumerate(all_dates[-30:], start=15)))
+    ]
+    mock_tbl.execute.return_value = MagicMock(data=desc_rows)
+    supa = SupabaseStorage(url="https://demo.supabase.co", key="service_role_key", client=mock_client)
+    supa_hist = supa.get_sentiment_history("NVDA", days=30)
+    assert mock_tbl.order.call_args.kwargs["desc"] is True
+    assert [row["date"] for row in supa_hist] == all_dates[-30:]
+
+
+def test_sqlite_trade_ledger_and_tenant_isolation(tmp_path):
+    db_file = tmp_path / "trades.db"
+    t1 = SQLiteStorage(db_file, tenant_id="tenant_a")
+    t2 = SQLiteStorage(db_file, tenant_id="tenant_b")
+
+    t1.record_trade(
+        {
+            "client_order_id": "ord-1",
+            "mode": "paper",
+            "ticker": "AAPL",
+            "side": "BUY",
+            "quantity": 5,
+            "entry_price": 220.0,
+            "metadata": {"source": "test"},
+        }
+    )
+    assert len(t1.fetch_trades()) == 1
+    assert t1.fetch_trades()[0]["ticker"] == "AAPL"
+    assert t2.fetch_trades() == []
+
+
+def test_storage_cooldown_recovers_after_transient_outage(monkeypatch):
+    from data import storage as storage_mod
+
+    storage_mod._reset_storage_cache()
+    monkeypatch.setenv("SUPABASE_URL", "https://demo.supabase.co")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "service_role_key")
+
+    clock = [1000.0]
+    monkeypatch.setattr(storage_mod.time, "monotonic", lambda: clock[0])
+
+    calls = {"count": 0}
+    supa_instance = MagicMock(spec=SupabaseStorage)
+
+    def fake_probe(url, key, tenant_id):
+        calls["count"] += 1
+        return None if calls["count"] == 1 else supa_instance
+
+    monkeypatch.setattr(storage_mod, "_check_supabase_reachable", fake_probe)
+
+    # First call fails -> falls back to SQLite and enters 60s cooldown
+    eng1 = get_storage()
+    assert isinstance(eng1, SQLiteStorage)
+    assert calls["count"] == 1
+
+    # Within 60s cooldown -> does not re-probe Supabase
+    clock[0] = 1030.0
+    eng2 = get_storage()
+    assert isinstance(eng2, SQLiteStorage)
+    assert calls["count"] == 1
+
+    # After 60s cooldown -> re-probes and recovers SupabaseStorage
+    clock[0] = 1061.0
+    eng3 = get_storage()
+    assert eng3 is supa_instance
+    assert calls["count"] == 2
+    storage_mod._reset_storage_cache()

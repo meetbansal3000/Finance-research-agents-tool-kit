@@ -1,8 +1,8 @@
 """
 tools/day_trader_skill.py
-Zero-modification integration bridge to the Day Trader Skill repository
-(local clone at D:\\AI-Workspace\\Tools\\day-trader-skill or vendored fallback
-inside .agents/skills/day-trader-skill for cross-platform/CI execution).
+Zero-modification integration bridge to the vendored Day Trader Skill repository
+(.agents/skills/day-trader-skill for deterministic cross-platform/CI/Cloud execution,
+with optional DAY_TRADER_SKILL_DIR environment override).
 
 Loads and executes the unmodified core modules:
   - trader-entry/entry.py     (bar-by-bar ORB / level entry timing)
@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import datetime
 import importlib.util
+import logging
 import os
 import sys
 from typing import Any, Dict, List, Optional, Tuple
@@ -22,11 +23,12 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+logger = logging.getLogger(__name__)
+
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VENDORED_DAY_TRADER_SKILL_DIR = os.path.join(
     _REPO_ROOT, ".agents", "skills", "day-trader-skill"
 )
-_LEGACY_LOCAL_SKILL_DIR = r"D:\AI-Workspace\Tools\day-trader-skill"
 _REQUIRED_MODULE_PARTS: Tuple[Tuple[str, ...], ...] = (
     ("trader-entry", "entry.py"),
     ("trader-budget", "size.py"),
@@ -47,7 +49,6 @@ def _resolve_skill_dir(skill_dir: Optional[str] = None) -> str:
     candidates = [
         skill_dir,
         env_dir or None,
-        _LEGACY_LOCAL_SKILL_DIR,
         VENDORED_DAY_TRADER_SKILL_DIR,
     ]
     for cand in candidates:
@@ -453,9 +454,16 @@ class DayTraderSkillBridge:
             # permit margin debit when buying_power_usd explicitly covers the order.
             filtered = [r for r in reasons if not str(r).lower().startswith("cash:")]
             if len(filtered) != len(reasons):
+                logger.warning(
+                    "Margin buying power utilized for %s (%d shares @ %.2f, buying_power=%.2f).",
+                    sym,
+                    qty,
+                    px,
+                    eff_bp,
+                )
                 warnings.append("Margin buying power utilized (cash debit covered by leverage allowance).")
                 reasons = filtered
-        passed = (len(reasons) == 0) and (int(risk_res.get("block", 1)) == 0 or (allow_margin and len(reasons) == 0))
+        passed = len(reasons) == 0
         status_str = "PASS" if passed else str(r0.get("status") or "BLOCK")
         return {
             "available": True,
