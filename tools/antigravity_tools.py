@@ -295,6 +295,86 @@ def get_company_news(symbol: str, max_articles: int = 5) -> list[dict]:
         return [{"error": f"Failed to retrieve news for {symbol}: {str(e)}"}]
 
 
+def scrape_google_news_topics(
+    topics: Optional[list[str]] = None,
+    max_articles_per_topic: int = 15,
+) -> dict:
+    """Scrapes Google News topic feeds (Oxylabs scraper + RSS fallback) and extracts
+    trending stock tickers, VADER sentiment scores, and institutional catalysts.
+
+    Args:
+        topics: List of topic names ('BUSINESS', 'TECHNOLOGY', 'WORLD', 'US') or raw Google News topic IDs.
+        max_articles_per_topic: Maximum articles to return per topic.
+    """
+    try:
+        from tools.google_news_scraper import GoogleNewsScraper, aggregate_ticker_news_signals
+
+        chosen = topics or ["BUSINESS", "TECHNOLOGY"]
+        scraper = GoogleNewsScraper()
+        all_articles = []
+        for t in chosen:
+            all_articles.extend(scraper.scrape_topic(t, max_articles=max_articles_per_topic))
+        signals = aggregate_ticker_news_signals(all_articles)
+        return {
+            "topics": chosen,
+            "article_count": len(all_articles),
+            "discovered_tickers": sorted(signals.keys()),
+            "ticker_signals": signals,
+            "articles": [a.model_dump() for a in all_articles[:25]],
+        }
+    except Exception as e:
+        return {"error": f"Google News topic scrape failed: {str(e)}"}
+
+
+def get_google_news_due_diligence(symbol: str, max_articles: int = 5) -> dict:
+    """Runs targeted Google News due diligence for a ticker, returning headlines,
+    VADER sentiment (-1 to +1), bias label, and catalyst tags (EARNINGS, LITIGATION_RISK, etc.).
+    Note: Always cross-check news against quantitative/fundamental metrics before investing.
+
+    Args:
+        symbol: Stock ticker symbol (e.g. 'NVDA', 'AAPL').
+        max_articles: Maximum number of articles to inspect.
+    """
+    try:
+        from tools.google_news_scraper import fetch_ticker_due_diligence_news
+
+        return fetch_ticker_due_diligence_news(symbol, max_articles=max_articles)
+    except Exception as e:
+        return {"error": f"Google News due diligence failed for {symbol}: {str(e)}"}
+
+
+def oxylabs_web_search(query: str, max_results: int = 5, location: Optional[str] = None) -> dict:
+    """Runs a live web search via Oxylabs Web API (POST /v1/search).
+
+    Args:
+        query: Search query (1-2048 characters).
+        max_results: Maximum results (1-20).
+        location: Optional ISO 3166-1 alpha-2 country code (e.g. 'US', 'GB').
+    """
+    try:
+        from tools.oxylabs_web_api import OxylabsWebApiClient
+
+        return OxylabsWebApiClient().search(query=query, max_results=max_results, location=location)
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def oxylabs_scrape_page(url: str, location: Optional[str] = None) -> dict:
+    """Scrapes a single web page as clean Markdown via Oxylabs Web API (POST /v1/scrape)
+    with automatic JS-render and country-TLD retry recovery.
+
+    Args:
+        url: Absolute http/https URL to read.
+        location: Optional ISO 3166-1 alpha-2 country code.
+    """
+    try:
+        from tools.oxylabs_web_api import OxylabsWebApiClient
+
+        return OxylabsWebApiClient().scrape(url=url, fmt="markdown", location=location)
+    except Exception as e:
+        return {"error": str(e)}
+
+
 def construct_markowitz_portfolio(
     symbols: list[str],
     total_capital: float = 100000.0,
@@ -373,6 +453,10 @@ ANTIGRAVITY_FINANCE_TOOLS = [
     manage_portfolio,
     calculate_asset_allocation,
     get_company_news,
+    scrape_google_news_topics,
+    get_google_news_due_diligence,
+    oxylabs_web_search,
+    oxylabs_scrape_page,
     construct_markowitz_portfolio,
     backtest_ma_crossover,
 ]

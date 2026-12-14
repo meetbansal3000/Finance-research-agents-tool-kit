@@ -542,6 +542,9 @@ class AutoPilotConfig:
     enable_trailing_stop: bool = True
     enable_chart_breakdown_exit: bool = False
     enable_ai_committee_gate: bool = True
+    enable_news_discovery: bool = True
+    enable_news_due_diligence: bool = True
+    news_cache_ttl_minutes: int = 15
     enable_mc_decision_engine: bool = True
     mc_fast_tick_invest: bool = True
     mc_paths: int = 2000
@@ -668,6 +671,22 @@ def audit_candidate_reasoning(
         if op.get("committee_verdict") != "APPROVED" or float(op.get("expected_pnl_usd", 0.0)) <= 0:
             failures.append(f"Scanner verdict {op.get('committee_verdict')} not APPROVED")
 
+    news_sent = float(op.get("news_sentiment", 0.0) or 0.0)
+    news_cnt = int(op.get("news_count", 0) or 0)
+    news_cats = set(op.get("news_catalysts") or [])
+    news_bias = str(op.get("news_bias") or "NEUTRAL_NEWS").upper()
+    if getattr(cfg, "enable_news_due_diligence", True) and news_cnt > 0:
+        if bias == "LONG" and ((news_cnt >= 2 and news_sent <= -0.35) or ("LITIGATION_RISK" in news_cats and news_sent <= -0.20)):
+            if cand_verdict != "BUY_CONFIRMED":
+                failures.append(
+                    f"News due diligence flag: bearish catalyst ({news_sent:+.2f}, {sorted(news_cats) or ['HEADLINES']}) requires AI Committee confirmation"
+                )
+        elif bias == "SHORT" and news_cnt >= 2 and news_sent >= 0.35:
+            if cand_verdict != "BUY_CONFIRMED":
+                failures.append(
+                    f"News due diligence flag: bullish news surge ({news_sent:+.2f}) contradicts SHORT setup"
+                )
+
     eligible = len(failures) == 0
 
     bypass_gaps: List[str] = []
@@ -676,6 +695,11 @@ def audit_candidate_reasoning(
     else:
         if mc_win < 52.0 or mc_ret < 1.0 or mc_sharpe < 0.10:
             bypass_gaps.append(f"MC edge below strict threshold (win={mc_win:.1f}%, ret={mc_ret:.2f}%, sharpe={mc_sharpe:.3f})")
+        if getattr(cfg, "enable_news_due_diligence", True) and news_cnt > 0:
+            if bias == "LONG" and news_sent <= -0.20:
+                bypass_gaps.append(f"adverse news sentiment ({news_sent:+.2f}) blocks DayTraderSkill bypass")
+            elif bias == "SHORT" and news_sent >= 0.20:
+                bypass_gaps.append(f"bullish news sentiment ({news_sent:+.2f}) blocks DayTraderSkill bypass")
         if bias == "LONG":
             if trend not in ("UPTREND", "BULLISH_BREAKOUT"):
                 bypass_gaps.append(f"trend {trend} not UPTREND/BULLISH_BREAKOUT")
@@ -708,6 +732,10 @@ def audit_candidate_reasoning(
         "mc_sharpe_est": round(mc_sharpe, 3),
         "ai_candidate_verdict": cand_verdict or "UNREVIEWED",
         "ai_position_action": pos_action or "NONE",
+        "news_sentiment": round(news_sent, 3),
+        "news_bias": news_bias,
+        "news_count": news_cnt,
+        "news_catalysts": sorted(news_cats),
         "failures": failures,
         "bypass_gaps": bypass_gaps,
     }
@@ -1497,6 +1525,23 @@ class AutoPortfolioManager:
             discovered = discover_live_market_movers(max_per_bucket=8)
             dw["last_discovery_ts"] = now_ts
 
+        news_discovered: List[str] = []
+        if getattr(cfg, "enable_news_discovery", True):
+            try:
+                from tools.google_news_scraper import get_cached_market_news_intel
+                known_u = set(DEFAULT_LONG_CANDIDATES) | set(DEFAULT_SHORT_CANDIDATES) | set(dw.get("longs") or [])
+                news_ttl = max(300.0, float(getattr(cfg, "news_cache_ttl_minutes", 15) or 15) * 60.0)
+                n_intel = get_cached_market_news_intel(
+                    known_universe=known_u,
+                    ttl_seconds=news_ttl,
+                )
+                for sym in (n_intel.get("discovered_tickers") or [])[:12]:
+                    su = str(sym or "").strip().upper()
+                    if _is_us_tradable_symbol(su):
+                        news_discovered.append(su)
+            except Exception:
+                news_discovered = []
+
         ext_syms = _load_external_watchlist_symbols()
         max_longs = max(15, int(getattr(cfg, "watchlist_max_long_candidates", 45) or 45))
         max_shorts = max(8, int(getattr(cfg, "watchlist_max_short_candidates", 18) or 18))
@@ -1505,6 +1550,7 @@ class AutoPortfolioManager:
             list(CORE_BENCHMARK_SYMBOLS)
             + ext_syms
             + discovered["longs"]
+            + news_discovered
             + list(dw.get("longs") or [])
             + list(DEFAULT_LONG_CANDIDATES)
         ))[:max_longs]
@@ -1515,7 +1561,7 @@ class AutoPortfolioManager:
             + list(DEFAULT_SHORT_CANDIDATES)
         ))[:max_shorts]
 
-        if discovered["longs"] or discovered["shorts"] or (now_ts - last_disc) >= refresh_sec:
+        if discovered["longs"] or discovered["shorts"] or news_discovered or (now_ts - last_disc) >= refresh_sec:
             dw["longs"] = merged_longs
             dw["shorts"] = merged_shorts
             save_dynamic_watchlist(dw, self.dynamic_watchlist_path)
@@ -1526,6 +1572,7 @@ class AutoPortfolioManager:
             "short_count": len(merged_shorts),
             "discovered_longs": discovered["longs"],
             "discovered_shorts": discovered["shorts"],
+            "discovered_news_tickers": news_discovered,
         }
 
     def revise_dynamic_watchlist(
@@ -1754,6 +1801,19 @@ class AutoPortfolioManager:
             else None
         )
 
+        news_signals_map: Dict[str, Dict[str, Any]] = {}
+        if is_live_scan and getattr(cfg, "enable_news_due_diligence", True):
+            try:
+                from tools.google_news_scraper import get_cached_market_news_intel
+                news_ttl = max(300.0, float(getattr(cfg, "news_cache_ttl_minutes", 15) or 15) * 60.0)
+                n_intel = get_cached_market_news_intel(
+                    known_universe=set(all_cands),
+                    ttl_seconds=news_ttl,
+                )
+                news_signals_map = dict(n_intel.get("ticker_signals") or {})
+            except Exception:
+                news_signals_map = {}
+
         opportunities: List[Dict[str, Any]] = []
         mc_specs: List[Dict[str, Any]] = []
         mc_stats_update: Dict[str, Dict[str, Any]] = {}
@@ -1830,6 +1890,11 @@ class AutoPortfolioManager:
                 "gs_var_95_pct": float(gs_metrics.get("var_95_daily_pct", 0.0) or 0.0),
                 "gs_beta": gs_metrics.get("beta_vs_benchmark"),
                 "gs_engine": gs_metrics.get("engine_tag", "UNAVAILABLE"),
+                "news_count": int((news_signals_map.get(sym) or {}).get("news_count", 0) or 0),
+                "news_sentiment": float((news_signals_map.get(sym) or {}).get("news_sentiment", 0.0) or 0.0),
+                "news_bias": str((news_signals_map.get(sym) or {}).get("news_bias") or "NEUTRAL_NEWS"),
+                "news_catalysts": list((news_signals_map.get(sym) or {}).get("catalysts") or []),
+                "news_headlines": list((news_signals_map.get(sym) or {}).get("headlines") or []),
                 "rationale": scan_res["rationale"],
             })
 

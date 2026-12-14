@@ -30,6 +30,7 @@ The system operates as an autonomous committee of specialized agents:
 - **WeeklyBriefing (`tools/weekly_briefing.py`):** Compiles weekly institutional digests across watchlist assets and earnings updates.
 - **DecisionJournal (`tools/decision_journal.py`):** Records investment committee decisions with cryptographic HMAC hash and review dates.
 - **BacktestSandbox (`tools/backtest.py`):** Multi-factor screening and quantitative backtesting engine featuring cuOpt QP portfolio variance minimization vs SPY.
+- **GoogleNewsScraper (`tools/google_news_scraper.py`, `.agents/skills/google-news-scraper/SKILL.md`):** Oxylabs Google News topic scraper with automatic Google News RSS fallback, ticker/catalyst extraction, VADER sentiment scoring, and AI Committee due diligence integration (news never overrides quantitative/technical gates).
 - **CodexBridge (`tools/codex_bridge.py`):** Connects Autonomous Agents and OpenAI Codex CLI for cross-agent code reviews, dual verification, and automated audits.
 - **RStudioBridge (`tools/r_bridge.py`, `r_studio/agent_bridge.R`):** Connects Python agents to native R 4.6.1 for Monte Carlo DCF simulations, portfolio QP, and CVRP supply chain logistics.
 

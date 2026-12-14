@@ -561,10 +561,37 @@ def _render_live_monitor_body(
                 "Half-Kelly": f"{float(op.get('mc_kelly_pct', op['half_kelly_pct'])):.1f}%",
                 "RSI 14": op["rsi14"],
                 "Trend": op["trend"],
+                "News": f"{str(op.get('news_bias', 'NEUTRAL_NEWS')).replace('_NEWS', '')} ({float(op.get('news_sentiment', 0.0)):+.2f})" if int(op.get("news_count", 0) or 0) > 0 else "—",
                 "Verdict": op["committee_verdict"],
                 "AI Gate": ai_c_lbl,
             })
         st.dataframe(pd.DataFrame(opp_rows), use_container_width=True, hide_index=True)
+
+        with st.expander("📰 Google News Discovery & AI Committee Due Diligence Feed", expanded=False):
+            try:
+                from tools.google_news_scraper import get_cached_market_news_intel
+                news_intel = get_cached_market_news_intel(ttl_seconds=900.0)
+                arts = (news_intel.get("articles") or [])[:12]
+                disc_t = news_intel.get("discovered_tickers") or []
+                if disc_t:
+                    st.caption(f"Discovered Tickers (subject to MC + Technical + AI Committee DD): `{', '.join(disc_t[:15])}`")
+                if arts:
+                    n_rows = [
+                        {
+                            "Topic": a.get("topic", "BUSINESS"),
+                            "Tickers": ", ".join(a.get("tickers") or []) or "—",
+                            "Sentiment": f"{float(a.get('sentiment_score', 0.0)):+.2f}",
+                            "Catalysts": ", ".join(a.get("catalysts") or []) or "—",
+                            "Headline": a.get("title", ""),
+                            "Source": a.get("source") or "Google News",
+                        }
+                        for a in arts
+                    ]
+                    st.dataframe(pd.DataFrame(n_rows), use_container_width=True, hide_index=True)
+                else:
+                    st.info("No cached Google News articles yet. Run a Full Cycle to refresh.")
+            except Exception as exc:
+                st.warning(f"News feed unavailable: {exc}")
 
         approved_candidates = [
             op for op in opportunities
@@ -720,6 +747,8 @@ def render_auto_portfolio_monitor() -> None:
                 trail_on = st.toggle("Enable Trailing Profit Lock", value=cfg.enable_trailing_stop, key="ap_r_trail")
                 brk_exit = st.toggle("Auto-Exit on Chart Breakdown", value=cfg.enable_chart_breakdown_exit, key="ap_r_brk")
                 ai_gate = st.toggle("Enable AI Committee Gate", value=cfg.enable_ai_committee_gate, key="ap_r_aigate")
+                news_disc_on = st.toggle("📰 Google News Discovery (Oxylabs)", value=getattr(cfg, "enable_news_discovery", True), key="ap_r_news_disc")
+                news_dd_on = st.toggle("🔍 News Due Diligence Gate", value=getattr(cfg, "enable_news_due_diligence", True), key="ap_r_news_dd")
             st.markdown("---")
             mc_c1, mc_c2, mc_c3, mc_c4 = st.columns(4)
             with mc_c1:
@@ -765,6 +794,8 @@ def render_auto_portfolio_monitor() -> None:
             "enable_trailing_stop": bool(trail_on),
             "enable_chart_breakdown_exit": bool(brk_exit),
             "enable_ai_committee_gate": bool(ai_gate),
+            "enable_news_discovery": bool(news_disc_on),
+            "enable_news_due_diligence": bool(news_dd_on),
             "enable_mc_decision_engine": bool(mc_engine_on),
             "mc_fast_tick_invest": bool(mc_fast_invest),
             "mc_paths": int(mc_paths_val),

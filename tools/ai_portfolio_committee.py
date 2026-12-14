@@ -325,6 +325,47 @@ class AIPortfolioCommittee:
             )
         ][:5]
 
+        # Enrich focus positions and candidates with cached/targeted Google News due diligence
+        news_intel: Dict[str, Any] = {}
+        is_prod_run = os.path.abspath(self.cache_path) == os.path.abspath(DEFAULT_AI_CACHE_PATH)
+        fetch_ticker_due_diligence_news = None
+        if is_prod_run:
+            try:
+                from tools.google_news_scraper import (
+                    fetch_ticker_due_diligence_news as _fetch_dd,
+                    get_cached_market_news_intel,
+                )
+                fetch_ticker_due_diligence_news = _fetch_dd
+                news_intel = get_cached_market_news_intel(ttl_seconds=900.0)
+            except Exception:
+                fetch_ticker_due_diligence_news = None
+
+        def _get_news_ctx(sym: str, existing_obj: Dict[str, Any]) -> Dict[str, Any]:
+            if existing_obj.get("news_headlines") or existing_obj.get("news_count"):
+                return {
+                    "news_sentiment": float(existing_obj.get("news_sentiment", 0.0) or 0.0),
+                    "news_bias": existing_obj.get("news_bias", "NEUTRAL_NEWS"),
+                    "news_catalysts": list(existing_obj.get("news_catalysts") or []),
+                    "news_headlines": list(existing_obj.get("news_headlines") or [])[:3],
+                }
+            if fetch_ticker_due_diligence_news is not None and sym:
+                try:
+                    dd = fetch_ticker_due_diligence_news(sym, max_articles=4, cached_intel=news_intel)
+                    return {
+                        "news_sentiment": float(dd.get("news_sentiment", 0.0) or 0.0),
+                        "news_bias": dd.get("news_bias", "NEUTRAL_NEWS"),
+                        "news_catalysts": list(dd.get("catalysts") or []),
+                        "news_headlines": list(dd.get("headlines") or [])[:3],
+                    }
+                except Exception:
+                    pass
+            return {
+                "news_sentiment": 0.0,
+                "news_bias": "NEUTRAL_NEWS",
+                "news_catalysts": [],
+                "news_headlines": [],
+            }
+
         pos_brief = [
             {
                 "symbol": e.get("symbol"),
@@ -336,12 +377,14 @@ class AIPortfolioCommittee:
                 "trend": e.get("trend"),
                 "momentum": e.get("momentum_score"),
                 "signal": e.get("trigger_type"),
+                **_get_news_ctx(str(e.get("symbol") or ""), e),
             }
             for e in focus_positions
         ]
         cand_brief = [
             {
                 "ticker": c.get("ticker"),
+                "bias": c.get("bias", "LONG"),
                 "spot": c.get("spot_price"),
                 "pop_cf_pct": c.get("pop_cf_pct"),
                 "expected_pnl_usd": c.get("expected_pnl_usd"),
@@ -349,6 +392,7 @@ class AIPortfolioCommittee:
                 "rsi14": c.get("rsi14"),
                 "trend": c.get("trend"),
                 "momentum": c.get("momentum_score"),
+                **_get_news_ctx(str(c.get("ticker") or ""), c),
             }
             for c in focus_candidates
         ]
@@ -356,6 +400,10 @@ class AIPortfolioCommittee:
         var_rep = quant_summary.get("var_report", {})
         sys_prompt = (
             "You are an institutional multi-agent portfolio risk & trading committee. "
+            "Conduct independent due diligence by cross-checking breaking Google News headlines, sentiment, "
+            "and catalysts against quantitative metrics (pop_cf_pct, expected_pnl_usd, cf_var_99_pct, rsi14, trend, momentum). "
+            "NEVER follow news hype blindly: VETO candidates where news is hype-only with weak technicals/MC, "
+            "or where severe negative catalysts (litigation, SEC/DOJ probe, guidance cut) contradict a bullish chart. "
             "Respond strictly in valid JSON with keys: "
             "'portfolio_stance' (RISK_ON|NEUTRAL|DEFENSIVE), "
             "'summary' (1-2 concise sentences), "
@@ -372,37 +420,59 @@ class AIPortfolioCommittee:
 
         llm_out = self._call_fast_llm_json(sys_prompt, user_prompt)
 
-        # Deterministic quant fallback if LLM endpoints are offline/rate-limited
+        # Deterministic quant + news due diligence fallback if LLM endpoints are offline/rate-limited
         if not llm_out:
             pos_map: Dict[str, Any] = {}
             for p in pos_brief:
                 sig = p["signal"]
+                n_sent = float(p.get("news_sentiment", 0.0) or 0.0)
                 if sig in ("STOP_LOSS", "CHART_BREAKDOWN", "RISK_WARNING"):
                     act, conf = "TIGHTEN_STOP", 78
                 elif sig in ("TAKE_PROFIT", "TRAILING_LOCK", "OVERBOUGHT_LOCK", "PROFIT_RUNNING"):
                     act, conf = "TAKE_PROFIT" if sig != "PROFIT_RUNNING" else "HOLD", 80
+                elif n_sent <= -0.35 and str(p.get("side") or "LONG").upper() == "LONG":
+                    act, conf = "TIGHTEN_STOP", 74
                 else:
                     act, conf = "HOLD", 70
                 pos_map[p["symbol"]] = {
                     "action": act,
                     "confidence": conf,
-                    "reason": f"Quant fallback: {p['trend']} (RSI14={p['rsi14']}, PnL={p['pnl_pct']}%)",
+                    "reason": f"Quant+News fallback: {p['trend']} (RSI14={p['rsi14']}, PnL={p['pnl_pct']}%, News={n_sent:+.2f})",
                 }
             cand_map: Dict[str, Any] = {}
             for c in cand_brief:
-                verdict = "BUY_CONFIRMED" if float(c["momentum"]) >= 55 and float(c["rsi14"]) < 75 else "CAUTION"
+                n_sent = float(c.get("news_sentiment", 0.0) or 0.0)
+                cats = set(c.get("news_catalysts") or [])
+                c_bias = str(c.get("bias") or "LONG").upper()
+                mom = float(c.get("momentum") or 50.0)
+                rsi = float(c.get("rsi14") or 50.0)
+                if c_bias == "LONG" and (n_sent <= -0.35 or ("LITIGATION_RISK" in cats and n_sent <= -0.20)):
+                    verdict = "VETO"
+                    conf = 82
+                elif c_bias == "SHORT" and n_sent >= 0.35:
+                    verdict = "VETO"
+                    conf = 80
+                elif mom >= 55 and rsi < 75 and (c_bias != "LONG" or n_sent > -0.20):
+                    verdict = "BUY_CONFIRMED"
+                    conf = int(min(92, max(50, float(c.get("pop_cf_pct") or 55.0) + (5 if n_sent >= 0.20 else 0))))
+                else:
+                    verdict = "CAUTION"
+                    conf = int(min(85, max(50, float(c.get("pop_cf_pct") or 50.0))))
                 cand_map[c["ticker"]] = {
                     "verdict": verdict,
-                    "confidence": int(min(90, max(50, c["pop_cf_pct"]))),
-                    "reason": f"Quant fallback: POP_CF={c['pop_cf_pct']}%, EV=${c['expected_pnl_usd']:,.0f}, Trend={c['trend']}",
+                    "confidence": conf,
+                    "reason": (
+                        f"Quant+News DD: POP_CF={c['pop_cf_pct']}%, EV=${float(c['expected_pnl_usd'] or 0):,.0f}, "
+                        f"Trend={c['trend']}, News={n_sent:+.2f} ({c.get('news_bias', 'NEUTRAL_NEWS')})"
+                    ),
                 }
             llm_out = {
                 "portfolio_stance": "DEFENSIVE" if float(var_rep.get("var_99_pct") or 0.0) > 3.5 else "NEUTRAL",
-                "summary": "Deterministic Risk Officer & Technical Committee synthesis (LLM endpoint offline/skipped).",
+                "summary": "Deterministic Risk Officer, Technical & News Due Diligence synthesis (LLM endpoint offline/skipped).",
                 "positions": pos_map,
                 "candidates": cand_map,
                 "_model": "deterministic-committee",
-                "_provider": "Local Quant Agents",
+                "_provider": "Local Quant + News DD Agents",
             }
 
         payload = {
