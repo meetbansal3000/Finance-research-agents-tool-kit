@@ -373,11 +373,11 @@ def extract_tickers_from_text(text: str, known_universe: Optional[set[str]] = No
         if sym not in _NON_TICKER_STOPWORDS and sym.isalpha():
             found.append(sym)
 
-    # 3. Known company names -> ticker
+    # 3. Known company names -> ticker (preserve share-class suffix as Yahoo-safe hyphen, e.g. BRK.B -> BRK-B)
     for company, sym in COMPANY_TO_TICKER.items():
         if re.search(rf"\b{re.escape(company)}\b", upper_text):
-            clean_sym = sym.split(".")[0]
-            if clean_sym.isalpha():
+            clean_sym = sym.replace(".", "-") if "." in sym else sym
+            if re.fullmatch(r"[A-Z]{1,5}(?:-[A-Z])?", clean_sym):
                 found.append(clean_sym)
 
     # 4. Known universe symbols appearing as standalone uppercase tokens in original text
@@ -386,7 +386,9 @@ def extract_tickers_from_text(text: str, known_universe: Optional[set[str]] = No
             if tok in known_universe and tok not in _NON_TICKER_STOPWORDS:
                 found.append(tok)
 
-    return list(dict.fromkeys(found))
+    # Normalize bare "BRK" (from headlines like "$BRK" or "(BRK)") to Yahoo-valid "BRK-B"
+    normalized = ["BRK-B" if sym == "BRK" else sym for sym in found]
+    return list(dict.fromkeys(normalized))
 
 
 def classify_catalysts(text: str) -> List[str]:

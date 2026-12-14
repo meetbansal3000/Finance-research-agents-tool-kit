@@ -959,7 +959,29 @@ def _is_us_tradable_symbol(sym: str) -> bool:
         return False
     if "." in s or "=" in s or "^" in s or "/" in s:
         return False
+    if "-" in s:
+        base, suffix = s.split("-", 1)
+        return 1 <= len(base) <= 5 and base.isalpha() and len(suffix) == 1 and suffix.isalpha()
     return s.isalpha()
+
+
+_YF_SYMBOL_ALIASES: Dict[str, str] = {
+    "BRK": "BRK-B",
+    "BRK.B": "BRK-B",
+    "BRK.A": "BRK-A",
+}
+
+
+def _normalize_yf_symbol(sym: str) -> str:
+    """Normalize broker/news ticker variants (e.g., BRK, BRK.B) to Yahoo Finance format (BRK-B)."""
+    s = str(sym or "").strip().upper()
+    if s in _YF_SYMBOL_ALIASES:
+        return _YF_SYMBOL_ALIASES[s]
+    if "." in s and len(s) <= 7:
+        base, suffix = s.split(".", 1)
+        if 1 <= len(base) <= 5 and len(suffix) == 1 and base.isalpha() and suffix.isalpha():
+            return f"{base}-{suffix}"
+    return s
 
 
 def _load_external_watchlist_symbols() -> List[str]:
@@ -1106,9 +1128,11 @@ def batch_fetch_ohlcv(
             return {k: v.copy() for k, v in cached[1].items()}
 
     out: Dict[str, pd.DataFrame] = {}
+    yf_map: Dict[str, str] = {sym: _normalize_yf_symbol(sym) for sym in clean}
+    yf_clean = sorted(set(yf_map.values()))
     try:
         raw = yf.download(
-            tickers=clean if len(clean) > 1 else clean[0],
+            tickers=yf_clean if len(yf_clean) > 1 else yf_clean[0],
             period=period,
             interval=interval,
             group_by="ticker",
@@ -1116,11 +1140,11 @@ def batch_fetch_ohlcv(
             progress=False,
             auto_adjust=False,
         )
-        single_mode = len(clean) == 1
-        for sym in clean:
-            df = _extract_ticker_df(raw, sym, single_mode=single_mode)
+        single_mode = len(yf_clean) == 1
+        for orig_sym, yf_sym in yf_map.items():
+            df = _extract_ticker_df(raw, yf_sym, single_mode=single_mode)
             if not df.empty:
-                out[sym] = df
+                out[orig_sym] = df
     except Exception:
         pass
 
