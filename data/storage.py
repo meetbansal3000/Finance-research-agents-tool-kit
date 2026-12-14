@@ -42,6 +42,10 @@ class StorageWriteError(RuntimeError):
     """Raised when a critical persistence write fails on the active storage backend."""
 
 
+class StorageUnavailableError(RuntimeError):
+    """Raised when strict_cloud=True and the configured cloud storage backend is unreachable."""
+
+
 def get_tenant_id(tenant_id: Optional[str] = None) -> str:
     """Resolve active tenant_id from explicit argument or TENANT_ID environment/secret."""
     if tenant_id is not None and str(tenant_id).strip():
@@ -895,7 +899,12 @@ def _check_supabase_reachable(url: str, key: str, tenant_id: str) -> Optional[Su
         return None
 
 
-def _cached_default_storage(url: str, key: str, tenant_id: Optional[str] = None) -> StorageBackend:
+def _cached_default_storage(
+    url: str,
+    key: str,
+    tenant_id: Optional[str] = None,
+    strict_cloud: bool = False,
+) -> StorageBackend:
     global _SUPABASE_COOLDOWN_UNTIL
     resolved_tenant = get_tenant_id(tenant_id)
     if url and key:
@@ -910,6 +919,14 @@ def _cached_default_storage(url: str, key: str, tenant_id: Optional[str] = None)
                 return supa
             with _STORAGE_LOCK:
                 _SUPABASE_COOLDOWN_UNTIL = time.monotonic() + SUPABASE_RETRY_COOLDOWN_SECONDS
+        if strict_cloud:
+            raise StorageUnavailableError(
+                "Supabase is unreachable while strict_cloud=True; refusing silent SQLite fallback."
+            )
+    elif strict_cloud and url:
+        raise StorageUnavailableError(
+            "SUPABASE_URL is configured but Supabase API key is missing while strict_cloud=True."
+        )
 
     with _STORAGE_LOCK:
         if resolved_tenant not in _DEFAULT_SQLITE_SINGLETON:
@@ -922,15 +939,22 @@ def _cached_default_storage(url: str, key: str, tenant_id: Optional[str] = None)
 _cached_default_storage.clear = _reset_storage_cache  # type: ignore[attr-defined]
 
 
-def get_storage(db_path: Optional[Path] = None, tenant_id: Optional[str] = None) -> StorageBackend:
+def get_storage(
+    db_path: Optional[Path] = None,
+    tenant_id: Optional[str] = None,
+    strict_cloud: bool = False,
+) -> StorageBackend:
     """
     Factory returning `SupabaseStorage` when valid credentials exist and are reachable,
     else `SQLiteStorage` (with a 60s failure cooldown so Supabase recovers automatically
-    after transient outages). Explicit non-default `db_path` returns isolated
-    `SQLiteStorage(db_path)` for unit tests.
+    after transient outages). When `strict_cloud=True` and `SUPABASE_URL` is configured,
+    fails closed by raising `StorageUnavailableError` instead of falling back to SQLite.
+    Explicit non-default `db_path` returns isolated `SQLiteStorage(db_path)` for unit tests.
     """
     resolved_tenant = get_tenant_id(tenant_id)
     if db_path is not None and Path(db_path).resolve() != DEFAULT_DB_PATH.resolve():
         return SQLiteStorage(Path(db_path), tenant_id=resolved_tenant)
     url, key = get_supabase_credentials()
-    return _cached_default_storage(url, key, tenant_id=resolved_tenant)
+    return _cached_default_storage(
+        url, key, tenant_id=resolved_tenant, strict_cloud=strict_cloud
+    )
