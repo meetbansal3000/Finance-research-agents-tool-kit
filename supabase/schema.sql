@@ -172,3 +172,16 @@ CREATE POLICY portfolio_snapshots_tenant_all ON portfolio_snapshots
     FOR ALL TO authenticated
     USING (tenant_id = auth.uid()::text)
     WITH CHECK (tenant_id = auth.uid()::text);
+
+-- Grant backend service_role privileges on public tables and sequences
+GRANT USAGE ON SCHEMA public TO service_role;
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
+  public.sentiment_cache,
+  public.sentiment_snapshots,
+  public.signal_ledger,
+  public.trade_ledger,
+  public.portfolio_snapshots
+TO service_role;
+
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO service_role;
