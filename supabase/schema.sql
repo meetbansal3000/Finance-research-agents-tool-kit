@@ -105,6 +105,56 @@ CREATE INDEX IF NOT EXISTS idx_portfolio_snapshots_tenant_at
     ON portfolio_snapshots (tenant_id, snapshot_at DESC);
 
 
+-- 6. Chart Engine Analysis Audit & Learning Loop
+CREATE TABLE IF NOT EXISTS chart_analyses (
+    id BIGSERIAL PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    ticker TEXT NOT NULL,
+    timeframe TEXT NOT NULL,
+    lookback TEXT NOT NULL,
+    regime TEXT NOT NULL,
+    patterns_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    sr_zones_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    forecast_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    vision_review_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    provider_used TEXT,
+    strategy_selected TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    realized_price_horizon DOUBLE PRECISION,
+    direction_hit BOOLEAN
+);
+
+CREATE INDEX IF NOT EXISTS idx_chart_analyses_tenant_ticker_created
+    ON chart_analyses (tenant_id, ticker, created_at DESC);
+
+
+-- 7. Semi-Auto & Auto-Paper Pending Trade Setups Queue
+CREATE TABLE IF NOT EXISTS pending_trade_setups (
+    id BIGSERIAL PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    symbol TEXT NOT NULL,
+    timeframe TEXT NOT NULL,
+    strategy_id TEXT NOT NULL,
+    side TEXT NOT NULL CHECK (side IN ('BUY', 'SELL')),
+    entry DOUBLE PRECISION NOT NULL,
+    stop_loss DOUBLE PRECISION NOT NULL,
+    take_profit DOUBLE PRECISION NOT NULL,
+    qty DOUBLE PRECISION NOT NULL,
+    status TEXT NOT NULL DEFAULT 'PENDING_APPROVAL' CHECK (
+        status IN ('PENDING_APPROVAL', 'APPROVED', 'REJECTED', 'EXECUTED', 'EXPIRED')
+    ),
+    client_order_id TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    decided_at TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_pending_trade_setups_tenant_status
+    ON pending_trade_setups (tenant_id, status, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_pending_trade_setups_tenant_symbol
+    ON pending_trade_setups (tenant_id, symbol, created_at DESC);
+
+
 -- =============================================================================
 -- Row Level Security (RLS)
 -- Enabled on all five tables so anonymous browser/client tokens have zero
@@ -117,6 +167,8 @@ ALTER TABLE sentiment_snapshots ENABLE ROW LEVEL SECURITY;
 ALTER TABLE signal_ledger ENABLE ROW LEVEL SECURITY;
 ALTER TABLE trade_ledger ENABLE ROW LEVEL SECURITY;
 ALTER TABLE portfolio_snapshots ENABLE ROW LEVEL SECURITY;
+ALTER TABLE chart_analyses ENABLE ROW LEVEL SECURITY;
+ALTER TABLE pending_trade_setups ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS sentiment_cache_tenant_select ON sentiment_cache;
 CREATE POLICY sentiment_cache_tenant_select ON sentiment_cache
@@ -173,6 +225,28 @@ CREATE POLICY portfolio_snapshots_tenant_all ON portfolio_snapshots
     USING (tenant_id = auth.uid()::text)
     WITH CHECK (tenant_id = auth.uid()::text);
 
+DROP POLICY IF EXISTS chart_analyses_tenant_select ON chart_analyses;
+CREATE POLICY chart_analyses_tenant_select ON chart_analyses
+    FOR SELECT TO authenticated
+    USING (tenant_id = auth.uid()::text);
+
+DROP POLICY IF EXISTS chart_analyses_tenant_all ON chart_analyses;
+CREATE POLICY chart_analyses_tenant_all ON chart_analyses
+    FOR ALL TO authenticated
+    USING (tenant_id = auth.uid()::text)
+    WITH CHECK (tenant_id = auth.uid()::text);
+
+DROP POLICY IF EXISTS pending_trade_setups_tenant_select ON pending_trade_setups;
+CREATE POLICY pending_trade_setups_tenant_select ON pending_trade_setups
+    FOR SELECT TO authenticated
+    USING (tenant_id = auth.uid()::text);
+
+DROP POLICY IF EXISTS pending_trade_setups_tenant_all ON pending_trade_setups;
+CREATE POLICY pending_trade_setups_tenant_all ON pending_trade_setups
+    FOR ALL TO authenticated
+    USING (tenant_id = auth.uid()::text)
+    WITH CHECK (tenant_id = auth.uid()::text);
+
 -- Grant backend service_role privileges on public tables and sequences
 GRANT USAGE ON SCHEMA public TO service_role;
 
@@ -181,7 +255,9 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
   public.sentiment_snapshots,
   public.signal_ledger,
   public.trade_ledger,
-  public.portfolio_snapshots
+  public.portfolio_snapshots,
+  public.chart_analyses,
+  public.pending_trade_setups
 TO service_role;
 
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO service_role;

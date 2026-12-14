@@ -42,6 +42,10 @@ class StorageWriteError(RuntimeError):
     """Raised when a critical persistence write fails on the active storage backend."""
 
 
+class StorageUnavailableError(RuntimeError):
+    """Raised when strict_cloud=True and the configured cloud storage backend is unreachable."""
+
+
 def get_tenant_id(tenant_id: Optional[str] = None) -> str:
     """Resolve active tenant_id from explicit argument or TENANT_ID environment/secret."""
     if tenant_id is not None and str(tenant_id).strip():
@@ -145,6 +149,51 @@ class StorageBackend(ABC):
         ticker: Optional[str] = None,
         limit: int = 100,
     ) -> List[Dict[str, Any]]:
+        ...
+
+    @abstractmethod
+    def record_chart_analysis(self, analysis: Dict[str, Any]) -> Optional[int]:
+        ...
+
+    @abstractmethod
+    def fetch_chart_analyses(
+        self,
+        ticker: Optional[str] = None,
+        timeframe: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        ...
+
+    @abstractmethod
+    def update_chart_analysis_outcome(
+        self,
+        analysis_id: int,
+        realized_price_horizon: float,
+        direction_hit: bool,
+    ) -> bool:
+        ...
+
+    @abstractmethod
+    def record_pending_setup(self, setup: Dict[str, Any]) -> Optional[int]:
+        ...
+
+    @abstractmethod
+    def fetch_pending_setups(
+        self,
+        status: Optional[str] = None,
+        symbol: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        ...
+
+    @abstractmethod
+    def update_pending_setup_status(
+        self,
+        setup_id: int,
+        status: str,
+        client_order_id: Optional[str] = None,
+        decided_at: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
         ...
 
 
@@ -269,6 +318,47 @@ class SQLiteStorage(StorageBackend):
                 """
             )
             # Migrate pre-Phase-2 SQLite tables that lack tenant_id
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS chart_analyses (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
+                    ticker TEXT NOT NULL,
+                    timeframe TEXT NOT NULL,
+                    lookback TEXT NOT NULL,
+                    regime TEXT NOT NULL,
+                    patterns_json TEXT NOT NULL DEFAULT '[]',
+                    sr_zones_json TEXT NOT NULL DEFAULT '{}',
+                    forecast_json TEXT NOT NULL DEFAULT '{}',
+                    vision_review_json TEXT NOT NULL DEFAULT '{}',
+                    provider_used TEXT,
+                    strategy_selected TEXT,
+                    created_at TEXT NOT NULL,
+                    realized_price_horizon REAL,
+                    direction_hit INTEGER
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS pending_trade_setups (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
+                    symbol TEXT NOT NULL,
+                    timeframe TEXT NOT NULL,
+                    strategy_id TEXT NOT NULL,
+                    side TEXT NOT NULL,
+                    entry REAL NOT NULL,
+                    stop_loss REAL NOT NULL,
+                    take_profit REAL NOT NULL,
+                    qty REAL NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'PENDING_APPROVAL',
+                    client_order_id TEXT,
+                    created_at TEXT NOT NULL,
+                    decided_at TEXT
+                )
+                """
+            )
             self._ensure_tenant_column(
                 conn, "sentiment_cache", "tenant_id, cache_key", "idx_sqlite_sentiment_cache_tenant_key"
             )
@@ -592,6 +682,261 @@ class SQLiteStorage(StorageBackend):
             )
         return results
 
+    def record_chart_analysis(self, analysis: Dict[str, Any]) -> Optional[int]:
+        try:
+            created_at = str(
+                analysis.get("created_at") or datetime.datetime.now(datetime.timezone.utc).isoformat()
+            )
+            dir_hit = analysis.get("direction_hit")
+            dir_hit_int = None if dir_hit is None else (1 if bool(dir_hit) else 0)
+            realized = (
+                float(analysis["realized_price_horizon"])
+                if analysis.get("realized_price_horizon") is not None
+                else None
+            )
+            with self._connection() as conn:
+                cur = conn.execute(
+                    """
+                    INSERT INTO chart_analyses (
+                        tenant_id, ticker, timeframe, lookback, regime,
+                        patterns_json, sr_zones_json, forecast_json, vision_review_json,
+                        provider_used, strategy_selected, created_at,
+                        realized_price_horizon, direction_hit
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        self.tenant_id,
+                        str(analysis["ticker"]).strip().upper(),
+                        str(analysis["timeframe"]).strip(),
+                        str(analysis.get("lookback") or "3mo").strip(),
+                        str(analysis["regime"]).strip(),
+                        json.dumps(analysis.get("patterns_json") or []),
+                        json.dumps(analysis.get("sr_zones_json") or {}),
+                        json.dumps(analysis.get("forecast_json") or {}),
+                        json.dumps(analysis.get("vision_review_json") or {}),
+                        analysis.get("provider_used"),
+                        analysis.get("strategy_selected"),
+                        created_at,
+                        realized,
+                        dir_hit_int,
+                    ),
+                )
+                return int(cur.lastrowid) if cur.lastrowid is not None else None
+        except Exception as exc:
+            raise StorageWriteError(f"SQLite record_chart_analysis failed: {exc}") from exc
+
+    def fetch_chart_analyses(
+        self,
+        ticker: Optional[str] = None,
+        timeframe: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        try:
+            with self._connection() as conn:
+                sql = (
+                    "SELECT id, tenant_id, ticker, timeframe, lookback, regime, "
+                    "patterns_json, sr_zones_json, forecast_json, vision_review_json, "
+                    "provider_used, strategy_selected, created_at, "
+                    "realized_price_horizon, direction_hit "
+                    "FROM chart_analyses WHERE tenant_id = ? "
+                )
+                params: List[Any] = [self.tenant_id]
+                if ticker:
+                    sql += "AND ticker = ? "
+                    params.append(ticker.strip().upper())
+                if timeframe:
+                    sql += "AND timeframe = ? "
+                    params.append(timeframe.strip())
+                sql += "ORDER BY created_at DESC, id DESC LIMIT ?"
+                params.append(int(limit))
+                rows = conn.execute(sql, params).fetchall()
+        except Exception:
+            return []
+
+        results: List[Dict[str, Any]] = []
+        for r in rows:
+            results.append(
+                {
+                    "id": r[0],
+                    "tenant_id": r[1],
+                    "ticker": r[2],
+                    "timeframe": r[3],
+                    "lookback": r[4],
+                    "regime": r[5],
+                    "patterns_json": json.loads(r[6]) if r[6] else [],
+                    "sr_zones_json": json.loads(r[7]) if r[7] else {},
+                    "forecast_json": json.loads(r[8]) if r[8] else {},
+                    "vision_review_json": json.loads(r[9]) if r[9] else {},
+                    "provider_used": r[10],
+                    "strategy_selected": r[11],
+                    "created_at": r[12],
+                    "realized_price_horizon": r[13],
+                    "direction_hit": None if r[14] is None else bool(r[14]),
+                }
+            )
+        return results
+
+    def update_chart_analysis_outcome(
+        self,
+        analysis_id: int,
+        realized_price_horizon: float,
+        direction_hit: bool,
+    ) -> bool:
+        try:
+            with self._connection() as conn:
+                cur = conn.execute(
+                    """
+                    UPDATE chart_analyses
+                    SET realized_price_horizon = ?, direction_hit = ?
+                    WHERE tenant_id = ? AND id = ?
+                    """,
+                    (float(realized_price_horizon), 1 if bool(direction_hit) else 0, self.tenant_id, int(analysis_id)),
+                )
+                return cur.rowcount > 0
+        except Exception as exc:
+            raise StorageWriteError(f"SQLite update_chart_analysis_outcome failed: {exc}") from exc
+
+    def record_pending_setup(self, setup: Dict[str, Any]) -> Optional[int]:
+        try:
+            created_at = str(
+                setup.get("created_at") or datetime.datetime.now(datetime.timezone.utc).isoformat()
+            )
+            status = str(setup.get("status") or "PENDING_APPROVAL").strip().upper()
+            with self._connection() as conn:
+                cur = conn.execute(
+                    """
+                    INSERT INTO pending_trade_setups (
+                        tenant_id, symbol, timeframe, strategy_id, side,
+                        entry, stop_loss, take_profit, qty, status,
+                        client_order_id, created_at, decided_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        self.tenant_id,
+                        str(setup["symbol"]).strip().upper(),
+                        str(setup["timeframe"]).strip(),
+                        str(setup["strategy_id"]).strip(),
+                        str(setup["side"]).strip().upper(),
+                        float(setup["entry"]),
+                        float(setup["stop_loss"]),
+                        float(setup["take_profit"]),
+                        float(setup["qty"]),
+                        status,
+                        setup.get("client_order_id"),
+                        created_at,
+                        setup.get("decided_at"),
+                    ),
+                )
+                return int(cur.lastrowid) if cur.lastrowid is not None else None
+        except Exception as exc:
+            raise StorageWriteError(f"SQLite record_pending_setup failed: {exc}") from exc
+
+    def fetch_pending_setups(
+        self,
+        status: Optional[str] = None,
+        symbol: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        try:
+            with self._connection() as conn:
+                sql = (
+                    "SELECT id, tenant_id, symbol, timeframe, strategy_id, side, "
+                    "entry, stop_loss, take_profit, qty, status, client_order_id, "
+                    "created_at, decided_at "
+                    "FROM pending_trade_setups WHERE tenant_id = ? "
+                )
+                params: List[Any] = [self.tenant_id]
+                if status:
+                    sql += "AND status = ? "
+                    params.append(status.strip().upper())
+                if symbol:
+                    sql += "AND symbol = ? "
+                    params.append(symbol.strip().upper())
+                sql += "ORDER BY created_at DESC, id DESC LIMIT ?"
+                params.append(int(limit))
+                rows = conn.execute(sql, params).fetchall()
+        except Exception:
+            return []
+
+        return [
+            {
+                "id": r[0],
+                "tenant_id": r[1],
+                "symbol": r[2],
+                "timeframe": r[3],
+                "strategy_id": r[4],
+                "side": r[5],
+                "entry": float(r[6]),
+                "stop_loss": float(r[7]),
+                "take_profit": float(r[8]),
+                "qty": float(r[9]),
+                "status": r[10],
+                "client_order_id": r[11],
+                "created_at": r[12],
+                "decided_at": r[13],
+            }
+            for r in rows
+        ]
+
+    def update_pending_setup_status(
+        self,
+        setup_id: int,
+        status: str,
+        client_order_id: Optional[str] = None,
+        decided_at: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        try:
+            ts = str(decided_at or datetime.datetime.now(datetime.timezone.utc).isoformat())
+            clean_status = str(status).strip().upper()
+            with self._connection() as conn:
+                if client_order_id is not None:
+                    conn.execute(
+                        """
+                        UPDATE pending_trade_setups
+                        SET status = ?, client_order_id = ?, decided_at = ?
+                        WHERE tenant_id = ? AND id = ?
+                        """,
+                        (clean_status, str(client_order_id), ts, self.tenant_id, int(setup_id)),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE pending_trade_setups
+                        SET status = ?, decided_at = ?
+                        WHERE tenant_id = ? AND id = ?
+                        """,
+                        (clean_status, ts, self.tenant_id, int(setup_id)),
+                    )
+                row = conn.execute(
+                    "SELECT id, tenant_id, symbol, timeframe, strategy_id, side, "
+                    "entry, stop_loss, take_profit, qty, status, client_order_id, "
+                    "created_at, decided_at "
+                    "FROM pending_trade_setups WHERE tenant_id = ? AND id = ?",
+                    (self.tenant_id, int(setup_id)),
+                ).fetchone()
+            if not row:
+                return None
+            return {
+                "id": row[0],
+                "tenant_id": row[1],
+                "symbol": row[2],
+                "timeframe": row[3],
+                "strategy_id": row[4],
+                "side": row[5],
+                "entry": float(row[6]),
+                "stop_loss": float(row[7]),
+                "take_profit": float(row[8]),
+                "qty": float(row[9]),
+                "status": row[10],
+                "client_order_id": row[11],
+                "created_at": row[12],
+                "decided_at": row[13],
+            }
+        except Exception as exc:
+            raise StorageWriteError(f"SQLite update_pending_setup_status failed: {exc}") from exc
+
 
 # -----------------------------------------------------------------------------
 # Supabase PostgreSQL Implementation
@@ -847,6 +1192,202 @@ class SupabaseStorage(StorageBackend):
             for r in rows
         ]
 
+    def record_chart_analysis(self, analysis: Dict[str, Any]) -> Optional[int]:
+        payload: Dict[str, Any] = {
+            "tenant_id": self.tenant_id,
+            "ticker": str(analysis["ticker"]).strip().upper(),
+            "timeframe": str(analysis["timeframe"]).strip(),
+            "lookback": str(analysis.get("lookback") or "3mo").strip(),
+            "regime": str(analysis["regime"]).strip(),
+            "patterns_json": analysis.get("patterns_json") or [],
+            "sr_zones_json": analysis.get("sr_zones_json") or {},
+            "forecast_json": analysis.get("forecast_json") or {},
+            "vision_review_json": analysis.get("vision_review_json") or {},
+            "provider_used": analysis.get("provider_used"),
+            "strategy_selected": analysis.get("strategy_selected"),
+            "created_at": str(
+                analysis.get("created_at") or datetime.datetime.now(datetime.timezone.utc).isoformat()
+            ),
+        }
+        if analysis.get("realized_price_horizon") is not None:
+            payload["realized_price_horizon"] = float(analysis["realized_price_horizon"])
+        if analysis.get("direction_hit") is not None:
+            payload["direction_hit"] = bool(analysis["direction_hit"])
+        resp = self._run_with_retry(
+            lambda: self.client.table("chart_analyses").insert(payload).execute(),
+            "record_chart_analysis",
+            raise_on_error=True,
+        )
+        rows = getattr(resp, "data", None) or []
+        return int(rows[0]["id"]) if rows and rows[0].get("id") is not None else None
+
+    def fetch_chart_analyses(
+        self,
+        ticker: Optional[str] = None,
+        timeframe: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        def _query():
+            q = self.client.table("chart_analyses").select("*").eq("tenant_id", self.tenant_id)
+            if ticker:
+                q = q.eq("ticker", ticker.strip().upper())
+            if timeframe:
+                q = q.eq("timeframe", timeframe.strip())
+            return q.order("created_at", desc=True).order("id", desc=True).limit(int(limit)).execute()
+
+        resp = self._run_with_retry(_query, "fetch_chart_analyses")
+        rows = getattr(resp, "data", None) or []
+        return [
+            {
+                "id": r.get("id"),
+                "tenant_id": str(r.get("tenant_id") or self.tenant_id),
+                "ticker": str(r["ticker"]),
+                "timeframe": str(r["timeframe"]),
+                "lookback": str(r.get("lookback") or "3mo"),
+                "regime": str(r["regime"]),
+                "patterns_json": r.get("patterns_json") or [],
+                "sr_zones_json": r.get("sr_zones_json") or {},
+                "forecast_json": r.get("forecast_json") or {},
+                "vision_review_json": r.get("vision_review_json") or {},
+                "provider_used": r.get("provider_used"),
+                "strategy_selected": r.get("strategy_selected"),
+                "created_at": str(r.get("created_at") or ""),
+                "realized_price_horizon": r.get("realized_price_horizon"),
+                "direction_hit": r.get("direction_hit"),
+            }
+            for r in rows
+        ]
+
+    def update_chart_analysis_outcome(
+        self,
+        analysis_id: int,
+        realized_price_horizon: float,
+        direction_hit: bool,
+    ) -> bool:
+        resp = self._run_with_retry(
+            lambda: self.client.table("chart_analyses")
+            .update(
+                {
+                    "realized_price_horizon": float(realized_price_horizon),
+                    "direction_hit": bool(direction_hit),
+                }
+            )
+            .eq("tenant_id", self.tenant_id)
+            .eq("id", int(analysis_id))
+            .execute(),
+            "update_chart_analysis_outcome",
+            raise_on_error=True,
+        )
+        rows = getattr(resp, "data", None) or []
+        return len(rows) > 0
+
+    def record_pending_setup(self, setup: Dict[str, Any]) -> Optional[int]:
+        payload: Dict[str, Any] = {
+            "tenant_id": self.tenant_id,
+            "symbol": str(setup["symbol"]).strip().upper(),
+            "timeframe": str(setup["timeframe"]).strip(),
+            "strategy_id": str(setup["strategy_id"]).strip(),
+            "side": str(setup["side"]).strip().upper(),
+            "entry": float(setup["entry"]),
+            "stop_loss": float(setup["stop_loss"]),
+            "take_profit": float(setup["take_profit"]),
+            "qty": float(setup["qty"]),
+            "status": str(setup.get("status") or "PENDING_APPROVAL").strip().upper(),
+            "created_at": str(
+                setup.get("created_at") or datetime.datetime.now(datetime.timezone.utc).isoformat()
+            ),
+        }
+        if setup.get("client_order_id") is not None:
+            payload["client_order_id"] = str(setup["client_order_id"])
+        if setup.get("decided_at") is not None:
+            payload["decided_at"] = str(setup["decided_at"])
+        resp = self._run_with_retry(
+            lambda: self.client.table("pending_trade_setups").insert(payload).execute(),
+            "record_pending_setup",
+            raise_on_error=True,
+        )
+        rows = getattr(resp, "data", None) or []
+        return int(rows[0]["id"]) if rows and rows[0].get("id") is not None else None
+
+    def fetch_pending_setups(
+        self,
+        status: Optional[str] = None,
+        symbol: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        def _query():
+            q = self.client.table("pending_trade_setups").select("*").eq("tenant_id", self.tenant_id)
+            if status:
+                q = q.eq("status", status.strip().upper())
+            if symbol:
+                q = q.eq("symbol", symbol.strip().upper())
+            return q.order("created_at", desc=True).order("id", desc=True).limit(int(limit)).execute()
+
+        resp = self._run_with_retry(_query, "fetch_pending_setups")
+        rows = getattr(resp, "data", None) or []
+        return [
+            {
+                "id": r.get("id"),
+                "tenant_id": str(r.get("tenant_id") or self.tenant_id),
+                "symbol": str(r["symbol"]),
+                "timeframe": str(r["timeframe"]),
+                "strategy_id": str(r["strategy_id"]),
+                "side": str(r["side"]),
+                "entry": float(r["entry"]),
+                "stop_loss": float(r["stop_loss"]),
+                "take_profit": float(r["take_profit"]),
+                "qty": float(r["qty"]),
+                "status": str(r["status"]),
+                "client_order_id": r.get("client_order_id"),
+                "created_at": str(r.get("created_at") or ""),
+                "decided_at": r.get("decided_at"),
+            }
+            for r in rows
+        ]
+
+    def update_pending_setup_status(
+        self,
+        setup_id: int,
+        status: str,
+        client_order_id: Optional[str] = None,
+        decided_at: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        updates: Dict[str, Any] = {
+            "status": str(status).strip().upper(),
+            "decided_at": str(decided_at or datetime.datetime.now(datetime.timezone.utc).isoformat()),
+        }
+        if client_order_id is not None:
+            updates["client_order_id"] = str(client_order_id)
+        resp = self._run_with_retry(
+            lambda: self.client.table("pending_trade_setups")
+            .update(updates)
+            .eq("tenant_id", self.tenant_id)
+            .eq("id", int(setup_id))
+            .execute(),
+            "update_pending_setup_status",
+            raise_on_error=True,
+        )
+        rows = getattr(resp, "data", None) or []
+        if not rows:
+            return None
+        r = rows[0]
+        return {
+            "id": r.get("id"),
+            "tenant_id": str(r.get("tenant_id") or self.tenant_id),
+            "symbol": str(r["symbol"]),
+            "timeframe": str(r["timeframe"]),
+            "strategy_id": str(r["strategy_id"]),
+            "side": str(r["side"]),
+            "entry": float(r["entry"]),
+            "stop_loss": float(r["stop_loss"]),
+            "take_profit": float(r["take_profit"]),
+            "qty": float(r["qty"]),
+            "status": str(r["status"]),
+            "client_order_id": r.get("client_order_id"),
+            "created_at": str(r.get("created_at") or ""),
+            "decided_at": r.get("decided_at"),
+        }
+
     def batch_upsert_table(
         self,
         table_name: str,
@@ -895,7 +1436,12 @@ def _check_supabase_reachable(url: str, key: str, tenant_id: str) -> Optional[Su
         return None
 
 
-def _cached_default_storage(url: str, key: str, tenant_id: Optional[str] = None) -> StorageBackend:
+def _cached_default_storage(
+    url: str,
+    key: str,
+    tenant_id: Optional[str] = None,
+    strict_cloud: bool = False,
+) -> StorageBackend:
     global _SUPABASE_COOLDOWN_UNTIL
     resolved_tenant = get_tenant_id(tenant_id)
     if url and key:
@@ -910,6 +1456,14 @@ def _cached_default_storage(url: str, key: str, tenant_id: Optional[str] = None)
                 return supa
             with _STORAGE_LOCK:
                 _SUPABASE_COOLDOWN_UNTIL = time.monotonic() + SUPABASE_RETRY_COOLDOWN_SECONDS
+        if strict_cloud:
+            raise StorageUnavailableError(
+                "Supabase is unreachable while strict_cloud=True; refusing silent SQLite fallback."
+            )
+    elif strict_cloud and url:
+        raise StorageUnavailableError(
+            "SUPABASE_URL is configured but Supabase API key is missing while strict_cloud=True."
+        )
 
     with _STORAGE_LOCK:
         if resolved_tenant not in _DEFAULT_SQLITE_SINGLETON:
@@ -922,15 +1476,22 @@ def _cached_default_storage(url: str, key: str, tenant_id: Optional[str] = None)
 _cached_default_storage.clear = _reset_storage_cache  # type: ignore[attr-defined]
 
 
-def get_storage(db_path: Optional[Path] = None, tenant_id: Optional[str] = None) -> StorageBackend:
+def get_storage(
+    db_path: Optional[Path] = None,
+    tenant_id: Optional[str] = None,
+    strict_cloud: bool = False,
+) -> StorageBackend:
     """
     Factory returning `SupabaseStorage` when valid credentials exist and are reachable,
     else `SQLiteStorage` (with a 60s failure cooldown so Supabase recovers automatically
-    after transient outages). Explicit non-default `db_path` returns isolated
-    `SQLiteStorage(db_path)` for unit tests.
+    after transient outages). When `strict_cloud=True` and `SUPABASE_URL` is configured,
+    fails closed by raising `StorageUnavailableError` instead of falling back to SQLite.
+    Explicit non-default `db_path` returns isolated `SQLiteStorage(db_path)` for unit tests.
     """
     resolved_tenant = get_tenant_id(tenant_id)
     if db_path is not None and Path(db_path).resolve() != DEFAULT_DB_PATH.resolve():
         return SQLiteStorage(Path(db_path), tenant_id=resolved_tenant)
     url, key = get_supabase_credentials()
-    return _cached_default_storage(url, key, tenant_id=resolved_tenant)
+    return _cached_default_storage(
+        url, key, tenant_id=resolved_tenant, strict_cloud=strict_cloud
+    )

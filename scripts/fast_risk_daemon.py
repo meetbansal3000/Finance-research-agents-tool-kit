@@ -29,6 +29,7 @@ from tools.auto_portfolio_manager import (
     save_fast_daemon_status,
 )
 from tools.broker_client import is_kill_switch_active
+from tools.chart_strategy_engine import run_chart_strategy_cycle
 from tools.paper_trading import PaperTradingEngine
 
 logger = logging.getLogger(__name__)
@@ -63,6 +64,29 @@ def run_daemon_iteration(
         )
         new_slow_ts = time.monotonic()
         mode = "SLOW_SCAN"
+        killed, kill_reason = is_kill_switch_active()
+        if killed:
+            chart_cycle_res: Dict[str, Any] = {
+                "ok": False,
+                "status": "BLOCKED_BY_KILL_SWITCH",
+                "reason": kill_reason,
+                "results": [],
+            }
+        else:
+            try:
+                chart_cycle_res = run_chart_strategy_cycle(
+                    paper_engine=mgr.engine,
+                    strict_cloud=True,
+                    enable_vision=False,
+                )
+            except Exception as exc:
+                logger.warning("Chart strategy cycle failed: %s", exc)
+                chart_cycle_res = {
+                    "ok": False,
+                    "status": "ERROR",
+                    "reason": str(exc),
+                    "results": [],
+                }
     else:
         res = mgr.run_fast_tick(
             execute_trades=bool(cfg.enabled),
@@ -70,6 +94,7 @@ def run_daemon_iteration(
         )
         new_slow_ts = last_slow_ts
         mode = "FAST_TICK"
+        chart_cycle_res = {"ok": True, "status": "SKIPPED_FAST_TICK", "results": []}
 
     ticks_count += 1
     stream = get_alpaca_stream()
@@ -105,6 +130,8 @@ def run_daemon_iteration(
         "realized_pnl": float(res.get("realized_pnl", 0.0) or 0.0),
         "open_positions": int(res.get("open_positions", 0) or 0),
         "last_actions": list(res.get("actions_taken") or []),
+        "chart_strategy_status": chart_cycle_res.get("status"),
+        "chart_strategy_count": len(chart_cycle_res.get("results") or []),
     }
     save_fast_daemon_status(status, status_path=status_path)
     return {
