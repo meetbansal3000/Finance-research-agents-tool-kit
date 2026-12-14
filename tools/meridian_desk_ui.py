@@ -349,7 +349,7 @@ def render_meridian_multi_asset_desk():
             with cfg_c3:
                 st.write("")
                 st.write("")
-                if st.button("💾 Apply & Reinitialize", use_container_width=True, key="p_save_cap_btn"):
+                if st.button("💾 Apply & Reinitialize", width="stretch", key="p_save_cap_btn"):
                     paper_engine.reset_portfolio(initial_cash=cfg_cap, currency=cfg_curr)
                     st.success(f"✅ Starting capital configured to {cfg_curr} {cfg_cap:,.2f}")
                     st.rerun()
@@ -357,17 +357,17 @@ def render_meridian_multi_asset_desk():
         # Toolbar: Refresh Quotes, Reset, Risk Sentry Audit
         t_col1, t_col2, t_col3 = st.columns([1.5, 2.0, 2.0])
         with t_col1:
-            if st.button("🔄 Sync All Quotes & MTM", use_container_width=True, key="p_sync_btn"):
+            if st.button("🔄 Sync All Quotes & MTM", width="stretch", key="p_sync_btn"):
                 with st.spinner("Fetching live market quotes and marking positions to market..."):
                     paper_engine.mark_to_market()
                     st.rerun()
         with t_col2:
-            if st.button(f"🗑️ Reset to {curr_sym}{init_cap:,.0f} {curr_code}", use_container_width=True, key="p_reset_btn"):
+            if st.button(f"🗑️ Reset to {curr_sym}{init_cap:,.0f} {curr_code}", width="stretch", key="p_reset_btn"):
                 paper_engine.reset_portfolio()
                 st.success(f"✅ Portfolio reset to {curr_sym}{init_cap:,.2f} {curr_code} cash.")
                 st.rerun()
         with t_col3:
-            if st.button("🚨 Run Risk Sentry Audit", type="secondary", use_container_width=True, key="p_sentry_btn"):
+            if st.button("🚨 Run Risk Sentry Audit", type="secondary", width="stretch", key="p_sentry_btn"):
                 with st.spinner("Executing autonomous quantitative risk sentry audit..."):
                     from tools.risk_sentry import PortfolioRiskSentry
                     sentry = PortfolioRiskSentry(paper_engine=paper_engine)
@@ -440,7 +440,7 @@ def render_meridian_multi_asset_desk():
 
             wh_b1, wh_b2 = st.columns([2.0, 3.0])
             with wh_b1:
-                if st.button("🚀 Send Test Multi-Channel Webhook Alert", use_container_width=True, key="btn_test_webhook"):
+                if st.button("🚀 Send Test Multi-Channel Webhook Alert", width="stretch", key="btn_test_webhook"):
                     with st.spinner("Dispatching test alert across all channels..."):
                         test_dispatch = alert_dispatcher.dispatch_risk_alert(
                             alert_type="SIMULATED_TEST_BREACH",
@@ -559,7 +559,7 @@ def render_meridian_multi_asset_desk():
                 with p_row5:
                     st.markdown(f"<span style='color:{pnl_color}; font-weight:800;'>{p_sign}${p_pnl:,.2f}</span><br><span style='color:{pnl_color}; font-size:0.75rem;'>{p_sign}{p_pnl_pct:.2f}%</span>", unsafe_allow_html=True)
                 with p_row6:
-                    if st.button("🔴 Close Deal", key=f"close_{p_id}", use_container_width=True):
+                    if st.button("🔴 Close Deal", key=f"close_{p_id}", width="stretch"):
                         c_ok, c_msg, c_rec = paper_engine.close_position(p_id)
                         if c_ok:
                             st.success(c_msg)
@@ -663,7 +663,7 @@ def render_meridian_multi_asset_desk():
                     </div>
                     """, unsafe_allow_html=True)
 
-        run_committee_btn = st.button("🚀 EXECUTE MULTI-DESK COMMITTEE AUDIT", type="primary", use_container_width=True)
+        run_committee_btn = st.button("🚀 EXECUTE MULTI-DESK COMMITTEE AUDIT", type="primary", width="stretch")
 
         if run_committee_btn or "mo_last_result" in st.session_state:
             if run_committee_btn:
@@ -780,7 +780,7 @@ def render_meridian_multi_asset_desk():
                     data=json.dumps(result, indent=2, default=str),
                     file_name=f"meridian_memorandum_{datetime.date.today().isoformat()}.json",
                     mime="application/json",
-                    use_container_width=True
+                    width="stretch"
                 )
             with col_dl2:
                 # Format trade ticket CSV
@@ -793,7 +793,7 @@ def render_meridian_multi_asset_desk():
                     data=trade_ticket_csv,
                     file_name=f"meridian_trade_tickets_{datetime.date.today().isoformat()}.csv",
                     mime="text/csv",
-                    use_container_width=True
+                    width="stretch"
                 )
 
     # =========================================================================
@@ -898,7 +898,7 @@ def render_meridian_multi_asset_desk():
             with col_search_btn:
                 st.write("")
                 st.write("")
-                opt_sync = st.button("🔄 Sync Live", key="opt_sync_quote_btn", use_container_width=True)
+                opt_sync = st.button("🔄 Sync Live", key="opt_sync_quote_btn", width="stretch")
 
             # Quick Pills from Wishlist
             wl = load_saved_watchlist()
@@ -906,7 +906,7 @@ def render_meridian_multi_asset_desk():
             st.caption(f"⭐ Quick Select from Wishlist ({len(wl)} Equities):")
             q_cols = st.columns(len(display_chips))
             for i, q_sym in enumerate(display_chips):
-                if q_cols[i].button(q_sym, key=f"qpill_opt_{q_sym}", use_container_width=True):
+                if q_cols[i].button(q_sym, key=f"qpill_opt_{q_sym}", width="stretch"):
                     opt_query = q_sym
                     st.session_state["opt_query_val"] = q_sym
                     st.session_state["active_ticker"] = q_sym
@@ -1141,7 +1141,7 @@ def render_meridian_multi_asset_desk():
                 height=360,
                 margin=dict(l=35, r=35, t=65, b=25)
             )
-            st.plotly_chart(fig_pnl, use_container_width=True)
+            st.plotly_chart(fig_pnl, width="stretch")
 
             sc1, sc2, sc3, sc4 = st.columns(4)
             sc1.metric("Structure", sa["structure"], f"${sa['net_debit_credit']:,.2f}")
@@ -1178,11 +1178,11 @@ def render_meridian_multi_asset_desk():
                     with ch_c1:
                         st.markdown("**📈 Calls**")
                         if live_asset.get("calls"):
-                            st.dataframe(pd.DataFrame(live_asset["calls"])[chain_cols].head(25), use_container_width=True, hide_index=True)
+                            st.dataframe(pd.DataFrame(live_asset["calls"])[chain_cols].head(25), width="stretch", hide_index=True)
                     with ch_c2:
                         st.markdown("**📉 Puts**")
                         if live_asset.get("puts"):
-                            st.dataframe(pd.DataFrame(live_asset["puts"])[chain_cols].head(25), use_container_width=True, hide_index=True)
+                            st.dataframe(pd.DataFrame(live_asset["puts"])[chain_cols].head(25), width="stretch", hide_index=True)
 
             pe = get_paper_trading_engine()
             p_state = pe.load_portfolio()
@@ -1253,7 +1253,7 @@ def render_meridian_multi_asset_desk():
                 </div>
                 """, unsafe_allow_html=True)
 
-                if st.button("🟢 EXECUTE REAL DEAL AT MARKET ($)", type="primary", use_container_width=True, key=f"btn_exec_deal_{sym_opt}"):
+                if st.button("🟢 EXECUTE REAL DEAL AT MARKET ($)", type="primary", width="stretch", key=f"btn_exec_deal_{sym_opt}"):
                     opt_meta_payload = {
                         "underlying": sym_opt,
                         "expiration": live_asset.get("selected_expiry") or "",
@@ -1354,7 +1354,7 @@ def render_meridian_multi_asset_desk():
                 with sb_col_btn:
                     st.write("")
                     st.write("")
-                    st.button("🔄 Sync", key="sb_sync_btn", use_container_width=True)
+                    st.button("🔄 Sync", key="sb_sync_btn", width="stretch")
 
                 wl = load_saved_watchlist()
                 if wl:
@@ -1362,7 +1362,7 @@ def render_meridian_multi_asset_desk():
                     sb_display_chips = wl[:6]
                     sb_q_cols = st.columns(len(sb_display_chips))
                     for i, q_sym in enumerate(sb_display_chips):
-                        if sb_q_cols[i].button(q_sym, key=f"qpill_sb_{q_sym}", use_container_width=True):
+                        if sb_q_cols[i].button(q_sym, key=f"qpill_sb_{q_sym}", width="stretch"):
                             sb_query = q_sym
                             st.session_state["sb_query_val"] = q_sym
                             st.session_state["active_ticker"] = q_sym
@@ -1632,7 +1632,7 @@ def render_meridian_multi_asset_desk():
                     ),
                     hovermode="x unified"
                 )
-                st.plotly_chart(fig_sb, use_container_width=True)
+                st.plotly_chart(fig_sb, width="stretch")
 
                 # KPI Row 1: Primary Probability Metrics
                 k1, k2, k3, k4 = st.columns(4)
@@ -1842,7 +1842,7 @@ def render_meridian_multi_asset_desk():
                         font=dict(color="#E2E8F0"),
                         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
                     )
-                    st.plotly_chart(fig_smile, use_container_width=True)
+                    st.plotly_chart(fig_smile, width="stretch")
 
                 with col_interp:
                     st.markdown("###### 🔍 Strike Volatility Interpolator")
@@ -1876,7 +1876,7 @@ def render_meridian_multi_asset_desk():
                 run_comm_btn = st.button(
                     "🏛️ CONVENE INVESTMENT COMMITTEE REVIEW",
                     type="secondary",
-                    use_container_width=True,
+                    width="stretch",
                     key=f"btn_comm_opt_{sb_live['symbol']}"
                 )
             with comm_col2:
@@ -1985,7 +1985,7 @@ def render_meridian_multi_asset_desk():
                     price=float(sb_debit)
                 )
                 st.caption(f"Required Outlay: **\\${sb_tot_cost:,.2f} USD** | Venue: **{active_venue_sb}** | Est TCA Friction: **\\${tca_sb['total_friction_usd']:,.2f} USD**")
-                if st.button("🟢 EXECUTE SIMULATION STRATEGY AT MARKET ($)", type="primary", use_container_width=True, key=f"sb_exec_btn_{sb_live['symbol']}"):
+                if st.button("🟢 EXECUTE SIMULATION STRATEGY AT MARKET ($)", type="primary", width="stretch", key=f"sb_exec_btn_{sb_live['symbol']}"):
                     c_notes = ""
                     if comm_key in st.session_state:
                         c_info = st.session_state[comm_key]
@@ -2029,7 +2029,7 @@ def render_meridian_multi_asset_desk():
             with eq_s_col2:
                 st.write("")
                 st.write("")
-                if st.button("🔄 Sync Live", key="eq_sync_btn", use_container_width=True):
+                if st.button("🔄 Sync Live", key="eq_sync_btn", width="stretch"):
                     st.rerun()
 
             wl = load_saved_watchlist()
@@ -2038,7 +2038,7 @@ def render_meridian_multi_asset_desk():
                 eq_display_chips = wl[:6]
                 eq_q_cols = st.columns(len(eq_display_chips))
                 for i, q_sym in enumerate(eq_display_chips):
-                    if eq_q_cols[i].button(q_sym, key=f"qpill_eq_{q_sym}", use_container_width=True):
+                    if eq_q_cols[i].button(q_sym, key=f"qpill_eq_{q_sym}", width="stretch"):
                         eq_query = q_sym
                         st.session_state["eq_query_val"] = q_sym
                         st.session_state["active_ticker"] = q_sym
@@ -2229,7 +2229,7 @@ def render_meridian_multi_asset_desk():
                 ),
                 hovermode="x unified"
             )
-            st.plotly_chart(fig_eq, use_container_width=True)
+            st.plotly_chart(fig_eq, width="stretch")
 
             e1, e2, e3, e4, e5 = st.columns(5)
             e1.metric("Prob Touch Target", f"{eq_sim['prob_touch_target_pct']:.1f}%", f"+{eq_sim['target_upside_pct']:.1f}% gain")
@@ -2342,7 +2342,7 @@ def render_meridian_multi_asset_desk():
                 run_eq_comm_btn = st.button(
                     "🏛️ CONVENE INVESTMENT COMMITTEE REVIEW",
                     type="secondary",
-                    use_container_width=True,
+                    width="stretch",
                     key=f"btn_comm_eq_{eq_live['symbol']}"
                 )
             with eq_comm_col2:
@@ -2458,7 +2458,7 @@ def render_meridian_multi_asset_desk():
                         return f"{vk:.1f}K"
                     return f"{v_int:,}"
                 st.caption(f"Required Outlay: **\\${eq_outlay:,.2f} USD** | Venue: **{active_venue_eq}** | Est TCA Friction: **\\${tca_eq['total_friction_usd']:,.2f} USD** | Open-Mkt Vol: **{_fmt_vol_short(eq_vol)}** (Avg: {_fmt_vol_short(eq_avg_vol)}, RVOL: {eq_rvol:.2f}x)")
-                if st.button("🟢 EXECUTE SHARES ORDER ($)", type="primary", use_container_width=True, key=f"btn_eq_exec_{eq_live['symbol']}"):
+                if st.button("🟢 EXECUTE SHARES ORDER ($)", type="primary", width="stretch", key=f"btn_eq_exec_{eq_live['symbol']}"):
                     eq_c_notes = ""
                     if eq_comm_key in st.session_state:
                         eq_c_info = st.session_state[eq_comm_key]
@@ -2636,7 +2636,7 @@ def render_meridian_multi_asset_desk():
             sym = symbol_map[comm_choice]
             yf_fut_sym = yf_fut_map[sym]
 
-            sync_fut_clicked = st.button(f"⚡ Sync Live {sym} Price ({yf_fut_sym})", key=f"sync_fut_{sym}", use_container_width=True)
+            sync_fut_clicked = st.button(f"⚡ Sync Live {sym} Price ({yf_fut_sym})", key=f"sync_fut_{sym}", width="stretch")
             if sync_fut_clicked or st.session_state.get("fc_last_comm") != comm_choice:
                 try:
                     q_f = MultiAssetDataEngine().get_futures_quotes([yf_fut_sym], force_refresh=bool(sync_fut_clicked))
@@ -2704,7 +2704,7 @@ def render_meridian_multi_asset_desk():
                 height=300,
                 margin=dict(l=20, r=20, t=40, b=20)
             )
-            st.plotly_chart(fig_curve, use_container_width=True)
+            st.plotly_chart(fig_curve, width="stretch")
 
             k1, k2, k3, k4 = st.columns(4)
             k1.metric("Regime", "Contango" if ts["is_contango"] else "Backwardation", ts["curve_regime"])
@@ -2733,7 +2733,7 @@ def render_meridian_multi_asset_desk():
                 if fut_watch:
                     st.dataframe(
                         pd.DataFrame(fut_watch)[["symbol", "name", "exchange", "last_price", "change_pct", "multiplier", "notional_value", "initial_margin", "maintenance_margin", "leverage_ratio"]],
-                        use_container_width=True,
+                        width="stretch",
                         hide_index=True
                     )
             except Exception as _fe:
@@ -2783,7 +2783,7 @@ def render_meridian_multi_asset_desk():
                 price=float(prompt_px)
             )
             st.caption(f"Required Initial Margin: **\\${req_margin:,.2f} USD** | Venue: **{active_venue_fut}** | Est TCA Friction: **\\${tca_fut['total_friction_usd']:,.2f} USD**")
-            if st.button("🟢 EXECUTE FUTURES ORDER ($)", type="primary", use_container_width=True, key=f"btn_fut_exec_{sym}"):
+            if st.button("🟢 EXECUTE FUTURES ORDER ($)", type="primary", width="stretch", key=f"btn_fut_exec_{sym}"):
                 f_ok, f_msg, f_pos = pe_fut.execute_trade(
                     symbol=f"{sym}=F",
                     asset_class="Futures",
@@ -2841,7 +2841,7 @@ def render_meridian_multi_asset_desk():
         col_fi1, col_fi2 = st.columns([1.1, 1.9])
         with col_fi1:
             st.markdown("#### 🏛️ US Treasury Yield Curve Points")
-            if st.button("⚡ Sync Live US Treasury Curve", key="btn_sync_yc", use_container_width=True):
+            if st.button("⚡ Sync Live US Treasury Curve", key="btn_sync_yc", width="stretch"):
                 try:
                     yc_live = MultiAssetDataEngine().get_treasury_yield_curve()
                     pts = yc_live.get("yields", {})
@@ -2883,7 +2883,7 @@ def render_meridian_multi_asset_desk():
                 height=280,
                 margin=dict(l=20, r=20, t=40, b=20)
             )
-            st.plotly_chart(fig_yc, use_container_width=True)
+            st.plotly_chart(fig_yc, width="stretch")
 
             yca = macro_res["yield_curve_analysis"]
             yc1, yc2, yc3, yc4 = st.columns(4)
@@ -2936,7 +2936,7 @@ def render_meridian_multi_asset_desk():
             height=280,
             margin=dict(l=20, r=20, t=40, b=20)
         )
-        st.plotly_chart(fig_shocks, use_container_width=True)
+        st.plotly_chart(fig_shocks, width="stretch")
 
     # =========================================================================
     # TAB 5: CRYPTO & 24/7 DERIVATIVES AGENT
@@ -2971,7 +2971,7 @@ def render_meridian_multi_asset_desk():
         with col_cr1:
             st.markdown("#### 🪙 Perpetual Swap Microstructure")
             cr_sym = st.selectbox("Asset Contract", ["BTC-PERP", "ETH-PERP", "SOL-PERP"], key="cr_sym")
-            if st.button(f"⚡ Sync Live {cr_sym} Spot & Funding", key=f"sync_cr_{cr_sym}", use_container_width=True):
+            if st.button(f"⚡ Sync Live {cr_sym} Spot & Funding", key=f"sync_cr_{cr_sym}", width="stretch"):
                 try:
                     base_c = cr_sym.split("-")[0] + "-USD"
                     cq = MultiAssetDataEngine().get_crypto_quotes([base_c])
@@ -3026,7 +3026,7 @@ def render_meridian_multi_asset_desk():
                 }
             ))
             fig_gauge.update_layout(template="plotly_dark", height=240, margin=dict(l=20, r=20, t=30, b=20))
-            st.plotly_chart(fig_gauge, use_container_width=True)
+            st.plotly_chart(fig_gauge, width="stretch")
 
         # Cash and Carry Basis & Liquidation Distance
         st.divider()
@@ -3086,7 +3086,7 @@ def render_meridian_multi_asset_desk():
                 price=float(cr_spot)
             )
             st.caption(f"Required Margin ({cr_lev:.0f}x): **\\${req_cr_margin:,.2f} USD** | Venue: **{active_venue_cr}** | Est TCA Friction: **\\${tca_cr['total_friction_usd']:,.2f} USD**")
-            if st.button("🟢 EXECUTE PERPETUAL SWAP ($)", type="primary", use_container_width=True, key=f"btn_cr_exec_{cr_sym}"):
+            if st.button("🟢 EXECUTE PERPETUAL SWAP ($)", type="primary", width="stretch", key=f"btn_cr_exec_{cr_sym}"):
                 c_ok, c_msg, c_pos = pe_cr.execute_trade(
                     symbol=cr_sym.replace("-PERP", "-USD"),
                     asset_class="Crypto",
@@ -3160,7 +3160,7 @@ def render_meridian_multi_asset_desk():
             title="Institutional Cross-Asset Correlation Matrix (Normal vs Stress Breakdown)"
         )
         fig_corr.update_layout(template="plotly_dark", height=350, margin=dict(l=20, r=20, t=40, b=20))
-        st.plotly_chart(fig_corr, use_container_width=True)
+        st.plotly_chart(fig_corr, width="stretch")
 
         # Historical Black-Swan Crisis Stress Matrix (Dynamic from Open Positions or $10M Baseline)
         st.divider()
@@ -3223,7 +3223,7 @@ def render_meridian_multi_asset_desk():
             height=320,
             margin=dict(l=20, r=20, t=40, b=20)
         )
-        st.plotly_chart(fig_stress, use_container_width=True)
+        st.plotly_chart(fig_stress, width="stretch")
 
         # Master Institutional Red Flags Directory
         st.divider()
@@ -3304,7 +3304,7 @@ def render_meridian_multi_asset_desk():
                 init_cap = st.number_input("Initial Capital ($ USD)", min_value=1000.0, max_value=10000000.0, value=1000000.0, step=50000.0)
                 bench_sym = st.selectbox("Benchmark", ["SPY", "QQQ"], index=0)
 
-            run_bt_clicked = st.button("🚀 Run Institutional Walk-Forward Backtest", use_container_width=True, type="primary")
+            run_bt_clicked = st.button("🚀 Run Institutional Walk-Forward Backtest", width="stretch", type="primary")
 
             if run_bt_clicked:
                 syms = [s.strip().upper() for s in tickers_input.split(",") if s.strip()]
@@ -3404,7 +3404,7 @@ def render_meridian_multi_asset_desk():
                         margin=dict(l=20, r=20, t=40, b=20),
                         hovermode="x unified"
                     )
-                    st.plotly_chart(fig_curve, use_container_width=True)
+                    st.plotly_chart(fig_curve, width="stretch")
 
                     # Underwater Drawdown Curve
                     p_arr = np.array(p_equity, dtype=float)
@@ -3429,19 +3429,19 @@ def render_meridian_multi_asset_desk():
                         height=240,
                         margin=dict(l=20, r=20, t=35, b=20)
                     )
-                    st.plotly_chart(fig_dd, use_container_width=True)
+                    st.plotly_chart(fig_dd, width="stretch")
 
                 # Walk-Forward Folds Breakdown Table
                 windows = res.get("windows", [])
                 if windows:
                     st.markdown("##### 🗓️ Walk-Forward Rolling Folds Breakdown")
-                    st.dataframe(pd.DataFrame(windows), use_container_width=True)
+                    st.dataframe(pd.DataFrame(windows), width="stretch")
 
                 # Trade Logs
                 trades = res.get("trades_log", [])
                 if trades:
                     st.markdown("##### 📜 Out-of-Sample Trade Execution & TCA Log")
-                    st.dataframe(pd.DataFrame(trades), use_container_width=True)
+                    st.dataframe(pd.DataFrame(trades), width="stretch")
 
         with bt_sub2:
             st.markdown("#### 🤖 Autonomous Positive-Expectancy Strategy Scanner")
@@ -3462,7 +3462,7 @@ def render_meridian_multi_asset_desk():
             with sc_c2:
                 min_pop_slider = st.slider("Min Cornish-Fisher POP (%)", min_value=50, max_value=85, value=65, step=5)
 
-            scan_btn = st.button("🔍 Scan Universe for High-Expectancy Algo Trades", use_container_width=True, type="primary")
+            scan_btn = st.button("🔍 Scan Universe for High-Expectancy Algo Trades", width="stretch", type="primary")
 
             if scan_btn:
                 scan_list = [s.strip().upper() for s in scan_tickers_in.split(",") if s.strip()]
@@ -3513,7 +3513,7 @@ def render_meridian_multi_asset_desk():
 
                             col_d1, col_d2 = st.columns([1.5, 4.5])
                             with col_d1:
-                                if st.button(f"⚡ Dispatch {opp['ticker']} to SMART Router", key=f"disp_{opp['ticker']}_{idx}", use_container_width=True):
+                                if st.button(f"⚡ Dispatch {opp['ticker']} to SMART Router", key=f"disp_{opp['ticker']}_{idx}", width="stretch"):
                                     with st.spinner(f"Routing {opp['ticker']} through Multi-Exchange Smart Router..."):
                                         try:
                                             # Route order via MultiExchangeRouter (correct method: route_and_execute)

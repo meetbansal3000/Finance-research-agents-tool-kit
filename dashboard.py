@@ -1555,7 +1555,7 @@ def render_tab_info_guide(
     provenance_tag: str = "AUDITED DATA · HMAC CHECKED"
 ):
     """Renders the top-right institutional ℹ️ Info popover modal on every tab."""
-    with st.popover("ℹ️ Guide", use_container_width=True):
+    with st.popover("ℹ️ Guide", width="stretch"):
         st.markdown(f"<div class='info-header'>◈ {title}</div>", unsafe_allow_html=True)
         st.markdown(f"**Primary Purpose:** {purpose}")
         st.markdown("**Key Capabilities:**")
@@ -1672,7 +1672,7 @@ with st.sidebar.form(key="sb_add_stock_form", clear_on_submit=True):
         placeholder="e.g. Tesla, Apple, TCS.NS, NVDA",
         help="Type any company name or ticker and press Enter to add directly to your saved wishlist."
     )
-    sb_add_btn = st.form_submit_button("➕ Add to Wishlist", use_container_width=True)
+    sb_add_btn = st.form_submit_button("➕ Add to Wishlist", width="stretch")
     if sb_add_btn:
         if sb_search_input.strip():
             ok, msg, updated = add_to_watchlist(sb_search_input)
@@ -1697,7 +1697,7 @@ with st.sidebar.expander("⚙️ Manage / Bulk Edit Wishlist", expanded=False):
     )
     c_save_wl, c_reset_wl = st.columns(2)
     with c_save_wl:
-        if st.button("💾 Save Wishlist", use_container_width=True):
+        if st.button("💾 Save Wishlist", width="stretch"):
             updated_wl = set_watchlist(bulk_input)
             st.session_state["watchlist"] = updated_wl
             try:
@@ -1707,7 +1707,7 @@ with st.sidebar.expander("⚙️ Manage / Bulk Edit Wishlist", expanded=False):
             st.success(f"Saved {len(updated_wl)} companies!")
             st.rerun()
     with c_reset_wl:
-        if st.button("↺ Reset Defaults", use_container_width=True):
+        if st.button("↺ Reset Defaults", width="stretch"):
             reset_wl = reset_watchlist()
             st.session_state["watchlist"] = reset_wl
             try:
@@ -1721,7 +1721,7 @@ st.sidebar.divider()
 st.sidebar.markdown("**🖥️ TradingView Desktop & Web**")
 col_tv_desk, col_tv_web = st.sidebar.columns(2)
 with col_tv_desk:
-    if st.button("🚀 App", use_container_width=True, help="Launch TradingView Desktop application on Windows"):
+    if st.button("🚀 App", width="stretch", help="Launch TradingView Desktop application on Windows"):
         success = launch_tradingview_desktop()
         if success:
             st.sidebar.success("Launched App!")
@@ -1736,7 +1736,7 @@ with col_tv_web:
 # Data Access & Developer Integrations (RStudio / Python SDK / CSV / CLI)
 st.sidebar.divider()
 st.sidebar.markdown("**📥 Data Ingestion & Developer Code**")
-with st.sidebar.popover("💻 Get Data (RStudio / Python / CSV)", use_container_width=True):
+with st.sidebar.popover("💻 Get Data (RStudio / Python / CSV)", width="stretch"):
     st.markdown("#### 📥 Ingest Data into RStudio or Python")
     st.caption("Access your audited research data, models, and screening universe programmatically in RStudio, Python, or as direct CSV downloads.")
 
@@ -1814,7 +1814,7 @@ asyncio.run(run_query("Analyze NVDA DCF fair value and fuel inflation sensitivit
     with dev_tab_dl:
         st.markdown("##### 💾 Instant Data Download")
         try:
-            if st.button("⚡ Build Watchlist Metrics CSV", key="btn_build_wl_csv", use_container_width=True):
+            if st.button("⚡ Build Watchlist Metrics CSV", key="btn_build_wl_csv", width="stretch"):
                 wl_tickers = tuple(st.session_state.get("watchlist", DEFAULT_WATCHLIST))
                 df_export = get_shortlist_metrics_for_universe(wl_tickers)
                 st.session_state["dev_export_csv_bytes"] = df_export.to_csv(index=False).encode("utf-8")
@@ -1824,7 +1824,7 @@ asyncio.run(run_query("Analyze NVDA DCF fair value and fuel inflation sensitivit
                     data=st.session_state["dev_export_csv_bytes"],
                     file_name=f"meridian_watchlist_metrics_{datetime.date.today().isoformat()}.csv",
                     mime="text/csv",
-                    use_container_width=True
+                    width="stretch"
                 )
             json_data = json.dumps(st.session_state.get("watchlist", DEFAULT_WATCHLIST), indent=2)
             st.download_button(
@@ -1832,7 +1832,7 @@ asyncio.run(run_query("Analyze NVDA DCF fair value and fuel inflation sensitivit
                 data=json_data,
                 file_name="meridian_watchlist.json",
                 mime="application/json",
-                use_container_width=True
+                width="stretch"
             )
         except Exception:
             st.info("Watchlist metrics compiling...")
@@ -1896,7 +1896,7 @@ try:
             unsafe_allow_html=True,
         )
     with _cmd_ref_col:
-        if st.button("🔄 Live", key="cmd_refresh_live_quotes", help="Clear cached quotes and fetch fresh live market prices now", use_container_width=True):
+        if st.button("🔄 Live", key="cmd_refresh_live_quotes", help="Clear cached quotes and fetch fresh live market prices now", width="stretch"):
             _refresh_live_market_caches()
             st.rerun()
 except Exception:
@@ -2065,11 +2065,11 @@ if "Executive Summary" in nav_choice:
             ''', unsafe_allow_html=True)
             nav_b1, nav_b2 = st.columns(2)
             with nav_b1:
-                if st.button("💼 View My Portfolio & Positions", key="btn_goto_my_portfolio", use_container_width=True):
+                if st.button("💼 View My Portfolio & Positions", key="btn_goto_my_portfolio", width="stretch"):
                     st.session_state["pending_page"] = "My Portfolio & Positions"
                     st.rerun()
             with nav_b2:
-                if st.button("🌐 Multi-Asset Trading Desk ↗", key="btn_goto_desk_full", use_container_width=True):
+                if st.button("🌐 Multi-Asset Trading Desk ↗", key="btn_goto_desk_full", width="stretch"):
                     st.session_state["pending_page"] = "Meridian Multi-Asset Desk"
                     st.rerun()
 
@@ -2087,7 +2087,7 @@ if "Executive Summary" in nav_choice:
             with col_in3:
                 st.write("")
                 st.write("")
-                if st.button("+ BUY (Long)", key="home_buy_action", use_container_width=True):
+                if st.button("+ BUY (Long)", key="home_buy_action", width="stretch"):
                     # Fetch spot via shared market resolver
                     live_data = resolve_and_fetch_live_asset(exec_target_sym)
                     spot_px = float(live_data.get("price", 0.0) or 0.0)
@@ -2114,7 +2114,7 @@ if "Executive Summary" in nav_choice:
             with col_in4:
                 st.write("")
                 st.write("")
-                if st.button("- SELL (Short)", key="home_sell_action", use_container_width=True):
+                if st.button("- SELL (Short)", key="home_sell_action", width="stretch"):
                     live_data = resolve_and_fetch_live_asset(exec_target_sym)
                     spot_px = float(live_data.get("price", 0.0) or 0.0)
                     if spot_px <= 0:
@@ -2170,7 +2170,7 @@ if "Executive Summary" in nav_choice:
                     {detail}
                 </div>
                 ''', unsafe_allow_html=True)
-                if st.button("Launch Module ↗", key=f"home_{target_page}", use_container_width=True):
+                if st.button("Launch Module ↗", key=f"home_{target_page}", width="stretch"):
                     st.session_state["pending_page"] = target_page
                     st.rerun()
 
@@ -2196,7 +2196,7 @@ if "Executive Summary" in nav_choice:
                         </div>
                         ''', unsafe_allow_html=True)
                     with col_d2:
-                        if st.button("Inspect", key=f"view_{entry.name}", use_container_width=True):
+                        if st.button("Inspect", key=f"view_{entry.name}", width="stretch"):
                             st.session_state["inspected_report_dir"] = entry.path
                             st.session_state["pending_page"] = "Autonomous Research Studio"
                             st.rerun()
@@ -2253,7 +2253,7 @@ elif "My Portfolio & Positions" in nav_choice:
                 "Equity/Options orders queue as `PENDING_OPEN`; Crypto (`-USD`) trades 24/7."
             )
     with top_act2:
-        if st.button("🔄 Refresh Live MTM Prices", key="btn_pf_refresh_mtm", type="primary", use_container_width=True):
+        if st.button("🔄 Refresh Live MTM Prices", key="btn_pf_refresh_mtm", type="primary", width="stretch"):
             _refresh_live_market_caches()
             pe_pf.mark_to_market()
             st.toast("✅ Portfolio marked to latest live market prices & brokerage lifecycle reconciled!", icon="🟢")
@@ -2425,14 +2425,14 @@ elif "My Portfolio & Positions" in nav_choice:
                     "Status": o.get("status", "WORKING"),
                     "Detail": o.get("status_detail", ""),
                 })
-            st.dataframe(pd.DataFrame(ord_rows), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(ord_rows), width="stretch", hide_index=True)
             for o in pf_open_orders:
                 oid = o.get("order_id", "")
                 oc1, oc2 = st.columns([5.0, 1.2])
                 with oc1:
                     st.caption(f"`{oid}` · **{o.get('side')} {o.get('quantity', 0):g} {o.get('contract_symbol') or o.get('symbol')}** ({str(o.get('order_type', '')).upper()}) — {o.get('status_detail', o.get('status', ''))}")
                 with oc2:
-                    if st.button("❌ Cancel Order", key=f"pf_cancel_{oid}", use_container_width=True):
+                    if st.button("❌ Cancel Order", key=f"pf_cancel_{oid}", width="stretch"):
                         c_ok, c_msg = pe_pf.cancel_order(oid)
                         if c_ok:
                             st.toast(c_msg, icon="🚫")
@@ -2485,7 +2485,7 @@ elif "My Portfolio & Positions" in nav_choice:
 
             st.dataframe(
                 pd.DataFrame(pos_table_rows).drop(columns=["_raw_cost", "_raw_val", "_raw_pnl"]),
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
 
@@ -2584,7 +2584,7 @@ elif "My Portfolio & Positions" in nav_choice:
                 dk3.metric("Derivatives Market Value", f"{pf_curr}{tot_d_val:,.2f}")
                 d_ret_pct = (tot_d_pnl / tot_d_cost * 100.0) if tot_d_cost > 0 else 0.0
                 dk4.metric("Derivatives Unrealized P&L", f"{pf_curr}{tot_d_pnl:+,.2f}", f"{d_ret_pct:+.2f}%")
-                st.dataframe(pd.DataFrame(deriv_rows), use_container_width=True, hide_index=True)
+                st.dataframe(pd.DataFrame(deriv_rows), width="stretch", hide_index=True)
 
                 with st.expander("📖 Derivatives Theses, Invalidation Rules & Stops", expanded=False):
                     for dp in deriv_positions:
@@ -2610,7 +2610,7 @@ elif "My Portfolio & Positions" in nav_choice:
                 with r_c2:
                     st.markdown(f"<span style='color:{pnl_clr}; font-weight:700;'>P&L: {p_pnl:+,.2f} ({p_pnl_pct:+.2f}%)</span>", unsafe_allow_html=True)
                 with r_c3:
-                    if st.button("🔴 Close Deal", key=f"pf_close_{p_id}", use_container_width=True):
+                    if st.button("🔴 Close Deal", key=f"pf_close_{p_id}", width="stretch"):
                         c_ok, c_msg, _ = pe_pf.close_position(p_id)
                         if c_ok:
                             st.toast(c_msg, icon="🟢")
@@ -2625,14 +2625,14 @@ elif "My Portfolio & Positions" in nav_choice:
                 alloc_vals = [max(0.0, pf_cash)] + [max(0.0, r["_raw_val"]) for r in pos_table_rows]
                 fig_alloc = go.Figure(data=[go.Pie(labels=alloc_labels, values=alloc_vals, hole=0.45)])
                 fig_alloc.update_layout(title="Portfolio Capital Allocation", template="plotly_dark", height=320, margin=dict(l=20, r=20, t=40, b=20))
-                st.plotly_chart(fig_alloc, use_container_width=True)
+                st.plotly_chart(fig_alloc, width="stretch")
             with ch_c2:
                 bar_syms = [r["Symbol"] for r in pos_table_rows]
                 bar_pnls = [r["_raw_pnl"] for r in pos_table_rows]
                 bar_clrs = ["#10B981" if v >= 0 else "#EF4444" for v in bar_pnls]
                 fig_pnl_bar = go.Figure(data=[go.Bar(x=bar_syms, y=bar_pnls, marker_color=bar_clrs)])
                 fig_pnl_bar.update_layout(title="Unrealized Return & Loss by Position ($)", yaxis_title="Unrealized P&L ($)", template="plotly_dark", height=320, margin=dict(l=20, r=20, t=40, b=20))
-                st.plotly_chart(fig_pnl_bar, use_container_width=True)
+                st.plotly_chart(fig_pnl_bar, width="stretch")
 
             st.divider()
             st.markdown("### 🎲 Live Portfolio Monte Carlo Risk & Equity Projection")
@@ -2748,7 +2748,7 @@ elif "My Portfolio & Positions" in nav_choice:
                         margin=dict(l=20, r=20, t=48, b=85),
                         legend=dict(orientation="h", yanchor="top", y=-0.24, x=0.5, xanchor="center"),
                     )
-                    st.plotly_chart(fig_mc_fan, use_container_width=True)
+                    st.plotly_chart(fig_mc_fan, width="stretch")
 
                 with mc_ch2:
                     ret_arr = pf_mc.get("terminal_returns_pct") or [0.0]
@@ -2789,7 +2789,7 @@ elif "My Portfolio & Positions" in nav_choice:
                         margin=dict(l=20, r=20, t=48, b=85),
                         legend=dict(orientation="h", yanchor="top", y=-0.24, x=0.5, xanchor="center"),
                     )
-                    st.plotly_chart(fig_mc_hist, use_container_width=True)
+                    st.plotly_chart(fig_mc_hist, width="stretch")
 
         st.divider()
         with st.expander(f"📜 Closed Trades & Realized Profit/Loss History ({len(pf_closed)} Trades)", expanded=len(pf_closed) > 0 and len(pf_open) == 0):
@@ -2813,7 +2813,7 @@ elif "My Portfolio & Positions" in nav_choice:
                     }
                     for ct in reversed(pf_closed)
                 ]
-                st.dataframe(pd.DataFrame(closed_rows), use_container_width=True, hide_index=True)
+                st.dataframe(pd.DataFrame(closed_rows), width="stretch", hide_index=True)
 
         with st.expander(f"🏦 Brokerage Lifecycle, Borrow Fees & Corporate Actions Ledger ({len(pf_events)} Events)", expanded=False):
             if not pf_events:
@@ -2829,7 +2829,7 @@ elif "My Portfolio & Positions" in nav_choice:
                     }
                     for ev in reversed(pf_events[-100:])
                 ]
-                st.dataframe(pd.DataFrame(ev_rows), use_container_width=True, hide_index=True)
+                st.dataframe(pd.DataFrame(ev_rows), width="stretch", hide_index=True)
 
 
 # --- MODULE 2: COVERAGE & SCREENING ---
@@ -2880,10 +2880,10 @@ elif "Coverage & Screening" in nav_choice:
                 )
             with col_btn_add:
                 st.write("")
-                submit_add = st.form_submit_button("➕ Add Stock", type="primary", use_container_width=True)
+                submit_add = st.form_submit_button("➕ Add Stock", type="primary", width="stretch")
             with col_btn_rst:
                 st.write("")
-                submit_rst = st.form_submit_button("🔄 Reset Universe", use_container_width=True)
+                submit_rst = st.form_submit_button("🔄 Reset Universe", width="stretch")
 
             if submit_add:
                 if add_query.strip():
@@ -2920,7 +2920,7 @@ elif "Coverage & Screening" in nav_choice:
         with col_rm2:
             st.write("")
             st.write("")
-            if st.button("❌ Remove from Watchlist", use_container_width=True):
+            if st.button("❌ Remove from Watchlist", width="stretch"):
                 if stock_to_del and stock_to_del != "(Select ticker)":
                     updated = remove_from_watchlist(stock_to_del)
                     st.session_state["watchlist"] = updated
@@ -2965,7 +2965,7 @@ elif "Coverage & Screening" in nav_choice:
             excluded = [t for t in df_scorecard["Ticker"] if t not in set(filtered_df["Ticker"])]
             st.info(f"ℹ️ **Screener Filter Active:** Showing **{vis_ct} of {tot_ct}** stocks in coverage universe ({tot_ct - vis_ct} hidden by margin/debt filters: **{', '.join(excluded)}**). Adjust sliders to 0% / 3.0x to view all.")
 
-        st.dataframe(filtered_df, use_container_width=True, hide_index=True)
+        st.dataframe(filtered_df, width="stretch", hide_index=True)
 
         col_csv, col_summary = st.columns([1, 3])
         with col_csv:
@@ -2975,7 +2975,7 @@ elif "Coverage & Screening" in nav_choice:
                 data=csv_data,
                 file_name=f"coverage_scorecard_{datetime.date.today().strftime('%Y%m%d')}.csv",
                 mime="text/csv",
-                use_container_width=True
+                width="stretch"
             )
     else:
         st.info("Watchlist is currently empty.")
@@ -3049,7 +3049,7 @@ elif "Market Terminal & Charts" in nav_choice:
         tv_symbol = format_tradingview_symbol(selected_ticker)
 
         if selected_ticker not in st.session_state["watchlist"]:
-            if st.button(f"➕ Add {selected_ticker} to Watchlist", use_container_width=True):
+            if st.button(f"➕ Add {selected_ticker} to Watchlist", width="stretch"):
                 ok, msg, updated = add_to_watchlist(selected_ticker)
                 st.session_state["watchlist"] = updated
                 st.success(msg)
@@ -3154,7 +3154,7 @@ elif "Market Terminal & Charts" in nav_choice:
                     xaxis_rangeslider_visible=False,
                     margin=dict(l=20, r=20, t=40, b=20)
                 )
-                st.plotly_chart(fig, use_container_width=True)
+                st.plotly_chart(fig, width="stretch")
             else:
                 st.warning(f"Price history unavailable for '{selected_ticker}'. Please verify the symbol.")
 
@@ -3215,7 +3215,7 @@ elif "Intrinsic Valuation" in nav_choice:
                         key=f"dcf_chip_{chip}",
                         on_click=_sync_active_ticker,
                         args=(chip,),
-                        use_container_width=True
+                        width="stretch"
                     )
 
     # Load audited/live company profile and overlay fresh 60s live spot quote
@@ -3584,7 +3584,7 @@ elif "Intrinsic Valuation" in nav_choice:
             fig_candle.update_yaxes(gridcolor="rgba(255, 255, 255, 0.07)", row=2, col=1)
             fig_candle.update_xaxes(gridcolor="rgba(255, 255, 255, 0.07)")
 
-            st.plotly_chart(fig_candle, use_container_width=True)
+            st.plotly_chart(fig_candle, width="stretch")
 
             last_close = float(df_hist["Close"].iloc[-1])
             pct_to_fair = ((fair_val - last_close) / last_close) * 100
@@ -3639,7 +3639,7 @@ elif "Intrinsic Valuation" in nav_choice:
                 margin=dict(l=20, r=20, t=40, b=20),
                 legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
             )
-            st.plotly_chart(fig_fcf, use_container_width=True)
+            st.plotly_chart(fig_fcf, width="stretch")
 
         with col_w2:
             ev_total = dcf_res["enterprise_value"]
@@ -3664,7 +3664,7 @@ elif "Intrinsic Valuation" in nav_choice:
                 showlegend=False,
                 annotations=[dict(text=f"Total EV<br><b>{currency_sym}{ev_total/1e9:,.1f}B</b>", x=0.5, y=0.5, font_size=13, showarrow=False)]
             )
-            st.plotly_chart(fig_donut, use_container_width=True)
+            st.plotly_chart(fig_donut, width="stretch")
 
         schedule_title = "##### 📋 Audited Free Cash Flow Schedule" if not profile.get("is_illustrative") else "##### 📋 Free Cash Flow Projection Schedule [ILLUSTRATIVE]"
         st.markdown(schedule_title)
@@ -3691,7 +3691,7 @@ elif "Intrinsic Valuation" in nav_choice:
             "Present Value (PV)": f"{currency_sym}{pv_tv/1e9:,.2f}B",
             "Cumulative PV": f"{currency_sym}{ev_total/1e9:,.2f}B (Total EV)"
         })
-        st.dataframe(pd.DataFrame(schedule_rows), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(schedule_rows), width="stretch", hide_index=True)
 
         col_dcf_dl1, _ = st.columns([1.5, 3])
         with col_dcf_dl1:
@@ -3701,7 +3701,7 @@ elif "Intrinsic Valuation" in nav_choice:
                 data=dcf_csv,
                 file_name=f"{custom_sym}_dcf_cash_flows_{datetime.date.today().isoformat()}.csv",
                 mime="text/csv",
-                use_container_width=True
+                width="stretch"
             )
 
     # --- TAB 3: 2D SENSITIVITY HEATMAP ---
@@ -3773,7 +3773,7 @@ elif "Intrinsic Valuation" in nav_choice:
             margin=dict(l=30, r=30, t=30, b=30),
             xaxis=dict(side="bottom")
         )
-        st.plotly_chart(fig_heat, use_container_width=True)
+        st.plotly_chart(fig_heat, width="stretch")
         st.caption("🟢 Green cells indicate positive Margin of Safety. 🔴 Red cells indicate overvaluation under conservative parameters.")
 
     # --- TAB 4: REVERSE DCF EXPECTATIONS ---
@@ -3819,7 +3819,7 @@ elif "Intrinsic Valuation" in nav_choice:
                 xaxis_title="Annual FCF Growth (%)",
                 margin=dict(l=20, r=20, t=40, b=20)
             )
-            st.plotly_chart(fig_rev, use_container_width=True)
+            st.plotly_chart(fig_rev, width="stretch")
 
             implied_y5_fcf = profile["fcf"] * ((1.0 + (implied_g / 100.0)) ** 5)
             st.markdown(f"""
@@ -3849,7 +3849,7 @@ elif "Intrinsic Valuation" in nav_choice:
 
         if not r_avail:
             st.info("Rscript runtime not detected in this container — clicking Run executes the vectorized Python Monte Carlo engine.")
-        if st.button("🧬 Run Stochastic Monte Carlo Valuation", key="btn_run_r_mc", use_container_width=True):
+        if st.button("🧬 Run Stochastic Monte Carlo Valuation", key="btn_run_r_mc", width="stretch"):
             mc_fcf = float(input_fcf if "input_fcf" in locals() and input_fcf > 0 else profile["fcf"])
             mc_shares = float(input_shares if "input_shares" in locals() and input_shares > 0 else profile["shares"])
             mc_debt = float(input_net_debt if "input_net_debt" in locals() else profile["net_debt"])
@@ -3997,7 +3997,7 @@ elif "Autonomous Research Studio" in nav_choice:
         studio_enable_dr = st.checkbox("🔬 Also Run Deep Researcher Brief (Tavily Web Search — $0 Free)", value=False, key="studio_enable_dr")
 
     # Execution Button with Live Streaming Progress Box
-    if st.button("🚀 Run Autonomous Committee Research", type="primary", use_container_width=True):
+    if st.button("🚀 Run Autonomous Committee Research", type="primary", width="stretch"):
         with st.status(f"🚀 Multi-Agent Committee Assembling for {research_ticker}...", expanded=True) as status_box:
             def on_progress(msg: str):
                 status_box.write(msg)
@@ -4189,7 +4189,7 @@ elif "Autonomous Research Studio" in nav_choice:
             with kb_c1:
                 st.info(f"**Vector Store Status:** `{kb_stat.get('total_chunks', 0)}` indexed document chunks (`{kb_stat.get('collection', 'financial_research_library')}`)")
             with kb_c2:
-                if st.button("🔄 Ingest All `/library` Docs", key="btn_kb_ingest_all", use_container_width=True):
+                if st.button("🔄 Ingest All `/library` Docs", key="btn_kb_ingest_all", width="stretch"):
                     with st.spinner("Chunking and embedding documents from library/..."):
                         ing_res = kb.ingest_all_library()
                         st.success(f"Ingested: {ing_res}")
@@ -4201,7 +4201,7 @@ elif "Autonomous Research Studio" in nav_choice:
             with kb_q_col2:
                 kb_tkr = st.text_input("Filter Ticker (Optional)", value=st.session_state.get("active_ticker", ""), key="kb_search_tkr").strip().upper() or None
 
-            if st.button("🔍 Search Primary Documents", key="btn_kb_search", use_container_width=True):
+            if st.button("🔍 Search Primary Documents", key="btn_kb_search", width="stretch"):
                 hits = kb.search(kb_query, ticker=kb_tkr, top_k=5)
                 if not hits:
                     st.warning("No matching chunks found for that query/ticker filter.")
@@ -4370,7 +4370,7 @@ elif "Financial Copilot" in nav_choice:
         drc1.caption(f"🔬 **Deep Researcher (`{dr_probe_client.base_url}`):** {dr_badge} | **Financial Datasets:** {fd_badge}")
         with drc2:
             if dr_online and not dr_fd_connected:
-                if st.button("🔗 Connect Paid MCP (Optional)", key="btn_dr_connect_fd", use_container_width=True):
+                if st.button("🔗 Connect Paid MCP (Optional)", key="btn_dr_connect_fd", width="stretch"):
                     _conn_res = dr_probe_client.connect_financial_datasets()
                     if _conn_res.get("auth_url"):
                         st.session_state["dr_fd_auth_url"] = _conn_res["auth_url"]
@@ -4384,7 +4384,7 @@ elif "Financial Copilot" in nav_choice:
             st.info(
                 f"Complete OAuth2 sign-in in browser (expires `{st.session_state.get('dr_fd_auth_exp', '')}`), then click Refresh:",
             )
-            st.link_button("🔑 Open Financial Datasets Sign-In", st.session_state["dr_fd_auth_url"], use_container_width=False)
+            st.link_button("🔑 Open Financial Datasets Sign-In", st.session_state["dr_fd_auth_url"], width="content")
 
         if custom_key and custom_key.strip():
             st.session_state["gemini_custom_key"] = custom_key.strip()
@@ -4454,15 +4454,15 @@ elif "Financial Copilot" in nav_choice:
             st.session_state["copilot_trigger_run"] = False
 
         col_q1, col_q2, col_q3 = st.columns(3)
-        if col_q1.button("🔍 Snapshot: NVDA Valuation", use_container_width=True):
+        if col_q1.button("🔍 Snapshot: NVDA Valuation", width="stretch"):
             st.session_state["copilot_query_text"] = "Give me a full financial snapshot, P/E ratio, and 1-month volatility for NVDA."
             st.session_state["copilot_trigger_run"] = True
             st.rerun()
-        if col_q2.button("⚖️ Compare: GOOGL vs MSFT", use_container_width=True):
+        if col_q2.button("⚖️ Compare: GOOGL vs MSFT", width="stretch"):
             st.session_state["copilot_query_text"] = "Compare revenue growth, gross margins, and debt-to-equity between GOOGL and MSFT."
             st.session_state["copilot_trigger_run"] = True
             st.rerun()
-        if col_q3.button("🧠 AI Construct: $100k Markowitz", use_container_width=True):
+        if col_q3.button("🧠 AI Construct: $100k Markowitz", width="stretch"):
             st.session_state["copilot_query_text"] = "Construct an optimal $100,000 Markowitz portfolio across AAPL, MSFT, NVDA, GOOGL, SPY, and TLT with AI conviction views and RiskSentry audit."
             st.session_state["copilot_trigger_run"] = True
             st.rerun()
@@ -4473,7 +4473,7 @@ elif "Financial Copilot" in nav_choice:
             wl_c_cols = st.columns(min(len(wl[:6]), 6))
             for i, sym in enumerate(wl[:6]):
                 with wl_c_cols[i]:
-                    if st.button(f"🔎 {sym}", key=f"copilot_wl_btn_{sym}", use_container_width=True):
+                    if st.button(f"🔎 {sym}", key=f"copilot_wl_btn_{sym}", width="stretch"):
                         st.session_state["copilot_query_text"] = f"Give me a fundamental snapshot, P/E ratio, operating margins, and latest financial health for {sym}."
                         st.session_state["copilot_trigger_run"] = True
                         st.rerun()
@@ -4496,7 +4496,7 @@ elif "Financial Copilot" in nav_choice:
                 value=False,
                 key="copilot_use_deep_researcher",
             )
-            submit_btn = st.form_submit_button("🚀 Submit Query", type="primary", use_container_width=True)
+            submit_btn = st.form_submit_button("🚀 Submit Query", type="primary", width="stretch")
 
         should_run = False
         query_to_run = ""
@@ -4771,7 +4771,7 @@ elif "Financial Copilot" in nav_choice:
             with c_pos4:
                 st.write("")
                 st.write("")
-                pos_submit = st.button("➕ Execute Paper Buy", key="btn_copilot_paper_buy", type="primary", use_container_width=True)
+                pos_submit = st.button("➕ Execute Paper Buy", key="btn_copilot_paper_buy", type="primary", width="stretch")
             _render_stock_liquidity_strip(new_sym, new_shares)
 
             if pos_submit:
@@ -4815,7 +4815,7 @@ elif "Financial Copilot" in nav_choice:
                     "Unrealized P&L": f"${u_pnl:+,.2f}", "P&L %": f"{u_pct:+.2f}%"
                 })
             if holdings_rows:
-                st.dataframe(pd.DataFrame(holdings_rows), use_container_width=True, hide_index=True)
+                st.dataframe(pd.DataFrame(holdings_rows), width="stretch", hide_index=True)
             else:
                 st.info("No open holdings in PaperTradingEngine yet.")
             col_pt1, col_pt2, col_pt3, col_pt4, col_pt5 = st.columns(5)
@@ -4843,7 +4843,7 @@ elif "Financial Copilot" in nav_choice:
                 if "error" in al_res:
                     st.error(al_res["error"])
                 else:
-                    st.dataframe(pd.DataFrame(al_res["allocations"]), use_container_width=True)
+                    st.dataframe(pd.DataFrame(al_res["allocations"]), width="stretch")
 
     with ag_tab5:
         st.subheader("📚 Awesome Quant Library Catalog (`wilsonfreitas/awesome-quant`)")
@@ -4908,7 +4908,7 @@ elif "Financial Copilot" in nav_choice:
                 ]
                 st.dataframe(
                     pd.DataFrame(aq_rows),
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                     column_config={"Link": st.column_config.LinkColumn("URL", display_text="Open")},
                 )
@@ -4975,12 +4975,12 @@ elif "Financial Copilot" in nav_choice:
                     cl, cr = st.columns([1.3, 1.2])
                     with cl:
                         if cqa_ex.get("image_bytes"):
-                            st.image(cqa_ex["image_bytes"], caption=f"ChartQA `{cqa_split}` #{cqa_idx} ({cqa_ex['origin']})", use_container_width=True)
+                            st.image(cqa_ex["image_bytes"], caption=f"ChartQA `{cqa_split}` #{cqa_idx} ({cqa_ex['origin']})", width="stretch")
                     with cr:
                         st.markdown(f"**Question:** {cqa_ex['query']}")
                         st.caption(f"**Ground Truth Label(s):** `{', '.join(cqa_ex['labels'])}` | **Source:** `{cqa_ex['origin']}`")
                         cqa_custom_q = st.text_input("Custom Prompt Override (optional)", value="", key="cqa_custom_q")
-                        if st.button("🤖 Analyze & Score Chart", key="btn_run_chartqa", type="primary", use_container_width=True):
+                        if st.button("🤖 Analyze & Score Chart", key="btn_run_chartqa", type="primary", width="stretch"):
                             with st.spinner(f"Running {VISION_PROVIDERS[cqa_provider]}..."):
                                 cqa_out = run_chartqa_inference(
                                     cqa_ex,
@@ -5083,19 +5083,19 @@ elif "Portfolio Construction Lab" in nav_choice:
         st.session_state["sim_capital_val"] = sim_capital
         cap_c1, cap_c2, cap_c3, cap_c4 = st.columns(4)
         with cap_c1:
-            if st.button("$25k", key="cap_btn_25k", use_container_width=True):
+            if st.button("$25k", key="cap_btn_25k", width="stretch"):
                 st.session_state["sim_capital_val"] = 25_000.0
                 st.rerun()
         with cap_c2:
-            if st.button("$50k", key="cap_btn_50k", use_container_width=True):
+            if st.button("$50k", key="cap_btn_50k", width="stretch"):
                 st.session_state["sim_capital_val"] = 50_000.0
                 st.rerun()
         with cap_c3:
-            if st.button("$100k", key="cap_btn_100k", use_container_width=True):
+            if st.button("$100k", key="cap_btn_100k", width="stretch"):
                 st.session_state["sim_capital_val"] = 100_000.0
                 st.rerun()
         with cap_c4:
-            if st.button("$250k", key="cap_btn_250k", use_container_width=True):
+            if st.button("$250k", key="cap_btn_250k", width="stretch"):
                 st.session_state["sim_capital_val"] = 250_000.0
                 st.rerun()
 
@@ -5132,15 +5132,15 @@ elif "Portfolio Construction Lab" in nav_choice:
             st.markdown("<div style='font-size: 0.8rem; color: var(--text-muted); margin-bottom: 4px;'>Quick Preset Baskets:</div>", unsafe_allow_html=True)
             b_c1, b_c2, b_c3 = st.columns(3)
             with b_c1:
-                if st.button("Big Tech 5", key="btn_preset_tech", use_container_width=True):
+                if st.button("Big Tech 5", key="btn_preset_tech", width="stretch"):
                     st.session_state["custom_port_tickers_str"] = "AAPL, MSFT, NVDA, GOOGL, AMZN"
                     st.rerun()
             with b_c2:
-                if st.button("AI Giants", key="btn_preset_ai", use_container_width=True):
+                if st.button("AI Giants", key="btn_preset_ai", width="stretch"):
                     st.session_state["custom_port_tickers_str"] = "NVDA, TSM, AVGO, MSFT, META"
                     st.rerun()
             with b_c3:
-                if st.button("Watchlist", key="btn_preset_wl", use_container_width=True):
+                if st.button("Watchlist", key="btn_preset_wl", width="stretch"):
                     st.session_state["custom_port_tickers_str"] = ", ".join(st.session_state.get("watchlist", ["AAPL", "MSFT"]))
                     st.rerun()
 
@@ -5189,12 +5189,12 @@ elif "Portfolio Construction Lab" in nav_choice:
 
             col_w_btn1, col_w_btn2, col_w_sum = st.columns([1.2, 1.2, 2])
             with col_w_btn1:
-                if st.button("⚖️ Equalize Weights (100%)", key="btn_eq_w", use_container_width=True):
+                if st.button("⚖️ Equalize Weights (100%)", key="btn_eq_w", width="stretch"):
                     for t in parsed_tickers:
                         st.session_state[f"custom_w_{t}"] = default_eq_weight
                     st.rerun()
             with col_w_btn2:
-                if st.button("🔄 Auto-Normalize to 100%", key="btn_norm_w", use_container_width=True):
+                if st.button("🔄 Auto-Normalize to 100%", key="btn_norm_w", width="stretch"):
                     if total_weight > 0:
                         for t in parsed_tickers:
                             st.session_state[f"custom_w_{t}"] = round((custom_weights[t] / total_weight) * 100.0, 1)
@@ -5205,7 +5205,7 @@ elif "Portfolio Construction Lab" in nav_choice:
                 else:
                     st.success(f"✅ Total Weight: **{total_weight:.1f}%** (100% Fully Allocated)")
 
-            btn_analyze_custom = st.button("🚀 Analyze & Track My Custom Portfolio", type="primary", use_container_width=True)
+            btn_analyze_custom = st.button("🚀 Analyze & Track My Custom Portfolio", type="primary", width="stretch")
 
             if btn_analyze_custom:
                 if missing_quote_tickers:
@@ -5244,7 +5244,7 @@ elif "Portfolio Construction Lab" in nav_choice:
             strat = "min_variance" if "min_variance" in strategy_choice else "mean_variance"
             max_w_cap = st.slider("Single-Asset Concentration Cap", min_value=0.15, max_value=1.0, value=0.40, step=0.05, key="opt_max_w_slider")
 
-        btn_solve_opt = st.button("⚡ Solve & Deploy Simulated Portfolio Allocation", type="primary", use_container_width=True)
+        btn_solve_opt = st.button("⚡ Solve & Deploy Simulated Portfolio Allocation", type="primary", width="stretch")
 
         parsed_opt_tickers = list(st.session_state["watchlist"]) if use_all_wl else [t.strip().upper() for t in port_input.split(",") if t.strip()]
 
@@ -5356,7 +5356,7 @@ elif "Portfolio Construction Lab" in nav_choice:
                     })
 
                 df_audit = pd.DataFrame(rows_audit)
-                st.dataframe(df_audit, use_container_width=True, hide_index=True)
+                st.dataframe(df_audit, width="stretch", hide_index=True)
 
             # Mathematical Audit Explainer Accordion
             with st.expander("📐 How These Returns Are Calculated (Complete Step-by-Step Math)"):
@@ -5424,7 +5424,7 @@ elif "Portfolio Construction Lab" in nav_choice:
 
             cash_reserve = sim_capital - total_cash_deployed
             df_orders = pd.DataFrame(order_rows)
-            st.dataframe(df_orders, use_container_width=True, hide_index=True)
+            st.dataframe(df_orders, width="stretch", hide_index=True)
 
             # Cash Deployment Summary & Export Ticket
             col_dep1, col_dep2 = st.columns([2, 1.2])
@@ -5442,7 +5442,7 @@ elif "Portfolio Construction Lab" in nav_choice:
                     data=csv_ticket,
                     file_name=f"meridian_trade_ticket_{datetime.date.today().isoformat()}.csv",
                     mime="text/csv",
-                    use_container_width=True
+                    width="stretch"
                 )
 
             # Asset Allocation Donut Chart
@@ -5467,7 +5467,7 @@ elif "Portfolio Construction Lab" in nav_choice:
                     height=380,
                     margin=dict(l=20, r=20, t=40, b=20)
                 )
-                st.plotly_chart(fig_w, use_container_width=True)
+                st.plotly_chart(fig_w, width="stretch")
 
             with col_chart2:
                 st.markdown("##### 💡 Dual Budget Multiplier (λ)")
@@ -5519,7 +5519,7 @@ elif "Portfolio Construction Lab" in nav_choice:
                 )
                 fig_equity.update_xaxes(gridcolor="rgba(255, 255, 255, 0.07)")
                 fig_equity.update_yaxes(gridcolor="rgba(255, 255, 255, 0.07)")
-                st.plotly_chart(fig_equity, use_container_width=True)
+                st.plotly_chart(fig_equity, width="stretch")
 
                 st.markdown(f"""
                 <div style="background: rgba(14, 18, 26, 0.7); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); padding: 12px 18px; font-size: 0.88rem; line-height: 1.6; color: var(--text-primary); margin-top: 6px;">
@@ -5834,7 +5834,7 @@ elif "Supply Chain & Logistics Risk" in nav_choice:
         )
         fig_routes.update_xaxes(gridcolor="rgba(255, 255, 255, 0.07)")
         fig_routes.update_yaxes(gridcolor="rgba(255, 255, 255, 0.07)")
-        st.plotly_chart(fig_routes, use_container_width=True)
+        st.plotly_chart(fig_routes, width="stretch")
 
         # Vehicle Fleet Load Progress Bars
         st.markdown("##### 🚛 Vehicle Fleet Telemetry & Capacity Utilization")
@@ -5882,7 +5882,7 @@ elif "Supply Chain & Logistics Risk" in nav_choice:
             height=320,
             margin=dict(l=20, r=20, t=40, b=20)
         )
-        st.plotly_chart(fig_sens, use_container_width=True)
+        st.plotly_chart(fig_sens, width="stretch")
 
         # Sensitivity Matrix Table
         shock_scenarios = [
@@ -5891,7 +5891,7 @@ elif "Supply Chain & Logistics Risk" in nav_choice:
             {"Scenario": "+20% Shipping Shock", "Fuel Shock": "+20.0%", "Network Transit Cost": f"${cost_plus_20:,.2f}", "Cost / Unit": f"${cost_plus_20/total_demand:.2f}", "Margin Drag (bps)": f"-{margin_drag_bps:.0f} bps", "Operating Margin": f"{shocked_margin:.2f}%"},
             {"Scenario": "+40% Severe Geopolitical Crisis", "Fuel Shock": "+40.0%", "Network Transit Cost": f"${cost_plus_40:,.2f}", "Cost / Unit": f"${cost_plus_40/total_demand:.2f}", "Margin Drag (bps)": f"-{margin_drag_bps*2.0:.0f} bps", "Operating Margin": f"{max(base_margin - (margin_drag_bps*2.0/100), 0):.2f}%"}
         ]
-        st.dataframe(pd.DataFrame(shock_scenarios), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(shock_scenarios), width="stretch", hide_index=True)
 
     # Institutional Playbook
     st.divider()
@@ -6165,7 +6165,7 @@ elif "Investment Decision Journal" in nav_choice:
     with t_sel_c2:
         st.write("")
         st.write("")
-        if st.button("🔄 Refresh Signals", use_container_width=True):
+        if st.button("🔄 Refresh Signals", width="stretch"):
             _refresh_live_market_caches()
             st.cache_data.clear()
             st.rerun()
@@ -6216,7 +6216,7 @@ elif "Investment Decision Journal" in nav_choice:
 
     col_btn_fill, _ = st.columns([2, 3])
     with col_btn_fill:
-        if st.button("📥 Prefill Journal Form with Agent & Market Targets", use_container_width=True):
+        if st.button("📥 Prefill Journal Form with Agent & Market Targets", width="stretch"):
             st.session_state["prefill_journal"] = True
             st.rerun()
 
@@ -6280,7 +6280,7 @@ elif "Investment Decision Journal" in nav_choice:
                 placeholder="What specific metric deterioration would prove your thesis wrong?"
             )
 
-            submit_decision = st.form_submit_button("💾 Save Decision to Journal", type="primary", use_container_width=True)
+            submit_decision = st.form_submit_button("💾 Save Decision to Journal", type="primary", width="stretch")
             if submit_decision:
                 if j_ticker and j_thesis:
                     new_dec_id = journal_obj.log_decision(
@@ -6314,7 +6314,7 @@ elif "Investment Decision Journal" in nav_choice:
 
         # Display selected summary columns in table
         show_cols = [c for c in ["decision_id", "date", "ticker", "action", "entry_price", "target_price", "stop_loss", "conviction", "status", "return_pct"] if c in df_journal.columns]
-        st.dataframe(df_journal[show_cols], use_container_width=True, hide_index=True)
+        st.dataframe(df_journal[show_cols], width="stretch", hide_index=True)
 
         st.markdown("### 🔍 Comparative Decision Inspector")
         st.caption("Select any logged decision to compare what the AI agents and market predicted against what you independently thought.")
@@ -6506,7 +6506,7 @@ elif "Sentiment & Conviction Agent" in nav_choice:
             sc_run_btn = st.button(
                 "🚀 Run Conviction Agent",
                 type="primary",
-                use_container_width=True,
+                width="stretch",
                 key="sc_run_btn",
             )
 
@@ -6598,7 +6598,7 @@ elif "Sentiment & Conviction Agent" in nav_choice:
                 data=pdf_bytes,
                 file_name=f"{report.ticker}_conviction_memo_{report.generated_at[:10]}.pdf",
                 mime="application/pdf",
-                use_container_width=True,
+                width="stretch",
                 key=f"dl_conv_pdf_{report.ticker}",
             )
         with dl2:
@@ -6607,7 +6607,7 @@ elif "Sentiment & Conviction Agent" in nav_choice:
                 data=md_memo,
                 file_name=f"{report.ticker}_conviction_memo_{report.generated_at[:10]}.md",
                 mime="text/markdown",
-                use_container_width=True,
+                width="stretch",
                 key=f"dl_conv_md_{report.ticker}",
             )
         with dl3:
@@ -6638,7 +6638,7 @@ elif "Sentiment & Conviction Agent" in nav_choice:
                 height=340,
                 margin=dict(l=20, r=20, t=45, b=20),
             )
-            st.plotly_chart(fig_sent, use_container_width=True)
+            st.plotly_chart(fig_sent, width="stretch")
 
         with ch_right:
             hist_rows = report.history or []
@@ -6667,7 +6667,7 @@ elif "Sentiment & Conviction Agent" in nav_choice:
                 )
                 fig_hist.update_yaxes(title_text="Sentiment Score", secondary_y=False)
                 fig_hist.update_yaxes(title_text="Price ($)", secondary_y=True)
-                st.plotly_chart(fig_hist, use_container_width=True)
+                st.plotly_chart(fig_hist, width="stretch")
             else:
                 fig_gauge = go.Figure(
                     go.Indicator(
@@ -6686,7 +6686,7 @@ elif "Sentiment & Conviction Agent" in nav_choice:
                     )
                 )
                 fig_gauge.update_layout(template="plotly_dark", height=340, margin=dict(l=20, r=20, t=50, b=20))
-                st.plotly_chart(fig_gauge, use_container_width=True)
+                st.plotly_chart(fig_gauge, width="stretch")
                 st.caption("ℹ️ First snapshot logged to SQLite (`data/sentiment_cache.db`). Multi-day runs build the Historical Sentiment vs. Price curve automatically.")
 
         # Executive Thesis & Invalidation Triggers
@@ -6732,7 +6732,7 @@ elif "Sentiment & Conviction Agent" in nav_choice:
                     {"Metric": "Operating / FCF Margin", "Value": f"{_fstr(f.operating_margin_pct, suf='%')} / {_fstr(f.fcf_margin_pct, suf='%')}", "Valuation & Capital": "Return on Equity (ROE)", "Ratio Value": _fstr(f.roe_pct, suf="%")},
                 ]
             )
-            st.dataframe(q_df, use_container_width=True, hide_index=True)
+            st.dataframe(q_df, width="stretch", hide_index=True)
 
         # Narrative Catalyst Feed + Cited Posts
         st.markdown("#### 📰 Narrative Catalyst Feed & Source Citations")
@@ -6820,7 +6820,7 @@ elif "Regulatory Filings & Alerts" in nav_choice:
 
     col_btn_alert, col_btn_brief, col_alert_info = st.columns([1.4, 1.4, 2.2])
     with col_btn_alert:
-        if st.button("🔄 Rescan Filings & Alerts Now", type="primary", use_container_width=True):
+        if st.button("🔄 Rescan Filings & Alerts Now", type="primary", width="stretch"):
             with st.spinner("Scanning SEC EDGAR and market feeds across coverage universe..."):
                 monitor = AlertMonitor()
                 res_checks = monitor.run_all_checks()
@@ -6830,7 +6830,7 @@ elif "Regulatory Filings & Alerts" in nav_choice:
                 st.success("✅ Alerts rescan completed!")
                 st.rerun()
     with col_btn_brief:
-        if st.button("📅 Generate Weekly Briefing", key="btn_gen_weekly_briefing", use_container_width=True):
+        if st.button("📅 Generate Weekly Briefing", key="btn_gen_weekly_briefing", width="stretch"):
             with st.spinner("Compiling multi-timeframe watchlist performance & macro barometer..."):
                 try:
                     wb_gen = WeeklyBriefingGenerator()

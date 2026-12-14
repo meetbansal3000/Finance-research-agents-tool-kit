@@ -90,7 +90,7 @@ def render_quant_lab(
         auto_run_sample = False
         for idx, pname in enumerate(preset_names):
             with preset_cols[idx]:
-                if st.button(pname, key=f"mk_preset_{idx}", use_container_width=True):
+                if st.button(pname, key=f"mk_preset_{idx}", width="stretch"):
                     if pname == "My Watchlist":
                         chosen = [str(t).strip().upper() for t in (available_tickers or []) if str(t).strip()][:8]
                     else:
@@ -99,7 +99,7 @@ def render_quant_lab(
                     auto_run_sample = True
 
         with preset_cols[-1]:
-            run_sample_btn = st.button("Run Sample Portfolio", key="mk_run_sample", use_container_width=True)
+            run_sample_btn = st.button("Run Sample Portfolio", key="mk_run_sample", width="stretch")
             if run_sample_btn:
                 auto_run_sample = True
 
@@ -162,10 +162,10 @@ def render_quant_lab(
             )
 
         btn_col1, btn_col2 = st.columns(2)
-        run_mk = btn_col1.button("Run Markowitz Optimization", type="primary", use_container_width=True)
+        run_mk = btn_col1.button("Run Markowitz Optimization", type="primary", width="stretch")
         run_ai_construct = btn_col2.button(
             "AI Auto-Construct & Risk-Audit Portfolio",
-            use_container_width=True,
+            width="stretch",
             help="Automatically generates AI/MA-regime views, optimizes Markowitz weights, and audits via RiskSentry.",
         )
 
@@ -284,7 +284,7 @@ def render_quant_lab(
                 template="plotly_dark",
                 height=500,
             )
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(fig, width="stretch")
 
             # Allocations & Correlation
             w_col, corr_col = st.columns(2)
@@ -295,7 +295,7 @@ def render_quant_lab(
                         ["ticker", "company", "weight_pct", "allocated_usd", "target_shares", "ai_view_pct", "rationale"]
                     ]
                     alloc_df.columns = ["Ticker", "Company", "Max Sharpe (%)", "Target ($)", "Est. Shares", "AI View (%)", "AI / MA Signal"]
-                    st.dataframe(alloc_df, use_container_width=True)
+                    st.dataframe(alloc_df, width="stretch")
                 else:
                     weights_df = pd.DataFrame(
                         {
@@ -304,9 +304,9 @@ def render_quant_lab(
                             "Target ($)": {k: v * float(total_capital) for k, v in res.max_sharpe_portfolio.weights.items()},
                         }
                     ).round(2)
-                    st.dataframe(weights_df, use_container_width=True)
+                    st.dataframe(weights_df, width="stretch")
 
-                if st.button("Construct & Deploy Max Sharpe Portfolio to Paper Book", key="mk_deploy_paper", use_container_width=True):
+                if st.button("Construct & Deploy Max Sharpe Portfolio to Paper Book", key="mk_deploy_paper", width="stretch"):
                     try:
                         deploy_res = ai_construct_portfolio(
                             tickers=res.tickers,
@@ -342,13 +342,13 @@ def render_quant_lab(
                     )
                 )
                 corr_fig.update_layout(template="plotly_dark", height=360, margin=dict(l=10, r=10, t=10, b=10))
-                st.plotly_chart(corr_fig, use_container_width=True)
+                st.plotly_chart(corr_fig, width="stretch")
 
             with st.expander("Full Model Diagnostics: Annualized Covariance Matrix & Efficient Frontier"):
                 d_col1, d_col2 = st.columns(2)
                 with d_col1:
                     st.caption("Annualized Covariance Matrix")
-                    st.dataframe(res.covariance_matrix.round(5), use_container_width=True)
+                    st.dataframe(res.covariance_matrix.round(5), width="stretch")
                 with d_col2:
                     st.caption("Analytical Efficient Frontier Points")
                     ef_disp = res.efficient_frontier.copy()
@@ -356,7 +356,7 @@ def render_quant_lab(
                     ef_disp["volatility"] = (ef_disp["volatility"] * 100).round(2)
                     ef_disp["sharpe"] = ef_disp["sharpe"].round(3)
                     ef_disp.columns = ["Return (%)", "Volatility (%)", "Sharpe"]
-                    st.dataframe(ef_disp, use_container_width=True)
+                    st.dataframe(ef_disp, width="stretch")
 
     # =========================================================================
     # TAB 2: 50/200 MA CROSSOVER BACKTEST
@@ -370,7 +370,7 @@ def render_quant_lab(
         auto_run_ma_sample = False
         for i, sym in enumerate(SUGGESTED_MA_TICKERS):
             with ma_sample_cols[i]:
-                if st.button(sym, key=f"ma_sample_{sym}", use_container_width=True):
+                if st.button(sym, key=f"ma_sample_{sym}", width="stretch"):
                     st.session_state["ma_selected_option"] = format_company_option(sym)
                     auto_run_ma_sample = True
 
@@ -397,7 +397,7 @@ def render_quant_lab(
         ma_rf_pct = b8.number_input("Risk-Free (%)", value=4.0, step=0.25, key="ma_rf")
         cash_earns_rf = b9.checkbox("Cash Earns Risk-Free Rate", value=False, key="ma_cash_rf")
 
-        run_ma = st.button("Run MA Backtest", type="primary", use_container_width=True)
+        run_ma = st.button("Run MA Backtest", type="primary", width="stretch")
 
         if run_ma or auto_run_ma_sample:
             with st.spinner(f"Backtesting {fast_w}/{slow_w} SMA crossover on {ticker}..."):
@@ -444,27 +444,27 @@ def render_quant_lab(
             price_fig.add_trace(go.Scatter(x=buys.index, y=buys["close"], mode="markers", name="Golden Cross (Buy)", marker=dict(symbol="triangle-up", size=11, color="#00e676")))
             price_fig.add_trace(go.Scatter(x=sells.index, y=sells["close"], mode="markers", name="Death Cross (Sell)", marker=dict(symbol="triangle-down", size=11, color="#ff5252")))
             price_fig.update_layout(title=f"{bt_ticker} Price & {bt.fast_window}/{bt.slow_window} Moving Averages", template="plotly_dark", height=400)
-            st.plotly_chart(price_fig, use_container_width=True)
+            st.plotly_chart(price_fig, width="stretch")
 
             # 2. Equity Curve
             eq_fig = go.Figure()
             eq_fig.add_trace(go.Scatter(x=ts.index, y=ts["strategy_equity"], name="MA Crossover Strategy", line=dict(color="#00e676", width=2.2)))
             eq_fig.add_trace(go.Scatter(x=ts.index, y=ts["bh_equity"], name="Buy & Hold Benchmark", line=dict(color="#b0bec5", width=1.8, dash="dot")))
             eq_fig.update_layout(title="Equity Curve Comparison ($)", yaxis_title="Portfolio Value ($)", template="plotly_dark", height=360)
-            st.plotly_chart(eq_fig, use_container_width=True)
+            st.plotly_chart(eq_fig, width="stretch")
 
             # 3. Underwater Drawdown
             dd_fig = go.Figure()
             dd_fig.add_trace(go.Scatter(x=ts.index, y=ts["strategy_dd"] * 100, name="Strategy Drawdown (%)", fill="tozeroy", line=dict(color="#ff9100")))
             dd_fig.add_trace(go.Scatter(x=ts.index, y=ts["bh_dd"] * 100, name="Buy & Hold Drawdown (%)", line=dict(color="#ef5350", dash="dot")))
             dd_fig.update_layout(title="Underwater Drawdown (%)", yaxis_title="Drawdown (%)", template="plotly_dark", height=300)
-            st.plotly_chart(dd_fig, use_container_width=True)
+            st.plotly_chart(dd_fig, width="stretch")
 
             st.subheader("Full Strategy vs Buy & Hold Performance Metrics")
-            st.dataframe(_build_metrics_comparison_df(bt), use_container_width=True)
+            st.dataframe(_build_metrics_comparison_df(bt), width="stretch")
 
             with st.expander(f"Trade Log ({sm.total_trades} trades | Win Rate: {sm.win_rate:.1%} | Profit Factor: {sm.profit_factor:.2f})"):
                 if not bt.trades.empty:
-                    st.dataframe(bt.trades, use_container_width=True)
+                    st.dataframe(bt.trades, width="stretch")
                 else:
                     st.info("No trades triggered in this window.")

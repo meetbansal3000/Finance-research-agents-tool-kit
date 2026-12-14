@@ -100,13 +100,13 @@ def render_backtesting_tab(render_tab_info_guide: Optional[Callable] = None) -> 
 
         s1, s2, s3 = st.columns([1.5, 1.2, 2.5])
         with s1:
-            if st.button("🌱 Load Sample Historical Ledger (Demo)", use_container_width=True, key="bt_seed_demo_btn"):
+            if st.button("🌱 Load Sample Historical Ledger (Demo)", width="stretch", key="bt_seed_demo_btn"):
                 with st.spinner("Seeding 25 historical signals (45–90 days ago) across 8 liquid US tickers..."):
                     cnt = seed_demo_signals()
                 st.toast(f"Seeded {cnt} historical demo signals.", icon="🌱")
                 st.rerun()
         with s2:
-            if st.button("🧹 Clear Demo Data", use_container_width=True, key="bt_clear_demo_btn"):
+            if st.button("🧹 Clear Demo Data", width="stretch", key="bt_clear_demo_btn"):
                 removed = clear_demo_signals()
                 st.toast(f"Removed {removed} demo signals from signal_ledger.", icon="🧹")
                 st.rerun()
@@ -165,7 +165,7 @@ def render_backtesting_tab(render_tab_info_guide: Optional[Callable] = None) -> 
             data=build_backtest_csv(summary),
             file_name=f"signal_backtest_{summary.benchmark_ticker}_{horizon_days}td.csv",
             mime="text/csv",
-            use_container_width=True,
+            width="stretch",
             key="bt_dl_csv",
         )
     with dl2:
@@ -174,7 +174,7 @@ def render_backtesting_tab(render_tab_info_guide: Optional[Callable] = None) -> 
             data=build_backtest_pdf(summary),
             file_name=f"signal_backtest_summary_{summary.benchmark_ticker}_{horizon_days}td.pdf",
             mime="application/pdf",
-            use_container_width=True,
+            width="stretch",
             key="bt_dl_pdf",
         )
     with dl3:
@@ -241,7 +241,7 @@ def render_backtesting_tab(render_tab_info_guide: Optional[Callable] = None) -> 
             height=370,
             margin=dict(l=25, r=20, t=45, b=30),
         )
-        st.plotly_chart(fig_sc, use_container_width=True)
+        st.plotly_chart(fig_sc, width="stretch")
 
     with ch2:
         fig_bar = go.Figure()
@@ -261,7 +261,7 @@ def render_backtesting_tab(render_tab_info_guide: Optional[Callable] = None) -> 
             margin=dict(l=25, r=20, t=45, b=30),
             legend=dict(orientation="h", yanchor="bottom", y=1.02),
         )
-        st.plotly_chart(fig_bar, use_container_width=True)
+        st.plotly_chart(fig_bar, width="stretch")
 
     # Chart 3: Equal-Weight Non-Overlapping Signal Cohort Curve
     fig_cohort = go.Figure()
@@ -296,7 +296,7 @@ def render_backtesting_tab(render_tab_info_guide: Optional[Callable] = None) -> 
             margin=dict(l=25, r=20, t=45, b=30),
             legend=dict(orientation="h", yanchor="bottom", y=1.02),
         )
-        st.plotly_chart(fig_cohort, use_container_width=True)
+        st.plotly_chart(fig_cohort, width="stretch")
     else:
         st.info(
             "Cohort Curve requires at least 1 matured signal matching **Smart-Money Accumulation + Conviction >= 70** for the selected horizon."
@@ -331,11 +331,11 @@ def render_backtesting_tab(render_tab_info_guide: Optional[Callable] = None) -> 
 
     with t1:
         st.markdown("#### 📊 Regime Attribution")
-        st.dataframe(_stats_to_df(summary.regime_stats), use_container_width=True, hide_index=True, column_config=tbl_cfg)
+        st.dataframe(_stats_to_df(summary.regime_stats), width="stretch", hide_index=True, column_config=tbl_cfg)
 
     with t2:
         st.markdown("#### 🎯 Conviction Tier Attribution")
-        st.dataframe(_stats_to_df(summary.conviction_tier_stats), use_container_width=True, hide_index=True, column_config=tbl_cfg)
+        st.dataframe(_stats_to_df(summary.conviction_tier_stats), width="stretch", hide_index=True, column_config=tbl_cfg)
 
     # 5. Full Audit Ledger
     st.markdown("#### 🧾 Full Signal Audit Ledger")
@@ -362,7 +362,7 @@ def render_backtesting_tab(render_tab_info_guide: Optional[Callable] = None) -> 
     )
     st.dataframe(
         ledger_df,
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
         column_config={
             "Signal Date": st.column_config.DateColumn("Signal Date", format="YYYY-MM-DD"),

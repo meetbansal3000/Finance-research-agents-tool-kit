@@ -106,7 +106,7 @@ def render_watchlist_screener_tab(
             run_btn = st.button(
                 "🚀 Run Screener",
                 type="primary",
-                use_container_width=True,
+                width="stretch",
                 key="ws_run_btn",
             )
 
@@ -183,7 +183,7 @@ def render_watchlist_screener_tab(
             data=csv_data,
             file_name=f"watchlist_screener_{batch.generated_at[:10]}.csv",
             mime="text/csv",
-            use_container_width=True,
+            width="stretch",
             key="ws_dl_csv",
         )
     with f5:
@@ -194,7 +194,7 @@ def render_watchlist_screener_tab(
             data=pdf_comp_bytes,
             file_name=f"watchlist_comparison_{batch.generated_at[:10]}.pdf",
             mime="application/pdf",
-            use_container_width=True,
+            width="stretch",
             key="ws_dl_pdf",
         )
 
@@ -244,7 +244,7 @@ def render_watchlist_screener_tab(
 
     selection_event = st.dataframe(
         df_display,
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
         on_select="rerun",
         selection_mode="single-row",
@@ -328,7 +328,7 @@ def render_watchlist_screener_tab(
             margin=dict(l=30, r=30, t=35, b=30),
             legend=dict(orientation="h", yanchor="bottom", y=1.02),
         )
-        st.plotly_chart(fig_quad, use_container_width=True)
+        st.plotly_chart(fig_quad, width="stretch")
 
     # 5. Click-to-Inspect Drill-Down Drawer
     sel_indices = list(getattr(getattr(selection_event, "selection", None), "rows", []) or [])
@@ -356,7 +356,7 @@ def render_watchlist_screener_tab(
                     data=single_pdf,
                     file_name=f"{rep.ticker}_conviction_memo_{rep.generated_at[:10]}.pdf",
                     mime="application/pdf",
-                    use_container_width=True,
+                    width="stretch",
                     key=f"ws_dl_single_pdf_{rep.ticker}",
                 )
 

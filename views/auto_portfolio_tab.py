@@ -415,7 +415,7 @@ def _render_live_monitor_body(
             st.caption(ai_comm.get("summary") or f"Source: {provider_lbl}")
         with mc4:
             st.write("")
-            if st.button("🧠 Run AI Review Now", key="ap_btn_ai_review_now", use_container_width=True):
+            if st.button("🧠 Run AI Review Now", key="ap_btn_ai_review_now", width="stretch"):
                 with st.spinner("Querying Multi-Agent Committee..."):
                     mgr.ai_committee.run_llm_committee_review(evaluations, opportunities, quant_comm)
                 st.toast("✅ Multi-Agent AI Committee review updated!", icon="🧠")
@@ -451,7 +451,7 @@ def _render_live_monitor_body(
                 "Signal": _TRIGGER_BADGES.get(ev["trigger_type"], ev["trigger_type"]),
                 "AI Advice": ai_lbl,
             })
-        st.dataframe(pd.DataFrame(radar_rows), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(radar_rows), width="stretch", hide_index=True)
 
         # Highlight flagged alerts with 1-click Close
         flagged = [ev for ev in evaluations if ev["should_close"] or ev["trigger_type"] == "RISK_WARNING"]
@@ -465,7 +465,7 @@ def _render_live_monitor_body(
                 with ac2:
                     st.markdown(f"P&L: `{ev['unrealized_pnl']:+,.2f}` (`{ev['unrealized_pnl_pct']:+.2f}%`)")
                 with ac3:
-                    if st.button("🔴 Close Now", key=f"ap_close_{ev['position_id']}", use_container_width=True):
+                    if st.button("🔴 Close Now", key=f"ap_close_{ev['position_id']}", width="stretch"):
                         ok_c, msg_c, _ = pe.close_position(ev["position_id"], reason=ev["close_reason"] or "Manual Chart Alert Exit")
                         if ok_c:
                             st.toast(msg_c, icon="🟢")
@@ -518,7 +518,7 @@ def _render_live_monitor_body(
             ev0 = charts_to_render[0]
             df0 = chart_frames.get(ev0["symbol"], pd.DataFrame())
             if not df0.empty:
-                st.plotly_chart(_build_position_chart(ev0["symbol"], df0, ev0, cfg.chart_interval), use_container_width=True)
+                st.plotly_chart(_build_position_chart(ev0["symbol"], df0, ev0, cfg.chart_interval), width="stretch")
             else:
                 st.warning(f"Intraday chart bars temporarily unavailable for {ev0['symbol']}.")
         else:
@@ -532,7 +532,7 @@ def _render_live_monitor_body(
                     df_i = chart_frames.get(ev_i["symbol"], pd.DataFrame())
                     with cols[offset]:
                         if not df_i.empty:
-                            st.plotly_chart(_build_position_chart(ev_i["symbol"], df_i, ev_i, cfg.chart_interval), use_container_width=True)
+                            st.plotly_chart(_build_position_chart(ev_i["symbol"], df_i, ev_i, cfg.chart_interval), width="stretch")
                         else:
                             st.info(f"Chart bars unavailable for {ev_i['symbol']}.")
 
@@ -565,7 +565,7 @@ def _render_live_monitor_body(
                 "Verdict": op["committee_verdict"],
                 "AI Gate": ai_c_lbl,
             })
-        st.dataframe(pd.DataFrame(opp_rows), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(opp_rows), width="stretch", hide_index=True)
 
         with st.expander("📰 Google News Discovery & AI Committee Due Diligence Feed", expanded=False):
             try:
@@ -587,7 +587,7 @@ def _render_live_monitor_body(
                         }
                         for a in arts
                     ]
-                    st.dataframe(pd.DataFrame(n_rows), use_container_width=True, hide_index=True)
+                    st.dataframe(pd.DataFrame(n_rows), width="stretch", hide_index=True)
                 else:
                     st.info("No cached Google News articles yet. Run a Full Cycle to refresh.")
             except Exception as exc:
@@ -622,7 +622,7 @@ def _render_live_monitor_body(
             with q_col3:
                 st.write("")
                 st.write("")
-                if st.button(f"⚡ Buy {chosen_sym} Now", key="ap_btn_buy_opp", type="primary", use_container_width=True):
+                if st.button(f"⚡ Buy {chosen_sym} Now", key="ap_btn_buy_opp", type="primary", width="stretch"):
                     px = float(pick_obj["spot_price"])
                     qty = int(deploy_usd // px) if px > 0 else 0
                     if qty < 1:
@@ -671,7 +671,7 @@ def render_auto_portfolio_monitor() -> None:
                 st.markdown("⚪ **Fast Risk Daemon STOPPED** — start it to enforce stops & trailing locks every 2s even when the browser is closed.")
         with d2:
             if not daemon_alive:
-                if st.button("🚀 Start Fast Daemon", key="ap_btn_start_daemon", type="primary", use_container_width=True):
+                if st.button("🚀 Start Fast Daemon", key="ap_btn_start_daemon", type="primary", width="stretch"):
                     ok_d, msg_d = _start_fast_daemon()
                     if ok_d:
                         st.toast(msg_d, icon="🟢")
@@ -679,12 +679,12 @@ def render_auto_portfolio_monitor() -> None:
                     else:
                         st.error(msg_d)
             else:
-                if st.button("⏹ Stop Daemon", key="ap_btn_stop_daemon", use_container_width=True):
+                if st.button("⏹ Stop Daemon", key="ap_btn_stop_daemon", width="stretch"):
                     _stop_fast_daemon()
                     st.toast("Stopping Fast Risk Daemon...", icon="🟡")
                     st.rerun()
         with d3:
-            fast_tick_clicked = st.button("⚡ Fast Tick (<1s)", key="ap_btn_fast_tick", use_container_width=True)
+            fast_tick_clicked = st.button("⚡ Fast Tick (<1s)", key="ap_btn_fast_tick", width="stretch")
 
         c1, c2, c3, c4, c5 = st.columns([1.3, 1.1, 1.1, 1.2, 1.3])
         with c1:
@@ -717,7 +717,7 @@ def render_auto_portfolio_monitor() -> None:
             )
         with c5:
             st.write("")
-            run_now_clicked = st.button("⚡ Run Full Cycle", key="ap_btn_run_now", type="primary", use_container_width=True)
+            run_now_clicked = st.button("⚡ Run Full Cycle", key="ap_btn_run_now", type="primary", width="stretch")
 
         with st.expander("⚙️ Risk, Profit-Lock, Daemon Cadence & After-Hours Settings", expanded=False):
             r1, r2, r3, r4 = st.columns(4)
@@ -880,7 +880,7 @@ def render_auto_portfolio_monitor() -> None:
                 ap_bracket = st.toggle("Bracket SL/TP", value=cfg.use_alpaca_bracket_orders, key="ap_alpaca_brk")
             with oc5:
                 st.write("")
-                if st.button(f"⚡ Send {ap_side} {ap_sym} to Alpaca", key="ap_alpaca_submit", type="primary", use_container_width=True):
+                if st.button(f"⚡ Send {ap_side} {ap_sym} to Alpaca", key="ap_alpaca_submit", type="primary", width="stretch"):
                     snaps = ap_client.get_latest_snapshots([ap_sym])
                     ref_px = float(snaps.get(ap_sym) or 0.0)
                     if ap_bracket and ref_px > 0:
@@ -916,13 +916,13 @@ def render_auto_portfolio_monitor() -> None:
 
             if ap_pos:
                 st.markdown("##### 📋 Open Alpaca Paper Positions")
-                st.dataframe(pd.DataFrame(ap_pos), use_container_width=True, hide_index=True)
+                st.dataframe(pd.DataFrame(ap_pos), width="stretch", hide_index=True)
                 for p in ap_pos:
                     pc1, pc2 = st.columns([4.0, 1.2])
                     with pc1:
                         st.caption(f"**{p['symbol']}** · {p['side']} {p['quantity']} sh @ `${p['current_price']:,.2f}` · P&L `${p['unrealized_pnl_usd']:+,.2f}` (`{p['unrealized_pnl_pct']:+.2f}%`)")
                     with pc2:
-                        if st.button(f"🔴 Close {p['symbol']}", key=f"ap_alpaca_close_{p['symbol']}", use_container_width=True):
+                        if st.button(f"🔴 Close {p['symbol']}", key=f"ap_alpaca_close_{p['symbol']}", width="stretch"):
                             ok_cl, msg_cl, _ = ap_client.close_position(p["symbol"])
                             if ok_cl:
                                 st.toast(msg_cl, icon="🟢")
@@ -944,7 +944,7 @@ def render_auto_portfolio_monitor() -> None:
                     }
                     for o in ap_orders
                 ]
-                st.dataframe(pd.DataFrame(ord_rows), use_container_width=True, hide_index=True)
+                st.dataframe(pd.DataFrame(ord_rows), width="stretch", hide_index=True)
 
             st.markdown("---")
             st.markdown("##### 🛡️ 6-Gate Institutional Committee, cuOpt QP & Day-Trader Skill Planner")
@@ -970,9 +970,9 @@ def render_auto_portfolio_monitor() -> None:
 
             cb1, cb2 = st.columns(2)
             with cb1:
-                preview_comm_btn = st.button("🔍 Preview 6-Gate Due Diligence & QP (Dry-Run)", key="ap_comm_preview_btn", use_container_width=True)
+                preview_comm_btn = st.button("🔍 Preview 6-Gate Due Diligence & QP (Dry-Run)", key="ap_comm_preview_btn", width="stretch")
             with cb2:
-                exec_comm_btn = st.button("🚀 Execute Committee Plan on Alpaca", key="ap_comm_exec_btn", use_container_width=True)
+                exec_comm_btn = st.button("🚀 Execute Committee Plan on Alpaca", key="ap_comm_exec_btn", width="stretch")
 
             if preview_comm_btn or exec_comm_btn:
                 cand_list = [s.strip().upper() for s in comm_cands_str.split(",") if s.strip()]
@@ -1009,7 +1009,7 @@ def render_auto_portfolio_monitor() -> None:
                     f"Ledger: `{', '.join(saved_comm.get('ledger_ids') or [])}`"
                 )
                 if saved_comm.get("order_plans"):
-                    st.dataframe(pd.DataFrame(saved_comm["order_plans"]), use_container_width=True, hide_index=True)
+                    st.dataframe(pd.DataFrame(saved_comm["order_plans"]), width="stretch", hide_index=True)
                 if saved_comm.get("rejected"):
                     with st.expander("Rejected Candidates (Failed Due Diligence Gates)", expanded=False):
                         for sym, reason in saved_comm["rejected"].items():
@@ -1033,4 +1033,4 @@ def render_auto_portfolio_monitor() -> None:
                 }
                 for r in logs
             ]
-            st.dataframe(pd.DataFrame(log_rows), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(log_rows), width="stretch", hide_index=True)
