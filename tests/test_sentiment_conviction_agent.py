@@ -3,6 +3,8 @@ from __future__ import annotations
 import datetime
 from unittest.mock import patch
 
+import pytest
+
 
 from agents.conviction_pipeline import (
     ConvictionReport,
@@ -132,6 +134,7 @@ def test_graceful_fallback_without_x_cookies(tmp_path, monkeypatch):
     assert any("X_AUTH_TOKEN" in w for w in bundle.warnings)
 
 
+@pytest.mark.live
 def test_quant_compute_live_nvda_and_pdf_markdown_export(tmp_path):
     # Live NVDA check per Phase 6 requirement
     snap = compute_fundamental_snapshot("NVDA")

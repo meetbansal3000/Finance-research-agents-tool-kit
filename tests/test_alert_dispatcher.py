@@ -10,7 +10,15 @@ from tools.alert_dispatcher import WebhookAlertDispatcher
 
 
 @pytest.fixture
-def temp_dispatcher():
+def temp_dispatcher(monkeypatch):
+    for var in (
+        "DISCORD_WEBHOOK_URL",
+        "SLACK_WEBHOOK_URL",
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_CHAT_ID",
+        "GENERIC_WEBHOOK_URL",
+    ):
+        monkeypatch.delenv(var, raising=False)
     dispatcher = WebhookAlertDispatcher(cooldown_seconds=5.0)
     return dispatcher
 

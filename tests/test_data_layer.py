@@ -33,6 +33,7 @@ def test_disk_cache_basic(tmp_path):
     cache.set("expired_key", {"val": 1.0}, ttl_seconds=-1)
     assert cache.get("expired_key") is None
 
+@pytest.mark.live
 def test_data_layer_live_quote_and_caching(data_layer):
     ledger = ProvenanceLedger(run_id="test_data_layer_run")
 
@@ -49,6 +50,7 @@ def test_data_layer_live_quote_and_caching(data_layer):
     assert res2["cached"] is True
     assert len(ledger.entries) == 2
 
+@pytest.mark.live
 def test_data_layer_macro_series(data_layer):
     ledger = ProvenanceLedger(run_id="test_macro_run")
     res = data_layer.get_macro_series("DGS10", ledger=ledger)

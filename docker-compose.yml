@@ -1,0 +1,27 @@
+services:
+  ui:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: finance-research-agents:latest
+    container_name: meridian-ui
+    env_file: .env
+    ports:
+      - "127.0.0.1:8501:8501"
+    volumes:
+      - ./alerts:/app/alerts
+      - ./journal:/app/journal
+    restart: unless-stopped
+
+  risk-daemon:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: finance-research-agents:latest
+    container_name: meridian-risk-daemon
+    env_file: .env
+    command: ["python", "scripts/fast_risk_daemon.py"]
+    volumes:
+      - ./alerts:/app/alerts
+      - ./journal:/app/journal
+    restart: unless-stopped

@@ -103,6 +103,7 @@ def test_zero_lookahead_weekend_alignment_and_pending_handling():
     assert rec_out.return_30d_pct is None
 
 
+@pytest.mark.live
 def test_live_yfinance_demo_seeder_today_pending_and_pdf_export(tmp_path):
     db_file = tmp_path / "live_bt.db"
 

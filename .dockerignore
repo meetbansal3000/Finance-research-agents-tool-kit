@@ -1,0 +1,27 @@
+# Version control & local environments
+.git
+.gitignore
+.venv
+.venv-*
+.env
+.env.*
+
+# Caches & compiled artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Local data, outputs & databases
+notebooks/
+library/filings/
+backtests/
+reports/
+alerts/
+journal/
+phase*_review*
+*.db
+*.sqlite
+*.sqlite3
