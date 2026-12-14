@@ -1605,6 +1605,7 @@ NAV_CHOICES = [
     "My Portfolio & Positions",
     "Coverage & Screening",
     "Market Terminal & Charts",
+    "Chart Engine & Paper Desk",
     "Intrinsic Valuation (DCF)",
     "Autonomous Research Studio",
     "Sentiment & Conviction Agent",
@@ -6767,6 +6768,15 @@ elif "Watchlist Screener" in nav_choice:
 elif "Backtesting & Attribution" in nav_choice:
     from views.backtest_tab import render_backtesting_tab
     render_backtesting_tab(render_tab_info_guide=render_tab_info_guide)
+
+
+# --- MODULE 10E: HYBRID CHART ENGINE & PAPER-TRADING DESK ---
+elif "Chart Engine & Paper Desk" in nav_choice:
+    from views.chart_desk_tab import render_chart_desk_tab
+    render_chart_desk_tab(
+        render_tab_info_guide=render_tab_info_guide,
+        escape_dollars_fn=_escape_latex_dollars,
+    )
 
 
 # --- MODULE 11: REGULATORY FILINGS & ALERTS ---
