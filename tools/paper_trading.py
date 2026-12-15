@@ -34,8 +34,14 @@ except ImportError:  # pragma: no cover - stdlib fallback for minimal environmen
             self._fh: Any = None
 
         def __enter__(self) -> "FileLock":
-            os.makedirs(os.path.dirname(os.path.abspath(self.lock_file)), exist_ok=True)
-            self._fh = open(self.lock_file, "a+", encoding="utf-8")
+            if "\x00" in self.lock_file:
+                raise ValueError("Invalid null byte in lock_file path")
+            abs_lock = os.path.normpath(os.path.abspath(self.lock_file))
+            lock_dir = os.path.normpath(os.path.abspath(os.path.dirname(abs_lock)))
+            if not abs_lock.startswith(lock_dir + os.sep):
+                raise ValueError(f"Unsafe lock_file path: {abs_lock!r}")
+            os.makedirs(lock_dir, exist_ok=True)
+            self._fh = open(abs_lock, "a+", encoding="utf-8")
             deadline = time.monotonic() + max(0.1, self.timeout)
             while True:
                 try:
@@ -160,10 +166,16 @@ class PaperTradingEngine:
 
     @contextmanager
     def _portfolio_lock(self) -> Iterator[None]:
-        abs_pf = os.path.abspath(self.portfolio_file)
-        target_dir = os.path.dirname(abs_pf)
-        if target_dir:
-            os.makedirs(target_dir, exist_ok=True)
+        if "\x00" in str(self.portfolio_file):
+            raise ValueError("Invalid null byte in portfolio_file path")
+        abs_pf = os.path.normpath(os.path.abspath(self.portfolio_file))
+        target_dir = os.path.normpath(os.path.abspath(os.path.dirname(abs_pf)))
+        if not abs_pf.startswith(target_dir + os.sep):
+            raise ValueError(f"Unsafe portfolio_file path: {abs_pf!r}")
+        os.makedirs(target_dir, exist_ok=True)
+        lock_path = os.path.normpath(os.path.abspath(f"{abs_pf}.lock"))
+        if not lock_path.startswith(target_dir + os.sep):
+            raise ValueError(f"Unsafe lock path: {lock_path!r}")
         t_lock = _get_portfolio_thread_lock(abs_pf)
         depths = getattr(_PORTFOLIO_LOCK_DEPTH, "depths", None)
         if depths is None:
@@ -173,7 +185,7 @@ class PaperTradingEngine:
         with t_lock:
             cur_depth = int(depths.get(abs_pf, 0))
             if cur_depth == 0:
-                f_lock = FileLock(f"{abs_pf}.lock", timeout=10.0)
+                f_lock = FileLock(lock_path, timeout=10.0)
                 f_lock.acquire()
             depths[abs_pf] = cur_depth + 1
             try:
@@ -193,8 +205,12 @@ class PaperTradingEngine:
 
     def _ensure_portfolio_file(self) -> None:
         """Initialize paper_portfolio.json if it doesn't exist."""
-        os.makedirs(os.path.dirname(self.portfolio_file), exist_ok=True)
-        if not os.path.exists(self.portfolio_file):
+        abs_pf = os.path.normpath(os.path.abspath(self.portfolio_file))
+        base_dir = os.path.normpath(os.path.abspath(os.path.dirname(abs_pf)))
+        if not abs_pf.startswith(base_dir + os.sep):
+            raise ValueError(f"Unsafe portfolio_file path: {abs_pf!r}")
+        os.makedirs(base_dir, exist_ok=True)
+        if not os.path.exists(abs_pf):
             sym = get_currency_symbol(self.currency)
             initial_state = {
                 "initial_cash": self.initial_capital,
@@ -211,7 +227,7 @@ class PaperTradingEngine:
                 "total_unrealized_pnl": 0.0,
                 "total_equity": self.initial_capital
             }
-            with open(self.portfolio_file, "w", encoding="utf-8") as f:
+            with open(abs_pf, "w", encoding="utf-8") as f:
                 json.dump(initial_state, f, indent=2)
 
     def _sync_portfolio_totals(self, data: Dict[str, Any]) -> Dict[str, Any]:
@@ -301,7 +317,11 @@ class PaperTradingEngine:
         with self._portfolio_lock():
             self._ensure_portfolio_file()
             try:
-                with open(self.portfolio_file, "r", encoding="utf-8") as f:
+                abs_pf = os.path.normpath(os.path.abspath(self.portfolio_file))
+                base_dir = os.path.normpath(os.path.abspath(os.path.dirname(abs_pf)))
+                if not abs_pf.startswith(base_dir + os.sep):
+                    raise ValueError(f"Unsafe portfolio_file path: {abs_pf!r}")
+                with open(abs_pf, "r", encoding="utf-8") as f:
                     data = json.load(f)
                 if "currency" not in data:
                     data["currency"] = self.currency
@@ -316,11 +336,17 @@ class PaperTradingEngine:
         """Persist portfolio state to disk atomically with Windows-safe retry backoff."""
         with self._portfolio_lock():
             data["last_updated"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-            abs_pf = os.path.abspath(self.portfolio_file)
-            target_dir = os.path.dirname(abs_pf)
-            if target_dir:
-                os.makedirs(target_dir, exist_ok=True)
-            tmp_path = f"{abs_pf}.tmp.{os.getpid()}.{threading.get_ident()}"
+            abs_pf = os.path.normpath(os.path.abspath(self.portfolio_file))
+            target_dir = os.path.normpath(os.path.abspath(os.path.dirname(abs_pf)))
+            if not abs_pf.startswith(target_dir + os.sep):
+                raise ValueError(f"Unsafe portfolio_file path: {abs_pf!r}")
+            os.makedirs(target_dir, exist_ok=True)
+            pf_name = os.path.basename(abs_pf)
+            tmp_path = os.path.normpath(
+                os.path.abspath(os.path.join(target_dir, f"{pf_name}.tmp.{os.getpid()}.{threading.get_ident()}"))
+            )
+            if not tmp_path.startswith(target_dir + os.sep):
+                raise ValueError(f"Unsafe temp portfolio path: {tmp_path!r}")
             with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
                 f.flush()

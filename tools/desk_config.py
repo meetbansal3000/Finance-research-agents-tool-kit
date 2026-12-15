@@ -144,18 +144,28 @@ def load_desk_v2_config(
     to validated defaults so fresh clones and cloud boots never crash.
     """
     target = Path(config_path) if config_path is not None else DEFAULT_DESK_V2_CONFIG_PATH
-    if not target.is_file():
+    raw_t = str(target)
+    if "\x00" in raw_t:
         if strict:
-            raise FileNotFoundError(f"Desk V2 config file not found: {target}")
+            raise ValueError("Invalid null byte in config_path")
+        return DeskV2Config()
+    norm_t = os.path.normpath(os.path.abspath(raw_t))
+    base_dir = os.path.normpath(os.path.abspath(os.path.dirname(norm_t)))
+    if not norm_t.startswith(base_dir + os.sep):
+        raise ValueError(f"Unsafe config path: {norm_t!r}")
+    if not os.path.isfile(norm_t):
+        if strict:
+            raise FileNotFoundError(f"Desk V2 config file not found: {norm_t}")
         return DeskV2Config()
 
     try:
-        raw = json.loads(target.read_text(encoding="utf-8"))
+        with open(norm_t, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
         return validate_desk_v2_config(raw)
     except Exception as exc:
         if strict:
             raise
-        logger.warning("Failed to load Desk V2 config from %s (%s); using validated defaults.", target, exc)
+        logger.warning("Failed to load Desk V2 config from %s (%s); using validated defaults.", norm_t, exc)
         return DeskV2Config()
 
 
@@ -166,9 +176,22 @@ def save_desk_v2_config(
     """Validate and atomically write Desk V2 configuration to JSON."""
     cfg = config if isinstance(config, DeskV2Config) else validate_desk_v2_config(config)
     target = Path(config_path) if config_path is not None else DEFAULT_DESK_V2_CONFIG_PATH
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.with_name(f"{target.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    raw_t = str(target)
+    if "\x00" in raw_t:
+        raise ValueError("Invalid null byte in config_path")
+    target_path = os.path.normpath(os.path.abspath(raw_t))
+    base_dir = os.path.normpath(os.path.abspath(os.path.dirname(target_path)))
+    if not target_path.startswith(base_dir + os.sep):
+        raise ValueError(f"Unsafe config path outside base directory: {target_path!r}")
+    os.makedirs(base_dir, exist_ok=True)
+    target_name = os.path.basename(target_path)
+    tmp_path = os.path.normpath(
+        os.path.abspath(os.path.join(base_dir, f"{target_name}.tmp.{os.getpid()}.{threading.get_ident()}"))
+    )
+    if not tmp_path.startswith(base_dir + os.sep):
+        raise ValueError(f"Unsafe temp config path outside base directory: {tmp_path!r}")
     payload = cfg.model_dump(mode="json")
-    tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp_path, target)
-    return target
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(payload, indent=2) + "\n")
+    os.replace(tmp_path, target_path)
+    return Path(target_path)

@@ -888,18 +888,25 @@ def record_blocked_trade(
 ) -> Path:
     """Append a structured risk rejection or scale-down record to `blocked_trades.jsonl`."""
     target = Path(log_path) if log_path is not None else DEFAULT_BLOCKED_TRADES_LOG_PATH
+    raw_t = str(target)
+    if "\x00" in raw_t:
+        raise ValueError("Invalid null byte in blocked_trades log_path")
+    target_path = os.path.normpath(os.path.abspath(raw_t))
+    base_dir = os.path.normpath(os.path.abspath(os.path.dirname(target_path)))
+    if not target_path.startswith(base_dir + os.sep):
+        raise ValueError(f"Unsafe blocked_trades path: {target_path!r}")
     payload = {
         "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         **record,
     }
     line = json.dumps(payload, default=str) + "\n"
     with _LOG_WRITE_LOCK:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with open(target, "a", encoding="utf-8") as fh:
+        os.makedirs(base_dir, exist_ok=True)
+        with open(target_path, "a", encoding="utf-8") as fh:
             fh.write(line)
             fh.flush()
             os.fsync(fh.fileno())
-    return target
+    return Path(target_path)
 
 
 class RiskBudgetEngine:

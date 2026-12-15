@@ -899,13 +899,22 @@ def load_auto_pilot_config(config_path: str = DEFAULT_CONFIG_PATH) -> AutoPilotC
 
 
 def _atomic_write_json(path: str, payload: Any) -> None:
-    parent = os.path.dirname(path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    if "\x00" in str(path):
+        raise ValueError("Invalid null byte in path")
+    target_path = os.path.normpath(os.path.abspath(str(path)))
+    parent = os.path.normpath(os.path.abspath(os.path.dirname(target_path)))
+    if not target_path.startswith(parent + os.sep):
+        raise ValueError(f"Unsafe JSON path: {target_path!r}")
+    os.makedirs(parent, exist_ok=True)
+    name = os.path.basename(target_path)
+    tmp_path = os.path.normpath(
+        os.path.abspath(os.path.join(parent, f"{name}.tmp.{os.getpid()}.{threading.get_ident()}"))
+    )
+    if not tmp_path.startswith(parent + os.sep):
+        raise ValueError(f"Unsafe temp JSON path: {tmp_path!r}")
     with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2, default=str)
-    os.replace(tmp_path, path)
+    os.replace(tmp_path, target_path)
 
 
 def save_auto_pilot_config(cfg: AutoPilotConfig, config_path: str = DEFAULT_CONFIG_PATH) -> None:

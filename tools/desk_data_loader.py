@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
@@ -63,21 +64,37 @@ def _empty_portfolio_state() -> Dict[str, Any]:
 
 
 def _safe_read_json(path: Path) -> Optional[Any]:
-    if not path.is_file():
+    raw_p = str(path)
+    if "\x00" in raw_p:
+        return None
+    norm_p = os.path.normpath(os.path.abspath(raw_p))
+    base_dir = os.path.normpath(os.path.abspath(os.path.dirname(norm_p)))
+    if not norm_p.startswith(base_dir + os.sep):
+        return None
+    if not os.path.isfile(norm_p):
         return None
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        with open(norm_p, "r", encoding="utf-8") as fh:
+            return json.load(fh)
     except Exception as exc:
-        logger.warning("Failed to parse JSON at %s: %s", path, exc)
+        logger.warning("Failed to parse JSON at %s: %s", norm_p, exc)
         return None
 
 
 def _safe_read_jsonl(path: Path, limit: int = 100) -> List[Dict[str, Any]]:
-    if not path.is_file() or limit <= 0:
+    raw_p = str(path)
+    if "\x00" in raw_p or limit <= 0:
+        return []
+    norm_p = os.path.normpath(os.path.abspath(raw_p))
+    base_dir = os.path.normpath(os.path.abspath(os.path.dirname(norm_p)))
+    if not norm_p.startswith(base_dir + os.sep):
+        return []
+    if not os.path.isfile(norm_p):
         return []
     records: List[Dict[str, Any]] = []
     try:
-        lines = [ln.strip() for ln in path.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
+        with open(norm_p, "r", encoding="utf-8", errors="ignore") as fh:
+            lines = [ln.strip() for ln in fh.read().splitlines() if ln.strip()]
         for ln in lines[-int(limit):]:
             try:
                 parsed = json.loads(ln)
@@ -87,7 +104,7 @@ def _safe_read_jsonl(path: Path, limit: int = 100) -> List[Dict[str, Any]]:
                 continue
         records.reverse()
     except Exception as exc:
-        logger.warning("Failed to read JSONL at %s: %s", path, exc)
+        logger.warning("Failed to read JSONL at %s: %s", norm_p, exc)
         return []
     return records
 
@@ -178,10 +195,14 @@ def load_drift_summaries(
     d_dir = Path(drift_dir) if drift_dir is not None else (j_dir / "drift_summaries")
 
     summaries: List[Dict[str, Any]] = []
-    if d_dir.is_dir():
-        files = sorted(d_dir.glob("*.json"), reverse=True)[: max(1, int(limit))]
+    d_base = os.path.normpath(os.path.abspath(str(d_dir)))
+    if os.path.isdir(d_base):
+        files = sorted(Path(d_base).glob("*.json"), reverse=True)[: max(1, int(limit))]
         for fp in files:
-            item = _safe_read_json(fp)
+            norm_fp = os.path.normpath(os.path.abspath(str(fp)))
+            if not norm_fp.startswith(d_base + os.sep):
+                continue
+            item = _safe_read_json(Path(norm_fp))
             if isinstance(item, dict):
                 summaries.append(item)
 

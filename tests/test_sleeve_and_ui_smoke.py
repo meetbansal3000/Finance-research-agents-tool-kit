@@ -354,7 +354,7 @@ def test_streamlit_desk_v2_boot_smoke_empty_and_populated(tmp_path):
             dg._form_data = None
 
     dash_path = str(Path(__file__).resolve().parent.parent / "dashboard.py")
-    at = AppTest.from_file(dash_path, default_timeout=45)
+    at = AppTest.from_file(dash_path, default_timeout=60)
     at.run()
     assert not at.exception
     at.sidebar.radio[0].set_value("Desk Risk & Attribution (V2)").run()

@@ -36,12 +36,17 @@ DEFAULT_REPORTS_DIR = PROJECT_ROOT / "reports"
 
 
 def _load_eod_audit_files(reports_dir: Path, limit: int = 60) -> List[Dict[str, Any]]:
-    if not reports_dir.is_dir():
+    base_dir = os.path.normpath(os.path.abspath(str(reports_dir)))
+    if "\x00" in base_dir or not os.path.isdir(base_dir):
         return []
     rows: List[Dict[str, Any]] = []
-    for fp in sorted(reports_dir.glob("eod_audit_*.json"), reverse=True)[: max(1, int(limit))]:
+    for fp in sorted(Path(base_dir).glob("eod_audit_*.json"), reverse=True)[: max(1, int(limit))]:
         try:
-            parsed = json.loads(fp.read_text(encoding="utf-8"))
+            norm_fp = os.path.normpath(os.path.abspath(str(fp)))
+            if not norm_fp.startswith(base_dir + os.sep):
+                continue
+            with open(norm_fp, "r", encoding="utf-8") as fh:
+                parsed = json.load(fh)
             if isinstance(parsed, dict):
                 rows.append(parsed)
         except Exception:
