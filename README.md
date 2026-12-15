@@ -14,7 +14,29 @@ The toolkit features a next-generation **Meridian Redesign Workstation** enginee
   3. **Trading Desk & Fill Model**: Realistic paper execution with cubic slippage, borrow cost, exchange fees, partial fills, and live metrics (Sharpe, Max DD, Hit Rate).
   4. **Quantitative Risk & Portfolio**: NVIDIA cuOpt QP quadratic portfolio optimization, efficient frontier, and parametric VaR/CVaR.
 - **Live Web Workstation**:
-  - **Streamlit Enterprise Server**: Run `streamlit run dashboard.py` locally or deploy directly on **Streamlit Cloud** to access all 12 interactive modules powered by real-time market feeds (`yfinance` / multi-source fallback), **SEC EDGAR**, **ChromaDB RAG**, **NVIDIA NIM**, **Calculation Toolkit**, and **Verifier & Provenance Ledger**.
+  - **Streamlit Enterprise Server**: Run `.\.venv\Scripts\streamlit.exe run dashboard.py` locally or deploy directly via Docker Compose / Streamlit Cloud to access all interactive modules (including **MODULE 10E: Hybrid Chart Engine & Paper Desk**) powered by real-time market feeds (`yfinance` / Alpaca IEX / multi-source fallback), **SEC EDGAR**, **ChromaDB RAG**, **Multi-Provider AI Router** (NVIDIA NIM, Gemini, OpenRouter, OpenAI), **Calculation Toolkit**, **Supabase PostgreSQL**, and **Verifier & Provenance Ledger**.
+  - **Default Safety Posture**: `TRADING_MODE=paper` and `LIVE_TRADING_ENABLED=false` are enforced as the default configuration across the UI, strategy engine, and risk daemon.
+
+---
+
+## 🚀 Quickstart Commands
+
+```powershell
+# 1. Launch the Meridian Streamlit Workstation
+.\.venv\Scripts\streamlit.exe run dashboard.py
+
+# 2. Run the decoupled Fast Risk & Chart Strategy Daemon (background paper monitor)
+.\.venv\Scripts\python.exe scripts/fast_risk_daemon.py
+
+# 3. Run Ruff linter
+.\.venv\Scripts\ruff.exe check .
+
+# 4. Run offline test suite (excludes live network tests)
+.\.venv\Scripts\python.exe -m pytest -m "not live" --tb=short -ra
+
+# 5. Run UI + Risk Daemon together via Docker Compose
+docker compose up --build
+```
 
 ---
 
@@ -47,12 +69,20 @@ D:\AI-Workspace\finance agents for research\
 ├── .env                       # Environment variables (SEC User Agent, UTF-8) - NOT committed
 ├── .env.example               # Template environment configuration
 ├── .gitignore                 # Git ignore file
+├── docker-compose.yml         # Multi-container UI + fast_risk_daemon stack
+├── Dockerfile                 # Container image definition
 ├── pytest.ini                 # Pytest configuration
 ├── requirements.txt           # Pinned Python dependency lockfile
 ├── research_playbook_v2.md    # Master research workflows and standing rules
 ├── watchlist.txt              # Active research coverage watchlist
 ├── dashboard.py               # Meridian Streamlit Enterprise Workstation & Financial Copilot
 ├── agents_and_skills_catalog.xlsx # Master catalog of agents, skills, tools, and integrations
+├── config\
+│   └── chart_desk_config.json # Hybrid Chart Desk timeframes, presets, and Auto-Paper toggles
+├── data\
+│   └── storage.py             # Unified Supabase PostgreSQL + local SQLite fallback backend
+├── supabase\
+│   └── schema.sql             # 7-table multi-tenant PostgreSQL schema + RLS + service_role grants
 ├── agents\
 │   ├── analyst.md             # Analyst agent specification & playbook workflow rules
 │   ├── analyst.py             # Analyst agent execution & error correction engine
@@ -86,6 +116,10 @@ D:\AI-Workspace\finance agents for research\
 │   ├── quant_lab_ui.py        # Modular Streamlit UI for Quant Lab
 │   ├── auto_portfolio_manager.py # Low-latency Auto-Pilot & live chart signal monitor
 │   ├── alpaca_committee_investor.py # 6-gate committee-gated Alpaca Paper investor
+│   ├── chart_engine.py        # MODULE 10E: Programmatic TA, p10-p90 cones & Vision-LLM review
+│   ├── chart_strategy_engine.py # Regime-adaptive strategies & paper risk guardrails
+│   ├── llm_router.py          # Multi-provider AI failover router (NIM/Gemini/OpenRouter/OpenAI)
+│   ├── market_data_feed.py    # US equity/ETF bars & 3-min RTH data-freshness gate
 │   ├── day_trader_skill.py    # Zero-modification bridge to day-trader-skill
 │   ├── risk_sentry.py         # Continuous autonomous Portfolio Risk Sentry
 │   └── calc\                  # Tested deterministic financial calculation toolkit
@@ -96,7 +130,8 @@ D:\AI-Workspace\finance agents for research\
 │       ├── markowitz_opt.py   # Markowitz Efficient Frontier & Ledoit-Wolf shrinkage engine
 │       └── ma_crossover.py    # Strict no-lookahead 50/200 MA Crossover backtest engine
 ├── views\                     # Modular Streamlit workstation tabs
-│   └── auto_portfolio_tab.py  # Integrated Live Auto-Pilot & Invested Chart Monitor tab
+│   ├── auto_portfolio_tab.py  # Integrated Live Auto-Pilot & Invested Chart Monitor tab
+│   └── chart_desk_tab.py      # MODULE 10E: TradingView Lightweight Charts v5 + Plotly Desk
 └── tests\
     ├── test_calc.py           # Unit test suite for calculation tools
     ├── test_verifier.py       # Unit test suite for Verifier agent & ledger
@@ -414,5 +449,56 @@ The **Quant Lab** provides deterministic portfolio optimization, systematic tren
 ## 📋 Agents & Skills Catalog (`agents_and_skills_catalog.xlsx`)
 
 The master workbook `agents_and_skills_catalog.xlsx` (generated and updated via `scripts/generate_agents_skills_catalog.py`) provides a structured inventory of the ecosystem's autonomous research agents, NVIDIA GPU & acceleration skills, global platform/system skills, built-in workflow skills, connected tool bridges, trigger mechanisms, and integration paths.
+
+---
+
+## 📊 MODULE 10E: Hybrid Chart Engine & Paper Desk (`tools/chart_engine.py`, `views/chart_desk_tab.py`)
+
+MODULE 10E combines deterministic quantitative technical analysis with probabilistic forecasting, Vision-LLM chart review, and a dual-charting paper-trading desk:
+
+- **Programmatic Technical & Structure Analyzer (`tools/chart_engine.py`)**:
+  - Computes EMAs (`9`, `21`, `50`, `200`), intraday VWAP, ATR(14), RSI(14), MACD, and Bollinger/Keltner volatility squeezes.
+  - Detects swing highs/lows, clustered Support & Resistance zones (price bands + touch counts), linear trendlines, chart/candlestick patterns, and classifies market regimes (`TRENDING_UP`, `TRENDING_DOWN`, `RANGING`, `HIGH_VOL_EXPANSION`).
+- **Probabilistic Forecast Cones**:
+  - Generates multi-horizon cones (`5`, `10`, `20` bars ahead) using drift-adjusted ATR + bootstrapped returns, outputting `p10 <= p25 <= p50 <= p75 <= p90` quantile bands, directional probabilities, and invalidation levels.
+- **Vision-LLM Chart Review**:
+  - Renders a headless pure-Python chart PNG (`mplfinance` / `matplotlib` `Agg` backend) and routes it alongside structured programmatic levels through `tools/llm_router.py`. Vision-LLM commentary is strictly advisory and can never override data-freshness or paper-safety/risk rules.
+- **Dual-Charting UI & Customizable Timeframes (`views/chart_desk_tab.py`, `config/chart_desk_config.json`)**:
+  - **Live Paper-Trading Desk**: Interactive **TradingView Lightweight Charts v5** (with Plotly fallback) displaying candlesticks, EMAs, S/R zones, Entry/SL/TP levels, Semi-Auto Pending Trade Tickets (Approve/Reject), per-ticker Auto-Paper toggles, and a live Risk & Freshness Banner.
+  - **Forecast & Diagnostics Panel**: Interactive Plotly `p10–p90` forecast cone, detected patterns, Vision-LLM critique + rendered PNG preview, and historical accuracy queried from `chart_analyses`.
+  - **Customizable Presets**: Persists `intraday_scalp`, `swing_trend`, `position_macro`, `intraday_momentum`, and per-ticker overrides in `config/chart_desk_config.json`.
+
+---
+
+## 🔀 Multi-Provider AI Failover Router (`tools/llm_router.py`)
+
+`tools/llm_router.py` provides unified text reasoning and Vision-LLM routing with automatic quota and error failover:
+- **Supported Providers**: **NVIDIA NIM**, **Google Gemini**, **OpenRouter**, **OpenAI**, and **Custom OpenAI-compatible** endpoints (configured via `.env` and `config/chart_desk_config.json` `provider_priority`).
+- **Automatic Cooldowns & Failover**: Detects quota/rate-limit exhaustion (HTTP `429`, HTTP `402`, `ResourceExhausted`, `insufficient_quota`, `rate_limit_exceeded`, `context_length_exceeded`) and places the provider in a **15-minute cooldown** (or **2-minute cooldown** for transient 5xx/timeouts) before failing over to the next configured provider.
+- **Deterministic Fallback**: If all providers are exhausted or unconfigured, returns a structured `quant_only_fallback` response so the workstation and daemons remain operational.
+
+---
+
+## 🛡️ Regime-Adaptive Strategy & Paper Risk Guardrails (`tools/chart_strategy_engine.py`, `scripts/fast_risk_daemon.py`)
+
+`tools/chart_strategy_engine.py` maps detected market regimes to three vetted US Equities & ETFs strategies (`ema_pullback_continuation`, `sr_volatility_breakout`, `vwap_sr_mean_reversion`) while enforcing non-negotiable paper-only safety defaults (`TRADING_MODE=paper`, `LIVE_TRADING_ENABLED=false`):
+- **1% Max Equity Risk Per Trade**: Position size is computed from `|entry_price - stop_loss|` capped at `1%` of paper equity (`MAX_RISK_PER_TRADE_PCT = 0.01`).
+- **2% Daily Drawdown Kill Switch**: Reaching `-2%` daily drawdown (`MAX_DAILY_DRAWDOWN_PCT = 0.02`) trips `TRADING_KILL_SWITCH` and writes `alerts/KILL_SWITCH`, halting new entries.
+- **Concurrency & Bracket Discipline**: Enforces max `5` concurrent open positions (`MAX_CONCURRENT_POSITIONS = 5`), mandatory Stop-Loss + Take-Profit brackets, and minimum Risk-Reward ratio `>= 1.5` (`MIN_RISK_REWARD_RATIO = 1.5`).
+- **3-Minute RTH Data-Freshness Gate**: During Regular Trading Hours, bars older than `180` seconds (`rth_max_age_seconds: 180` in `config/chart_desk_config.json`) are flagged `STALE_DATA` by `check_bar_freshness()` and blocked from execution.
+- **Semi-Auto vs. Auto-Paper**: Defaults to Semi-Auto (`PENDING_APPROVAL` tickets in `pending_trade_setups`), with optional per-ticker Auto-Paper toggles in `config/chart_desk_config.json`.
+- **Fail-Closed Cloud Guard**: Execution paths require `get_storage(strict_cloud=True)` to succeed, blocking trades if cloud persistence is unreachable when strict mode is active.
+
+---
+
+## 🗄️ Supabase Cloud Storage (`supabase/schema.sql`, `data/storage.py`)
+
+`data/storage.py` centralizes persistence with **Supabase PostgreSQL** as primary cloud storage and **local SQLite** (`data/sentiment_cache.db`) as automatic fallback when `SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY` are unset (unless `strict_cloud=True`).
+
+### Setup Instructions
+1. Open your Supabase project's **SQL Editor**.
+2. Paste and execute the full contents of `supabase/schema.sql`. This creates all **7 multi-tenant RLS-protected tables** (`sentiment_cache`, `sentiment_snapshots`, `signal_ledger`, `trade_ledger`, `portfolio_snapshots`, `chart_analyses`, `pending_trade_setups`), enables Row Level Security (`tenant_id = auth.uid()::text`), and grants backend `service_role` privileges on all tables and sequences.
+3. Add `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` to your local `.env` file (never commit `.env`).
+
 
 

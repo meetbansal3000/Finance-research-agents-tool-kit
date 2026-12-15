@@ -5,6 +5,7 @@ __pycache__/
 .streamlit/secrets.toml
 *.secrets.toml
 .pytest_cache/
+.ruff_cache/
 *.log
 logs-*.txt
 library/chroma_db/
@@ -15,14 +16,17 @@ reports/*
 !reports/memo_builder.py
 !reports/watchlist_memo.py
 !reports/backtest_memo.py
+*.db
 data/sentiment_cache.db
 data/*.db
+data/chart_snapshots/
 *.sec
 .provenance_key.sec
 *.zip
 .Rproj.user
 .Rhistory
 .RData
+alerts/KILL_SWITCH
 alerts/dispatched_webhooks.jsonl
 alerts/alerts_log.jsonl
 alerts/alerts_state.json
