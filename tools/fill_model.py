@@ -214,6 +214,48 @@ class RealisticFillModel:
         return True, age_seconds, f"Quote Fresh: age is {age_seconds:.1f}s (<= {max_age_seconds:.1f}s)."
 
     @classmethod
+    def check_tick_sanity(
+        cls,
+        candidate_price: float,
+        reference_price: Optional[float],
+        max_jump_pct: float = 0.15,
+        elapsed_seconds: Optional[float] = None,
+        confirm_window_seconds: float = 60.0,
+    ) -> Tuple[bool, float, str]:
+        """
+        Validate that a candidate quote is finite, positive, and does not exhibit an
+        unconfirmed abnormal sub-minute price spike relative to `reference_price`.
+        """
+        import math
+
+        try:
+            px = float(candidate_price)
+        except (TypeError, ValueError):
+            return False, float("inf"), "Abnormal Tick: Non-numeric price."
+        if not math.isfinite(px) or px <= 0.0:
+            return False, float("inf"), f"Abnormal Tick: Non-positive or non-finite price {candidate_price!r}."
+
+        if reference_price is None:
+            return True, 0.0, "OK"
+        try:
+            ref = float(reference_price)
+        except (TypeError, ValueError):
+            return True, 0.0, "OK"
+        if not math.isfinite(ref) or ref <= 0.0:
+            return True, 0.0, "OK"
+
+        jump_pct = abs(px - ref) / ref
+        in_window = elapsed_seconds is None or float(elapsed_seconds) <= float(confirm_window_seconds)
+        if in_window and jump_pct > float(max_jump_pct):
+            return (
+                False,
+                jump_pct,
+                f"Abnormal Tick: Price jump {jump_pct * 100:.1f}% (${ref:,.2f} -> ${px:,.2f}) "
+                f"exceeds sub-minute threshold {float(max_jump_pct) * 100:.1f}%.",
+            )
+        return True, jump_pct, "OK"
+
+    @classmethod
     def evaluate_limit_crossing(
         cls,
         side: str,

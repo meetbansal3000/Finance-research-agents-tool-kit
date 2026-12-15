@@ -706,13 +706,39 @@ class AlpacaBrokerClient(BaseBrokerClient):
         except Exception as e:
             return False, f"❌ Alpaca Close Error: {str(e)}", {"error": str(e)}
 
-    def get_latest_snapshots(self, symbols: List[str], feed: str = "iex") -> Dict[str, float]:
+    @staticmethod
+    def _normalize_alpaca_symbol(symbol: str) -> str:
+        """Normalize share-class ticker variants (e.g. BRK-B -> BRK.B) for Alpaca APIs."""
+        s = str(symbol or "").strip().upper()
+        if s == "BRK":
+            return "BRK.B"
+        if "-" in s and len(s) <= 7:
+            base, suffix = s.split("-", 1)
+            if 1 <= len(base) <= 5 and len(suffix) == 1 and base.isalpha() and suffix.isalpha():
+                return f"{base}.{suffix}"
+        return s
+
+    def get_latest_snapshots(
+        self,
+        symbols: List[str],
+        feed: str = "iex",
+        max_quote_spread_pct: float = 0.025,
+        max_trade_dev_pct: float = 0.025,
+    ) -> Dict[str, float]:
         """
         Batch-fetch latest trade/quote spot prices from Alpaca Data API v2 (~250ms for 15+ symbols).
+        Applies >2.5% spread-width and >2.5% bar/trade-deviation filtering on `latestQuote` fallback
+        to prevent phantom wide-spread IEX midpoints, and normalizes share-class tickers (BRK-B -> BRK.B).
         """
-        clean = sorted({str(s).strip().upper() for s in symbols if str(s).strip() and "=" not in str(s)})
-        if not clean or not self.is_configured:
+        raw_syms = [str(s).strip().upper() for s in symbols if str(s).strip() and "=" not in str(s)]
+        if not raw_syms or not self.is_configured:
             return {}
+        wire_to_raw: Dict[str, List[str]] = {}
+        for orig in raw_syms:
+            wire = self._normalize_alpaca_symbol(orig)
+            wire_to_raw.setdefault(wire, []).append(orig)
+        clean = sorted(wire_to_raw.keys())
+
         sym_param = ",".join(clean)
         url = f"https://data.alpaca.markets/v2/stocks/snapshots?symbols={sym_param}&feed={feed}"
         req = urllib.request.Request(url, headers=self._headers(), method="GET")
@@ -723,19 +749,31 @@ class AlpacaBrokerClient(BaseBrokerClient):
             for sym, snap in snaps.items():
                 if not isinstance(snap, dict):
                     continue
+                sym_u = sym.strip().upper()
                 lt = snap.get("latestTrade") or {}
                 lq = snap.get("latestQuote") or {}
                 db = snap.get("dailyBar") or {}
                 pb = snap.get("prevDailyBar") or {}
+
                 px = float(lt.get("p") or 0.0)
+                bar_ref = float(db.get("c") or pb.get("c") or 0.0)
                 if px <= 0:
                     bid = float(lq.get("bp") or 0.0)
                     ask = float(lq.get("ap") or 0.0)
-                    px = (bid + ask) / 2.0 if (bid > 0 and ask > 0) else 0.0
+                    if bid > 0 and ask >= bid:
+                        mid = (bid + ask) / 2.0
+                        spread_pct = (ask - bid) / mid if mid > 0 else float("inf")
+                        dev_ok = True
+                        if bar_ref > 0:
+                            dev_ok = (abs(mid - bar_ref) / bar_ref) <= float(max_trade_dev_pct)
+                        if spread_pct <= float(max_quote_spread_pct) and dev_ok:
+                            px = mid
                 if px <= 0:
-                    px = float(db.get("c") or pb.get("c") or 0.0)
+                    px = bar_ref
                 if px > 0:
-                    out[sym.upper()] = px
+                    out[sym_u] = px
+                    for orig_key in wire_to_raw.get(sym_u, []):
+                        out[orig_key] = px
         except Exception as exc:
             logger.warning("Failed to fetch Alpaca latest snapshots for %s: %s", clean, exc)
         return out

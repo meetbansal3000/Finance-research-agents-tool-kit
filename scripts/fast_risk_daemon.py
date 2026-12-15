@@ -15,8 +15,9 @@ import logging
 import os
 import signal
 import sys
+import threading
 import time
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 PROJECT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if PROJECT_DIR not in sys.path:
@@ -42,6 +43,8 @@ except Exception as exc:
 
 STOP_FLAG_PATH = os.path.join(PROJECT_DIR, "journal", "fast_daemon.stop")
 MAX_CONSECUTIVE_ERRORS = 5
+_SLOW_SCAN_GUARD_LOCK = threading.Lock()
+_SLOW_SCAN_LOCK = _SLOW_SCAN_GUARD_LOCK
 
 
 def run_daemon_iteration(
@@ -51,42 +54,72 @@ def run_daemon_iteration(
     started_at: str,
     status_path: str = DEFAULT_DAEMON_STATUS_PATH,
     force_slow: bool = False,
+    slow_scan_lock: Optional[threading.Lock] = None,
 ) -> Dict[str, Any]:
     """Execute one fast-tick (and periodic slow-scan) iteration and update heartbeat status."""
     cfg = mgr.get_config()
     now_mono = time.monotonic()
     slow_due = force_slow or (now_mono - last_slow_ts) >= max(15.0, float(cfg.slow_scan_seconds))
+    scan_lock = slow_scan_lock or _SLOW_SCAN_GUARD_LOCK
 
     if slow_due:
-        res = mgr.run_slow_scan(
-            execute_trades=bool(cfg.enabled),
-            force_after_hours=bool(cfg.allow_after_hours_paper),
-        )
-        new_slow_ts = time.monotonic()
-        mode = "SLOW_SCAN"
-        killed, kill_reason = is_kill_switch_active()
-        if killed:
+        if not scan_lock.acquire(blocking=False):
+            logger.warning("Skipping overlapping slow scan: previous slow scan is still running.")
+            pf_snap = mgr.engine.load_portfolio()
+            res = {
+                "timestamp_et": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "market_open": False,
+                "execution_enabled": False,
+                "latency_ms": 0.0,
+                "total_equity": float(pf_snap.get("total_equity", 0.0) or 0.0),
+                "cash_balance": float(pf_snap.get("cash_balance", 0.0) or 0.0),
+                "unrealized_pnl": float(pf_snap.get("total_unrealized_pnl", 0.0) or 0.0),
+                "realized_pnl": float(pf_snap.get("total_realized_pnl", 0.0) or 0.0),
+                "open_positions": len(pf_snap.get("positions", [])),
+                "actions_taken": [],
+                "status": "SKIPPED_OVERLAP",
+                "overlap_skipped": True,
+            }
+            new_slow_ts = last_slow_ts
+            mode = "SKIPPED_OVERLAP"
             chart_cycle_res: Dict[str, Any] = {
-                "ok": False,
-                "status": "BLOCKED_BY_KILL_SWITCH",
-                "reason": kill_reason,
+                "ok": True,
+                "status": "SKIPPED_OVERLAP",
                 "results": [],
             }
         else:
             try:
-                chart_cycle_res = run_chart_strategy_cycle(
-                    paper_engine=mgr.engine,
-                    strict_cloud=True,
-                    enable_vision=False,
+                res = mgr.run_slow_scan(
+                    execute_trades=bool(cfg.enabled),
+                    force_after_hours=bool(cfg.allow_after_hours_paper),
                 )
-            except Exception as exc:
-                logger.warning("Chart strategy cycle failed: %s", exc)
-                chart_cycle_res = {
-                    "ok": False,
-                    "status": "ERROR",
-                    "reason": str(exc),
-                    "results": [],
-                }
+                new_slow_ts = time.monotonic()
+                mode = "SLOW_SCAN"
+                killed, kill_reason = is_kill_switch_active()
+                if killed:
+                    chart_cycle_res = {
+                        "ok": False,
+                        "status": "BLOCKED_BY_KILL_SWITCH",
+                        "reason": kill_reason,
+                        "results": [],
+                    }
+                else:
+                    try:
+                        chart_cycle_res = run_chart_strategy_cycle(
+                            paper_engine=mgr.engine,
+                            strict_cloud=True,
+                            enable_vision=False,
+                        )
+                    except Exception as exc:
+                        logger.warning("Chart strategy cycle failed: %s", exc)
+                        chart_cycle_res = {
+                            "ok": False,
+                            "status": "ERROR",
+                            "reason": str(exc),
+                            "results": [],
+                        }
+            finally:
+                scan_lock.release()
     else:
         res = mgr.run_fast_tick(
             execute_trades=bool(cfg.enabled),

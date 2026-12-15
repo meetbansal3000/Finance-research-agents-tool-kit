@@ -17,6 +17,20 @@ import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 DEFAULT_ALPACA_STREAM_URL = "wss://stream.data.alpaca.markets/v2/iex"
+DEFAULT_MAX_QUOTE_SPREAD_PCT = 0.025
+DEFAULT_MAX_TRADE_DEV_PCT = 0.025
+
+
+def _to_alpaca_wire_symbol(sym: str) -> str:
+    """Normalize share-class ticker variants (e.g. BRK-B -> BRK.B) for Alpaca Data/Stream."""
+    s = str(sym or "").strip().upper()
+    if s == "BRK":
+        return "BRK.B"
+    if "-" in s and len(s) <= 7:
+        base, suffix = s.split("-", 1)
+        if 1 <= len(base) <= 5 and len(suffix) == 1 and base.isalpha() and suffix.isalpha():
+            return f"{base}.{suffix}"
+    return s
 
 
 class AlpacaMarketStream:
@@ -28,14 +42,19 @@ class AlpacaMarketStream:
         secret_key: Optional[str] = None,
         stream_url: Optional[str] = None,
         on_tick: Optional[Callable[[str, float], None]] = None,
+        max_quote_spread_pct: float = DEFAULT_MAX_QUOTE_SPREAD_PCT,
+        max_trade_dev_pct: float = DEFAULT_MAX_TRADE_DEV_PCT,
     ):
         self.api_key = (api_key or os.getenv("APCA_API_KEY_ID", "")).strip()
         self.secret_key = (secret_key or os.getenv("APCA_API_SECRET_KEY", "")).strip()
         self.stream_url = (stream_url or os.getenv("APCA_STREAM_URL") or DEFAULT_ALPACA_STREAM_URL).strip()
         self.on_tick = on_tick
+        self.max_quote_spread_pct = float(max_quote_spread_pct)
+        self.max_trade_dev_pct = float(max_trade_dev_pct)
 
         self._lock = threading.Lock()
         self._prices: Dict[str, Tuple[float, float]] = {}  # symbol -> (price, monotonic_ts)
+        self._last_trades: Dict[str, Tuple[float, float]] = {}  # symbol -> (trade_price, monotonic_ts)
         self._symbols: Set[str] = set()
         self._authenticated = False
         self._connected = False
@@ -43,6 +62,7 @@ class AlpacaMarketStream:
         self._thread: Optional[threading.Thread] = None
         self._last_error: Optional[str] = None
         self._msg_count = 0
+        self._filtered_quotes = 0
 
     @property
     def is_configured(self) -> bool:
@@ -63,6 +83,7 @@ class AlpacaMarketStream:
                 "symbols": sorted(self._symbols),
                 "cached_prices": len(self._prices),
                 "messages_received": self._msg_count,
+                "filtered_quotes": self._filtered_quotes,
                 "last_error": self._last_error,
             }
 
@@ -72,20 +93,23 @@ class AlpacaMarketStream:
         with self._lock:
             for s in symbols:
                 sym = str(s).strip().upper()
-                item = self._prices.get(sym)
+                wire_sym = _to_alpaca_wire_symbol(sym)
+                item = self._prices.get(sym) or self._prices.get(wire_sym)
                 if item and (now - item[1]) <= max_age_seconds and item[0] > 0:
                     out[sym] = item[0]
         return out
 
     def update_subscriptions(self, symbols: Iterable[str]) -> None:
-        clean = {str(s).strip().upper() for s in symbols if str(s).strip() and "=" not in str(s)}
+        clean = {_to_alpaca_wire_symbol(s) for s in symbols if str(s).strip() and "=" not in str(s)}
         with self._lock:
             self._symbols = clean
 
     def process_stream_payload(self, raw_message: str) -> int:
         """
         Parse an Alpaca WebSocket JSON array payload, updating live trade/quote prices
-        and invoking on_tick(symbol, price). Returns count of price updates processed.
+        and invoking on_tick(symbol, price). Filters out phantom IEX quote midpoints
+        when bid-ask spread > 2.5% or midpoint deviates > 2.5% from last trade price.
+        Returns count of price updates processed.
         """
         try:
             events = json.loads(raw_message)
@@ -112,16 +136,28 @@ class AlpacaMarketStream:
                     sym = str(ev.get("S") or "").strip().upper()
                     px = float(ev.get("p") or 0.0)
                     if sym and px > 0:
+                        self._last_trades[sym] = (px, now)
                         self._prices[sym] = (px, now)
                         updates.append((sym, px))
-                elif ev_type == "q":  # Quote tick (mid)
+                elif ev_type == "q":  # Quote tick (mid) with wide-spread & trade-deviation guard
                     sym = str(ev.get("S") or "").strip().upper()
                     bp = float(ev.get("bp") or 0.0)
                     ap = float(ev.get("ap") or 0.0)
-                    mid = (bp + ap) / 2.0 if (bp > 0 and ap > 0) else 0.0
-                    if sym and mid > 0:
-                        self._prices[sym] = (mid, now)
-                        updates.append((sym, mid))
+                    if not sym or bp <= 0 or ap <= 0 or ap < bp:
+                        continue
+                    mid = (bp + ap) / 2.0
+                    spread_pct = (ap - bp) / mid if mid > 0 else float("inf")
+                    if spread_pct > self.max_quote_spread_pct:
+                        self._filtered_quotes += 1
+                        continue
+                    last_trade = self._last_trades.get(sym)
+                    if last_trade and last_trade[0] > 0:
+                        dev_pct = abs(mid - last_trade[0]) / last_trade[0]
+                        if dev_pct > self.max_trade_dev_pct:
+                            self._filtered_quotes += 1
+                            continue
+                    self._prices[sym] = (mid, now)
+                    updates.append((sym, mid))
 
         if self.on_tick and updates:
             for sym, px in updates:

@@ -13,15 +13,39 @@ live mark-to-market valuations, real-time P&L tracking, and HMAC-SHA256 provenan
 
 import os
 import json
+import time
+import uuid
+import logging
 import datetime
+import threading
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Dict, Any, List, Optional, Tuple, Union
+from typing import Dict, Any, Iterator, List, Optional, Tuple, Union
 import yfinance as yf
+from filelock import FileLock
 from tools.ledger import ProvenanceLedger
 from tools.broker_client import ExecutionCostModel, MultiExchangeRouter
+from tools.desk_config import load_desk_v2_config
 from tools.fill_model import RealisticFillModel
 from tools.journal_gate import JournalGate
+from tools.tca_model import TCAModelV2
 from tools.trading_analytics import TradingAnalytics
+
+logger = logging.getLogger(__name__)
+
+_PORTFOLIO_LOCKS_GUARD = threading.Lock()
+_PORTFOLIO_THREAD_LOCKS: Dict[str, threading.RLock] = {}
+_PORTFOLIO_LOCK_DEPTH = threading.local()
+
+
+def _get_portfolio_thread_lock(portfolio_file: str) -> threading.RLock:
+    norm = os.path.abspath(portfolio_file)
+    with _PORTFOLIO_LOCKS_GUARD:
+        lock = _PORTFOLIO_THREAD_LOCKS.get(norm)
+        if lock is None:
+            lock = threading.RLock()
+            _PORTFOLIO_THREAD_LOCKS[norm] = lock
+        return lock
 
 PROJECT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 PORTFOLIO_FILE = os.path.join(PROJECT_DIR, "journal", "paper_portfolio.json")
@@ -67,6 +91,7 @@ class PaperTradingEngine:
         journal_csv_path: Optional[str] = None,
         real_brokerage_mode: bool = False,
         max_leverage: Optional[float] = None,
+        use_tca_v2: Optional[bool] = None,
     ):
         self.portfolio_file = portfolio_file or PORTFOLIO_FILE
         self.journal_csv_path = journal_csv_path
@@ -77,9 +102,43 @@ class PaperTradingEngine:
         self.max_position_size_pct = float(max_position_size_pct) if max_position_size_pct is not None else float(os.getenv("MAX_POSITION_SIZE_PCT", "0.20"))
         self.enforce_journal_gate = enforce_journal_gate
         self.real_brokerage_mode = bool(real_brokerage_mode)
+        self.use_tca_v2 = use_tca_v2
         raw_lev = float(max_leverage) if max_leverage is not None else float(os.getenv("PAPER_MAX_LEVERAGE", "1.0"))
         self.max_leverage = max(1.0, min(4.0, raw_lev))
         self._ensure_portfolio_file()
+
+    def _is_tca_v2_enabled(self) -> bool:
+        if self.use_tca_v2 is not None:
+            return bool(self.use_tca_v2)
+        try:
+            return bool(load_desk_v2_config().enable_tca_v2)
+        except Exception:
+            return True
+
+    @contextmanager
+    def _portfolio_lock(self) -> Iterator[None]:
+        abs_pf = os.path.abspath(self.portfolio_file)
+        target_dir = os.path.dirname(abs_pf)
+        if target_dir:
+            os.makedirs(target_dir, exist_ok=True)
+        t_lock = _get_portfolio_thread_lock(abs_pf)
+        depths = getattr(_PORTFOLIO_LOCK_DEPTH, "depths", None)
+        if depths is None:
+            depths = {}
+            _PORTFOLIO_LOCK_DEPTH.depths = depths
+
+        with t_lock:
+            cur_depth = int(depths.get(abs_pf, 0))
+            if cur_depth == 0:
+                f_lock = FileLock(f"{abs_pf}.lock", timeout=10.0)
+                f_lock.acquire()
+            depths[abs_pf] = cur_depth + 1
+            try:
+                yield
+            finally:
+                depths[abs_pf] = cur_depth
+                if cur_depth == 0:
+                    f_lock.release()
 
     def set_position_size_rule(self, max_pct: float) -> None:
         """Configure maximum permitted position size as a percentage of total portfolio equity."""
@@ -135,9 +194,13 @@ class PaperTradingEngine:
         ret_pct = round((net_ret_usd / initial_cash) * 100.0, 2) if initial_cash > 0 else 0.0
 
         # Real-world cumulative friction & carry accounting
-        entry_tca_open = sum(float((p.get("tca") or {}).get("total_friction_usd", 0.0) or 0.0) for p in positions)
+        entry_tca_open = sum(
+            float((p.get("tca") or {}).get("total_friction_usd", 0.0) or 0.0)
+            for p in positions
+            if p.get("entry_tca_applied", True)
+        )
         tca_closed = sum(
-            float((ct.get("entry_tca") or {}).get("total_friction_usd", 0.0) or 0.0)
+            float(ct.get("entry_tca_friction_usd", (ct.get("entry_tca") or {}).get("total_friction_usd", 0.0)) or 0.0)
             + float(ct.get("exit_tca_friction_usd", 0.0) or 0.0)
             for ct in closed_trades
         )
@@ -181,29 +244,91 @@ class PaperTradingEngine:
         return data
 
     def load_portfolio(self) -> Dict[str, Any]:
-        """Load portfolio state from disk."""
-        self._ensure_portfolio_file()
-        try:
-            with open(self.portfolio_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if "currency" not in data:
-                data["currency"] = self.currency
-            if "currency_symbol" not in data:
-                data["currency_symbol"] = get_currency_symbol(data["currency"])
-            return self._sync_portfolio_totals(data)
-        except Exception:
-            # Fallback reinitialization if file is corrupted
-            return self.reset_portfolio()
+        """Load portfolio state from disk under portfolio lock."""
+        with self._portfolio_lock():
+            self._ensure_portfolio_file()
+            try:
+                with open(self.portfolio_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if "currency" not in data:
+                    data["currency"] = self.currency
+                if "currency_symbol" not in data:
+                    data["currency_symbol"] = get_currency_symbol(data["currency"])
+                return self._sync_portfolio_totals(data)
+            except Exception:
+                # Fallback reinitialization if file is corrupted
+                return self.reset_portfolio()
 
     def save_portfolio(self, data: Dict[str, Any]) -> None:
-        """Persist portfolio state to disk atomically to prevent cross-process partial reads."""
-        data["last_updated"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        target_dir = os.path.dirname(self.portfolio_file)
-        os.makedirs(target_dir, exist_ok=True)
-        tmp_path = f"{self.portfolio_file}.tmp.{os.getpid()}"
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
-        os.replace(tmp_path, self.portfolio_file)
+        """Persist portfolio state to disk atomically with Windows-safe retry backoff."""
+        with self._portfolio_lock():
+            data["last_updated"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            abs_pf = os.path.abspath(self.portfolio_file)
+            target_dir = os.path.dirname(abs_pf)
+            if target_dir:
+                os.makedirs(target_dir, exist_ok=True)
+            tmp_path = f"{abs_pf}.tmp.{os.getpid()}.{threading.get_ident()}"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            last_err: Optional[Exception] = None
+            for attempt in range(6):
+                try:
+                    os.replace(tmp_path, abs_pf)
+                    return
+                except (PermissionError, OSError) as exc:
+                    last_err = exc
+                    time.sleep(0.02 * (attempt + 1))
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except Exception:
+                    pass
+            if last_err is not None:
+                raise last_err
+
+    @staticmethod
+    def _build_dedup_key(asset_class: str, symbol: str, contract_symbol: Optional[str] = None) -> Tuple[str, ...]:
+        ac = (asset_class or "Equities").strip().capitalize()
+        sym = (symbol or "").strip().upper()
+        c_sym = (contract_symbol or "").strip().upper()
+        if ac == "Options" and c_sym:
+            return (ac, sym, c_sym)
+        return (ac, sym)
+
+    @classmethod
+    def _has_duplicate_active_symbol(
+        cls,
+        data: Dict[str, Any],
+        *,
+        asset_class: str,
+        symbol: str,
+        contract_symbol: Optional[str] = None,
+    ) -> bool:
+        target_key = cls._build_dedup_key(asset_class, symbol, contract_symbol)
+        for existing in list(data.get("positions", [])) + list(data.get("open_orders", [])):
+            ex_key = cls._build_dedup_key(
+                existing.get("asset_class", "Equities"),
+                existing.get("symbol", ""),
+                existing.get("contract_symbol"),
+            )
+            if ex_key == target_key:
+                return True
+        return False
+
+    @staticmethod
+    def _next_sequence_num(data: Dict[str, Any]) -> int:
+        used_ids = {
+            str(item.get(k) or "")
+            for item in (list(data.get("positions", [])) + list(data.get("closed_trades", [])) + list(data.get("open_orders", [])))
+            for k in ("position_id", "order_id")
+            if item.get(k)
+        }
+        seq = len(data.get("positions", [])) + len(data.get("closed_trades", [])) + len(data.get("open_orders", [])) + 1
+        while f"POS_{seq:04d}" in used_ids or f"ORD_{seq:04d}" in used_ids:
+            seq += 1
+        return seq
 
     def execute_trade(
         self,
@@ -241,6 +366,15 @@ class PaperTradingEngine:
         enforce_journal_gate: Optional[bool] = None,
         contract_symbol: Optional[str] = None,
         option_meta: Optional[Dict[str, Any]] = None,
+        recent_1m_volume: Optional[float] = None,
+        live_bid: Optional[float] = None,
+        live_ask: Optional[float] = None,
+        intraday_change_pct: Optional[float] = None,
+        is_htb: bool = False,
+        reference_price: Optional[float] = None,
+        enforce_quote_staleness: Optional[bool] = None,
+        allow_duplicate_symbol: bool = False,
+        trade_uuid: Optional[str] = None,
     ) -> Tuple[bool, str, Dict[str, Any]]:
         """
         Execute an order mirroring real live market conditions:
@@ -285,20 +419,46 @@ class PaperTradingEngine:
                     "asset_class": clean_asset
                 }
 
-        # 2. Quote Freshness Verification
+        # 2. Quote Freshness & Tick Sanity Verification
+        cfg_v2 = load_desk_v2_config()
         if quote_timestamp is not None:
+            eff_max_age = (
+                min(float(max_quote_age_seconds), float(cfg_v2.max_quote_age_seconds))
+                if enforce_quote_staleness
+                else float(max_quote_age_seconds)
+            )
             quote_ok, quote_age, quote_msg = RealisticFillModel.check_quote_freshness(
                 quote_timestamp=quote_timestamp,
-                max_age_seconds=max_quote_age_seconds,
-                current_time=current_time
+                max_age_seconds=eff_max_age,
+                current_time=current_time,
             )
             if not quote_ok:
                 return False, quote_msg, {
                     "status": "REJECTED_STALE_QUOTE",
                     "reason": quote_msg,
                     "quote_age_seconds": quote_age,
-                    "max_allowed_age_seconds": max_quote_age_seconds,
-                    "symbol": sym
+                    "max_allowed_age_seconds": eff_max_age,
+                    "symbol": sym,
+                }
+        elif enforce_quote_staleness and market_open_now and clean_asset in ("Equities", "Etfs", "Options", "Bonds"):
+            return False, "Quote Stale: Missing quote timestamp during regular market hours.", {
+                "status": "REJECTED_STALE_QUOTE",
+                "reason": "MISSING_QUOTE_TIMESTAMP",
+                "symbol": sym,
+            }
+
+        if reference_price is not None and float(reference_price) > 0:
+            tick_ok, jump_pct, tick_msg = RealisticFillModel.check_tick_sanity(
+                candidate_price=px,
+                reference_price=float(reference_price),
+                max_jump_pct=float(cfg_v2.max_tick_jump_pct),
+            )
+            if not tick_ok:
+                return False, tick_msg, {
+                    "status": "REJECTED_ABNORMAL_TICK",
+                    "reason": tick_msg,
+                    "jump_pct": round(jump_pct * 100.0, 2),
+                    "symbol": sym,
                 }
 
         # 3. Volume and Partial Fill Check
@@ -364,13 +524,28 @@ class PaperTradingEngine:
 
         # 5. Compute Institutional Pre-Trade TCA metrics
         adv = average_daily_volume if (average_daily_volume and average_daily_volume > 0) else 500000.0
-        tca = ExecutionCostModel.calculate_execution_costs(
-            asset_class=clean_asset,
-            side=clean_side,
-            quantity=fill_qty,
-            price=px,
-            average_daily_volume=adv
-        )
+        if self._is_tca_v2_enabled():
+            tca = TCAModelV2.calculate_execution_costs(
+                asset_class=clean_asset,
+                side=clean_side,
+                quantity=fill_qty,
+                price=px,
+                average_daily_volume=adv,
+                recent_1m_volume=recent_1m_volume,
+                live_bid=live_bid,
+                live_ask=live_ask,
+                intraday_change_pct=intraday_change_pct,
+                is_htb=is_htb,
+                config=cfg_v2,
+            )
+        else:
+            tca = ExecutionCostModel.calculate_execution_costs(
+                asset_class=clean_asset,
+                side=clean_side,
+                quantity=fill_qty,
+                price=px,
+                average_daily_volume=adv,
+            )
         effective_px = tca["effective_price"]
 
         # Ensure limit order does not execute worse than limit price
@@ -382,255 +557,276 @@ class PaperTradingEngine:
                 effective_px = eff_limit_px
                 tca["effective_price"] = effective_px
 
-        data = self.load_portfolio()
-        curr_code = data.get("currency", self.currency)
-        curr_sym = data.get("currency_symbol", get_currency_symbol(curr_code))
-        cash = float(data.get("cash_balance", self.initial_capital))
-        buying_power = float(data.get("buying_power", cash))
+        with self._portfolio_lock():
+            data = self.load_portfolio()
+            if not allow_duplicate_symbol and self._has_duplicate_active_symbol(
+                data,
+                asset_class=clean_asset,
+                symbol=sym,
+                contract_symbol=contract_symbol,
+            ):
+                return False, f"Duplicate signal blocked: {sym} already has an active position or open order.", {
+                    "status": "REJECTED_DUPLICATE_SYMBOL",
+                    "reason": "DUPLICATE_SYMBOL",
+                    "symbol": sym,
+                    "asset_class": clean_asset,
+                }
 
-        # Determine capital commitment / margin
-        price_for_cost = effective_px if eff_apply_tca else px
-        fee_for_cost = tca.get("commission_and_clearing_fees_usd", 0.0) if eff_apply_tca else 0.0
+            curr_code = data.get("currency", self.currency)
+            curr_sym = data.get("currency_symbol", get_currency_symbol(curr_code))
+            cash = float(data.get("cash_balance", self.initial_capital))
+            buying_power = float(data.get("buying_power", cash))
 
-        if clean_asset == "Options":
-            mult = 100.0 if mult == 1.0 else mult
-            cost = round(fill_qty * price_for_cost * mult + fee_for_cost, 2)
-        elif clean_asset == "Futures":
-            # For futures, margin_per_unit is the exchange initial margin
-            margin_unit = margin_per_unit if margin_per_unit > 0 else (price_for_cost * mult * 0.10)
-            cost = round(fill_qty * margin_unit + fee_for_cost, 2)
-        elif clean_asset == "Crypto":
-            margin_rate = 0.10 if margin_per_unit > 0 else 1.0
-            cost = round(fill_qty * price_for_cost * margin_rate + fee_for_cost, 2)
-        else:
-            # Equities / ETFs / Bonds
-            cost = round(fill_qty * price_for_cost * mult + fee_for_cost, 2)
+            # Determine capital commitment / margin
+            price_for_cost = effective_px if eff_apply_tca else px
+            fee_for_cost = tca.get("commission_and_clearing_fees_usd", 0.0) if eff_apply_tca else 0.0
 
-        # 6. Mandatory Journal Gate Verification
-        gate_active = self.enforce_journal_gate if enforce_journal_gate is None else enforce_journal_gate
-        gate_data = {"gate": "BYPASSED"}
-        thesis_val = thesis if thesis is not None else f"Algorithmic execution for {sym} {clean_side} via {routing_venue} under {strategy_type}"
-        invalidation_val = invalidation_condition if invalidation_condition is not None else f"Trailing stop-loss breach > 10% or operational thesis divergence on {sym}"
-        review_val = review_date if review_date is not None else (datetime.date.today() + datetime.timedelta(days=90)).isoformat()
+            if clean_asset == "Options":
+                mult = 100.0 if mult == 1.0 else mult
+                cost = round(fill_qty * price_for_cost * mult + fee_for_cost, 2)
+            elif clean_asset == "Futures":
+                # For futures, margin_per_unit is the exchange initial margin
+                margin_unit = margin_per_unit if margin_per_unit > 0 else (price_for_cost * mult * 0.10)
+                cost = round(fill_qty * margin_unit + fee_for_cost, 2)
+            elif clean_asset == "Crypto":
+                margin_rate = 0.10 if margin_per_unit > 0 else 1.0
+                cost = round(fill_qty * price_for_cost * margin_rate + fee_for_cost, 2)
+            else:
+                # Equities / ETFs / Bonds
+                cost = round(fill_qty * price_for_cost * mult + fee_for_cost, 2)
 
-        if gate_active:
-            tot_eq = float(data.get("total_equity", self.initial_capital))
-            rule_pct = max_position_size_pct if max_position_size_pct is not None else self.max_position_size_pct
-            gate_ok, gate_msg, gate_data = JournalGate.validate_trade(
-                thesis=thesis_val,
-                invalidation_condition=invalidation_val,
-                order_cost=cost,
-                total_equity=tot_eq,
-                review_date=review_val,
-                max_position_size_pct=rule_pct,
-                currency=curr_code,
-                currency_symbol=curr_sym
-            )
-            if not gate_ok:
-                return False, gate_msg, gate_data
+            # 6. Mandatory Journal Gate Verification
+            gate_active = self.enforce_journal_gate if enforce_journal_gate is None else enforce_journal_gate
+            gate_data = {"gate": "BYPASSED"}
+            thesis_val = thesis if thesis is not None else f"Algorithmic execution for {sym} {clean_side} via {routing_venue} under {strategy_type}"
+            invalidation_val = invalidation_condition if invalidation_condition is not None else f"Trailing stop-loss breach > 10% or operational thesis divergence on {sym}"
+            review_val = review_date if review_date is not None else (datetime.date.today() + datetime.timedelta(days=90)).isoformat()
 
-        # Check buying power (cash or margin buying power minus reserved cash in working/pending orders)
-        if clean_side == "BUY":
-            if cost > buying_power:
-                bp_label = "margin buying power" if self.max_leverage > 1.0 else "available cash"
-                return (
-                    False,
-                    f"Insufficient Cash: Order requires {curr_sym}{cost:,.2f} {curr_code}, but {bp_label} is {curr_sym}{buying_power:,.2f} {curr_code}.",
-                    {}
+            if gate_active:
+                tot_eq = float(data.get("total_equity", self.initial_capital))
+                rule_pct = max_position_size_pct if max_position_size_pct is not None else self.max_position_size_pct
+                gate_ok, gate_msg, gate_data = JournalGate.validate_trade(
+                    thesis=thesis_val,
+                    invalidation_condition=invalidation_val,
+                    order_cost=cost,
+                    total_equity=tot_eq,
+                    review_date=review_val,
+                    max_position_size_pct=rule_pct,
+                    currency=curr_code,
+                    currency_symbol=curr_sym
                 )
-        else:
-            if cost > buying_power:
-                return (
-                    False,
-                    f"Insufficient Margin: Short position requires {curr_sym}{cost:,.2f} {curr_code} margin buffer (buying power: {curr_sym}{buying_power:,.2f}).",
-                    {}
-                )
+                if not gate_ok:
+                    return False, gate_msg, gate_data
 
-        # If US market is closed for Equities/Options OR Limit/Stop hasn't crossed -> queue into open_orders
-        if (not market_open_now and eff_queue_closed) or needs_working_queue:
-            q_status = "PENDING_OPEN" if not market_open_now else "WORKING"
-            seq_num = len(data.get("positions", [])) + len(data.get("closed_trades", [])) + len(data.get("open_orders", [])) + 1
+            # Check buying power (cash or margin buying power minus reserved cash in working/pending orders)
+            if clean_side == "BUY":
+                if cost > buying_power:
+                    bp_label = "margin buying power" if self.max_leverage > 1.0 else "available cash"
+                    return (
+                        False,
+                        f"Insufficient Cash: Order requires {curr_sym}{cost:,.2f} {curr_code}, but {bp_label} is {curr_sym}{buying_power:,.2f} {curr_code}.",
+                        {}
+                    )
+            else:
+                if cost > buying_power:
+                    return (
+                        False,
+                        f"Insufficient Margin: Short position requires {curr_sym}{cost:,.2f} {curr_code} margin buffer (buying power: {curr_sym}{buying_power:,.2f}).",
+                        {}
+                    )
+
+            tx_uuid = str(trade_uuid or uuid.uuid4())
+            seq_num = self._next_sequence_num(data)
+
+            # If US market is closed for Equities/Options OR Limit/Stop hasn't crossed -> queue into open_orders
+            if (not market_open_now and eff_queue_closed) or needs_working_queue:
+                q_status = "PENDING_OPEN" if not market_open_now else "WORKING"
+                ord_id = f"ORD_{seq_num:04d}"
+                submitted_ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                queued_order = {
+                    "order_id": ord_id,
+                    "position_id": ord_id,
+                    "trade_uuid": tx_uuid,
+                    "status": q_status,
+                    "symbol": sym,
+                    "asset_class": clean_asset,
+                    "strategy_type": strategy_type,
+                    "side": clean_side,
+                    "order_type": clean_type.upper(),
+                    "quantity": qty,
+                    "submitted_price": px,
+                    "entry_price": px,
+                    "effective_entry_price": effective_px,
+                    "limit_price": float(eff_limit_px) if clean_type == "limit" else None,
+                    "stop_price": float(eff_stop_px) if clean_type == "stop" and eff_stop_px else None,
+                    "stop_loss_price": float(stop_loss_price) if stop_loss_price else None,
+                    "take_profit_price": float(take_profit_price) if take_profit_price else None,
+                    "multiplier": mult,
+                    "margin_per_unit": float(margin_per_unit or 0.0),
+                    "maintenance_margin_per_unit": float(maintenance_margin_per_unit or 0.0),
+                    "average_daily_volume": average_daily_volume,
+                    "estimated_cost": cost,
+                    "cost_basis": cost,
+                    "routing_venue": routing_venue,
+                    "execution_mode": active_mode,
+                    "thesis": thesis_val,
+                    "invalidation_condition": invalidation_val,
+                    "review_date": str(review_val),
+                    "contract_symbol": contract_symbol or "",
+                    "option_meta": option_meta or {},
+                    "notes": notes or working_reason or market_closed_msg,
+                    "submitted_at": submitted_ts,
+                }
+                data.setdefault("open_orders", []).append(queued_order)
+                data.setdefault("brokerage_events", []).append({
+                    "event": q_status,
+                    "order_id": ord_id,
+                    "trade_uuid": tx_uuid,
+                    "symbol": sym,
+                    "detail": working_reason or market_closed_msg,
+                    "timestamp": submitted_ts,
+                })
+                self._sync_portfolio_totals(data)
+                self.save_portfolio(data)
+                why_lbl = "US Market Closed — queued for next open" if q_status == "PENDING_OPEN" else f"Working {clean_type.upper()} waiting for trigger"
+                msg = (
+                    f"🕒 {q_status} [{ord_id}]: {clean_side} {qty:,.2f} {sym} ({clean_type.upper()}) "
+                    f"@ {curr_sym}{(eff_stop_px if clean_type == 'stop' else eff_limit_px):,.2f} — {why_lbl}."
+                )
+                return True, msg, queued_order
+
+            new_cash = round(cash - cost, 2)
+
+            # Create unique position & order identifiers (preserving POS_/ORD_ while attaching UUID4)
+            pos_id = f"POS_{seq_num:04d}"
             ord_id = f"ORD_{seq_num:04d}"
-            submitted_ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
-            queued_order = {
+            timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+            # Sign order in Provenance Ledger
+            ledger_id = self.ledger.record(
+                tool="LivePaperTradingExecution",
+                inputs={
+                    "order_id": ord_id,
+                    "position_id": pos_id,
+                    "trade_uuid": tx_uuid,
+                    "symbol": sym,
+                    "asset_class": clean_asset,
+                    "strategy": strategy_type,
+                    "side": clean_side,
+                    "order_type": clean_type.upper(),
+                    "quantity": fill_qty,
+                    "requested_quantity": qty,
+                    "unfilled_quantity": unfilled_qty,
+                    "is_partial": is_partial,
+                    "execution_price": px,
+                    "effective_price": effective_px,
+                    "routing_venue": routing_venue,
+                    "execution_mode": active_mode,
+                    "multiplier": mult,
+                    "cost_basis": cost,
+                    "tca_friction_usd": tca.get("total_friction_usd", 0.0),
+                    "thesis": thesis_val,
+                    "invalidation_condition": invalidation_val,
+                    "review_date": str(review_val),
+                    "position_size_pct": gate_data.get("position_size_pct", 0.0),
+                    "max_position_size_pct": gate_data.get("max_position_size_pct", self.max_position_size_pct)
+                },
+                output={
+                    "status": "PARTIALLY_FILLED" if is_partial else "FILLED",
+                    "fill_timestamp": timestamp,
+                    "remaining_cash": new_cash
+                },
+                source="Live Paper Trading Execution Desk"
+            )
+
+            position = {
+                "position_id": pos_id,
                 "order_id": ord_id,
-                "position_id": ord_id,
-                "status": q_status,
+                "trade_uuid": tx_uuid,
                 "symbol": sym,
                 "asset_class": clean_asset,
                 "strategy_type": strategy_type,
-                "side": clean_side,
-                "order_type": clean_type.upper(),
-                "quantity": qty,
-                "submitted_price": px,
-                "entry_price": px,
-                "effective_entry_price": effective_px,
-                "limit_price": float(eff_limit_px) if clean_type == "limit" else None,
-                "stop_price": float(eff_stop_px) if clean_type == "stop" and eff_stop_px else None,
-                "stop_loss_price": float(stop_loss_price) if stop_loss_price else None,
-                "take_profit_price": float(take_profit_price) if take_profit_price else None,
-                "multiplier": mult,
-                "margin_per_unit": float(margin_per_unit or 0.0),
-                "maintenance_margin_per_unit": float(maintenance_margin_per_unit or 0.0),
-                "average_daily_volume": average_daily_volume,
-                "estimated_cost": cost,
-                "cost_basis": cost,
-                "routing_venue": routing_venue,
-                "execution_mode": active_mode,
-                "thesis": thesis_val,
-                "invalidation_condition": invalidation_val,
-                "review_date": str(review_val),
-                "contract_symbol": contract_symbol or "",
-                "option_meta": option_meta or {},
-                "notes": notes or working_reason or market_closed_msg,
-                "submitted_at": submitted_ts,
-            }
-            data.setdefault("open_orders", []).append(queued_order)
-            data.setdefault("brokerage_events", []).append({
-                "event": q_status,
-                "order_id": ord_id,
-                "symbol": sym,
-                "detail": working_reason or market_closed_msg,
-                "timestamp": submitted_ts,
-            })
-            self._sync_portfolio_totals(data)
-            self.save_portfolio(data)
-            why_lbl = "US Market Closed — queued for next open" if q_status == "PENDING_OPEN" else f"Working {clean_type.upper()} waiting for trigger"
-            msg = (
-                f"🕒 {q_status} [{ord_id}]: {clean_side} {qty:,.2f} {sym} ({clean_type.upper()}) "
-                f"@ {curr_sym}{(eff_stop_px if clean_type == 'stop' else eff_limit_px):,.2f} — {why_lbl}."
-            )
-            return True, msg, queued_order
-
-        new_cash = round(cash - cost, 2)
-
-        # Create unique position & order identifiers
-        order_num = len(data.get("positions", [])) + len(data.get("closed_trades", [])) + 1
-        pos_id = f"POS_{order_num:04d}"
-        ord_id = f"ORD_{order_num:04d}"
-        timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
-
-        # Sign order in Provenance Ledger
-        ledger_id = self.ledger.record(
-            tool="LivePaperTradingExecution",
-            inputs={
-                "order_id": ord_id,
-                "position_id": pos_id,
-                "symbol": sym,
-                "asset_class": clean_asset,
-                "strategy": strategy_type,
                 "side": clean_side,
                 "order_type": clean_type.upper(),
                 "quantity": fill_qty,
                 "requested_quantity": qty,
                 "unfilled_quantity": unfilled_qty,
                 "is_partial": is_partial,
-                "execution_price": px,
-                "effective_price": effective_px,
+                "entry_price": effective_px if eff_apply_tca else px,
+                "benchmark_entry_price": px,
+                "effective_entry_price": effective_px,
+                "current_price": px,
+                "last_quote_at": timestamp,
+                "multiplier": mult,
+                "margin_committed": cost if clean_asset == "Futures" else 0.0,
+                "maintenance_margin": round(fill_qty * float(maintenance_margin_per_unit), 2) if (clean_asset == "Futures" and maintenance_margin_per_unit and maintenance_margin_per_unit > 0) else (round(cost * 0.60, 2) if clean_asset == "Futures" else 0.0),
+                "cost_basis": cost,
+                "market_value": cost,
+                "unrealized_pnl": 0.0,
+                "unrealized_pnl_pct": 0.0,
+                "stop_loss_price": float(stop_loss_price) if stop_loss_price else None,
+                "take_profit_price": float(take_profit_price) if take_profit_price else None,
+                "average_daily_volume": adv,
                 "routing_venue": routing_venue,
                 "execution_mode": active_mode,
-                "multiplier": mult,
-                "cost_basis": cost,
-                "tca_friction_usd": tca.get("total_friction_usd", 0.0),
+                "tca": tca if eff_apply_tca else {**tca, "applied_to_cost_basis": False},
+                "entry_tca_applied": bool(eff_apply_tca),
+                "opened_at": timestamp,
+                "last_borrow_date": timestamp[:10],
+                "accumulated_borrow_fees": 0.0,
+                "accumulated_dividends": 0.0,
+                "applied_corporate_actions": [],
+                "legs": legs or [],
+                "contract_symbol": contract_symbol or "",
+                "option_meta": option_meta or {},
+                "notes": notes,
+                "ledger_id": ledger_id,
                 "thesis": thesis_val,
                 "invalidation_condition": invalidation_val,
                 "review_date": str(review_val),
-                "position_size_pct": gate_data.get("position_size_pct", 0.0),
-                "max_position_size_pct": gate_data.get("max_position_size_pct", self.max_position_size_pct)
-            },
-            output={
-                "status": "PARTIALLY_FILLED" if is_partial else "FILLED",
-                "fill_timestamp": timestamp,
-                "remaining_cash": new_cash
-            },
-            source="Live Paper Trading Execution Desk"
-        )
+                "journal_gate": gate_data
+            }
 
-        position = {
-            "position_id": pos_id,
-            "order_id": ord_id,
-            "symbol": sym,
-            "asset_class": clean_asset,
-            "strategy_type": strategy_type,
-            "side": clean_side,
-            "order_type": clean_type.upper(),
-            "quantity": fill_qty,
-            "requested_quantity": qty,
-            "unfilled_quantity": unfilled_qty,
-            "is_partial": is_partial,
-            "entry_price": effective_px if eff_apply_tca else px,
-            "benchmark_entry_price": px,
-            "effective_entry_price": effective_px,
-            "current_price": px,
-            "multiplier": mult,
-            "margin_committed": cost if clean_asset == "Futures" else 0.0,
-            "maintenance_margin": round(fill_qty * float(maintenance_margin_per_unit), 2) if (clean_asset == "Futures" and maintenance_margin_per_unit and maintenance_margin_per_unit > 0) else (round(cost * 0.60, 2) if clean_asset == "Futures" else 0.0),
-            "cost_basis": cost,
-            "market_value": cost,
-            "unrealized_pnl": 0.0,
-            "unrealized_pnl_pct": 0.0,
-            "stop_loss_price": float(stop_loss_price) if stop_loss_price else None,
-            "take_profit_price": float(take_profit_price) if take_profit_price else None,
-            "average_daily_volume": adv,
-            "routing_venue": routing_venue,
-            "execution_mode": active_mode,
-            "tca": tca,
-            "opened_at": timestamp,
-            "last_borrow_date": timestamp[:10],
-            "accumulated_borrow_fees": 0.0,
-            "accumulated_dividends": 0.0,
-            "applied_corporate_actions": [],
-            "legs": legs or [],
-            "contract_symbol": contract_symbol or "",
-            "option_meta": option_meta or {},
-            "notes": notes,
-            "ledger_id": ledger_id,
-            "thesis": thesis_val,
-            "invalidation_condition": invalidation_val,
-            "review_date": str(review_val),
-            "journal_gate": gate_data
-        }
+            data["cash_balance"] = new_cash
+            data["positions"].append(position)
+            self._sync_portfolio_totals(data)
+            self.save_portfolio(data)
 
-        data["cash_balance"] = new_cash
-        data["positions"].append(position)
-        self._sync_portfolio_totals(data)
-        self.save_portfolio(data)
+            # Append to journal CSV if gate is active
+            if gate_active:
+                csv_kwargs = {"journal_csv_path": self.journal_csv_path} if self.journal_csv_path else {}
+                JournalGate.append_journal_record(
+                    order_id=ord_id,
+                    symbol=sym,
+                    side=clean_side,
+                    entry_price=effective_px,
+                    quantity=fill_qty,
+                    thesis=thesis_val,
+                    invalidation_condition=invalidation_val,
+                    review_date=str(review_val),
+                    **csv_kwargs
+                )
 
-        # Append to journal CSV if gate is active
-        if gate_active:
-            csv_kwargs = {"journal_csv_path": self.journal_csv_path} if self.journal_csv_path else {}
-            JournalGate.append_journal_record(
-                order_id=ord_id,
-                symbol=sym,
-                side=clean_side,
-                entry_price=effective_px,
-                quantity=fill_qty,
-                thesis=thesis_val,
-                invalidation_condition=invalidation_val,
-                review_date=str(review_val),
-                **csv_kwargs
+            # Update valuation cleanly at fill price without triggering remote yfinance lifecycle delays mid-fill
+            pos_q_key = pos_id if clean_asset == "Options" else sym
+            self.mark_to_market(quotes={pos_q_key: px}, run_lifecycle=False)
+
+            status_tag = "ORDER PARTIALLY FILLED" if is_partial else "ORDER FILLED"
+            msg = (
+                f"✅ {status_tag} [{ord_id} via {routing_venue}]: {clean_side} {fill_qty:,.2f} {sym} @ {curr_sym}{effective_px:,.4f} "
+                f"({curr_sym}{cost:,.2f} Total {curr_code} | TCA Friction: {curr_sym}{tca['total_friction_usd']:,.2f}) | Ledger: {ledger_id}"
             )
+            if is_partial:
+                msg += f" | {unfilled_qty:,.2f} remaining unfilled"
 
-        # Update valuation cleanly at fill price without triggering remote yfinance lifecycle delays mid-fill
-        pos_q_key = pos_id if clean_asset == "Options" else sym
-        self.mark_to_market(quotes={pos_q_key: px}, run_lifecycle=False)
+            # Dispatch Order Fill Webhook notification
+            try:
+                from tools.alert_dispatcher import get_alert_dispatcher
+                get_alert_dispatcher().dispatch_order_fill(order_record=position, tca=tca)
+            except Exception:
+                pass
 
-        status_tag = "ORDER PARTIALLY FILLED" if is_partial else "ORDER FILLED"
-        msg = (
-            f"✅ {status_tag} [{ord_id} via {routing_venue}]: {clean_side} {fill_qty:,.2f} {sym} @ {curr_sym}{effective_px:,.4f} "
-            f"({curr_sym}{cost:,.2f} Total {curr_code} | TCA Friction: {curr_sym}{tca['total_friction_usd']:,.2f}) | Ledger: {ledger_id}"
-        )
-        if is_partial:
-            msg += f" | {unfilled_qty:,.2f} remaining unfilled"
-
-        # Dispatch Order Fill Webhook notification
-        try:
-            from tools.alert_dispatcher import get_alert_dispatcher
-            get_alert_dispatcher().dispatch_order_fill(order_record=position, tca=tca)
-        except Exception:
-            pass
-
-        return True, msg, position
+            return True, msg, position
 
     def _resolve_position_live_price(self, pos: Dict[str, Any], provided_quotes: Optional[Dict[str, float]] = None) -> float:
         """
@@ -736,177 +932,234 @@ class PaperTradingEngine:
         reason: str = "Market Close",
         apply_tca: Optional[bool] = None,
         _from_lifecycle: bool = False,
+        recent_1m_volume: Optional[float] = None,
+        live_bid: Optional[float] = None,
+        live_ask: Optional[float] = None,
     ) -> Tuple[bool, str, Dict[str, Any]]:
         """
         Close an open position at the specified or live market price:
         - Applies real exit Bid/Ask spread, market-impact slippage, and regulatory/clearing fees
           when `apply_tca` (or `self.real_brokerage_mode`) is True.
-        - Calculates net realized P&L and return %.
+        - Calculates gross & net realized P&L (deducting entry + exit TCA friction and borrow cost).
         - Credits cash balance with returned capital and profits/losses.
         - Moves record from positions to closed_trades.
         """
-        data = self.load_portfolio()
-        positions = data.get("positions", [])
+        with self._portfolio_lock():
+            data = self.load_portfolio()
+            positions = data.get("positions", [])
 
-        target_idx = None
-        for i, pos in enumerate(positions):
-            if pos["position_id"] == position_id:
-                target_idx = i
-                break
+            target_idx = None
+            for i, pos in enumerate(positions):
+                if pos["position_id"] == position_id:
+                    target_idx = i
+                    break
 
-        if target_idx is None:
-            return False, f"Position '{position_id}' not found in active portfolio.", {}
+            if target_idx is None:
+                return False, f"Position '{position_id}' not found in active portfolio.", {}
 
-        pos = positions.pop(target_idx)
-        sym = pos["symbol"]
-        qty = float(pos["quantity"])
-        entry_px = float(pos["entry_price"])
-        mult = float(pos["multiplier"])
-        cost_basis = float(pos["cost_basis"])
-        side = pos["side"]
-        asset_class = pos["asset_class"]
-        is_expiry_zero = (exit_price is not None and float(exit_price) == 0.0 and "EXPIRED" in str(reason).upper())
+            pos = positions.pop(target_idx)
+            sym = pos["symbol"]
+            qty = float(pos["quantity"])
+            entry_px = float(pos["entry_price"])
+            bench_entry_px = float(pos.get("benchmark_entry_price") or entry_px)
+            mult = float(pos["multiplier"])
+            cost_basis = float(pos["cost_basis"])
+            side = pos["side"]
+            asset_class = pos["asset_class"]
+            tx_uuid = pos.get("trade_uuid") or str(uuid.uuid4())
+            is_expiry_zero = (exit_price is not None and float(exit_price) == 0.0 and "EXPIRED" in str(reason).upper())
 
-        # If exit_price is not provided, fetch current live quote using asset-safe resolver
-        if is_expiry_zero:
-            benchmark_px = 0.0
-        elif exit_price is None or float(exit_price) <= 0:
-            benchmark_px = self._resolve_position_live_price(pos)
-        else:
-            benchmark_px = float(exit_price)
+            # If exit_price is not provided, fetch current live quote using asset-safe resolver
+            if is_expiry_zero:
+                benchmark_px = 0.0
+            elif exit_price is None or float(exit_price) <= 0:
+                benchmark_px = self._resolve_position_live_price(pos)
+            else:
+                benchmark_px = float(exit_price)
 
-        eff_tca = self.real_brokerage_mode if apply_tca is None else bool(apply_tca)
-        exit_tca: Dict[str, Any] = {}
-        exit_fees = 0.0
-        px = benchmark_px
-        if eff_tca and not is_expiry_zero and benchmark_px > 0:
-            exit_side = "SELL" if str(side).upper() == "BUY" else "BUY"
-            adv = float(pos.get("average_daily_volume") or 500000.0)
-            exit_tca = ExecutionCostModel.calculate_execution_costs(
-                asset_class=asset_class,
-                side=exit_side,
-                quantity=qty,
-                price=benchmark_px,
-                average_daily_volume=adv,
+            eff_tca = self.real_brokerage_mode if apply_tca is None else bool(apply_tca)
+            tca_v2_on = self._is_tca_v2_enabled()
+            exit_tca: Dict[str, Any] = {}
+            exit_fees = 0.0
+            px = benchmark_px
+            if eff_tca and not is_expiry_zero and benchmark_px > 0:
+                exit_side = "SELL" if str(side).upper() == "BUY" else "BUY"
+                adv = float(pos.get("average_daily_volume") or 500000.0)
+                if tca_v2_on:
+                    exit_tca = TCAModelV2.calculate_execution_costs(
+                        asset_class=asset_class,
+                        side=exit_side,
+                        quantity=qty,
+                        price=benchmark_px,
+                        average_daily_volume=adv,
+                        recent_1m_volume=recent_1m_volume,
+                        live_bid=live_bid,
+                        live_ask=live_ask,
+                    )
+                else:
+                    exit_tca = ExecutionCostModel.calculate_execution_costs(
+                        asset_class=asset_class,
+                        side=exit_side,
+                        quantity=qty,
+                        price=benchmark_px,
+                        average_daily_volume=adv,
+                    )
+                px = float(exit_tca.get("effective_price") or benchmark_px)
+                exit_fees = float(exit_tca.get("commission_and_clearing_fees_usd") or 0.0)
+            exit_tca_total = float(exit_tca.get("total_friction_usd") or 0.0)
+            entry_tca_applied = (
+                float((pos.get("tca") or {}).get("total_friction_usd", 0.0) or 0.0)
+                if (eff_tca and pos.get("entry_tca_applied", True))
+                else 0.0
             )
-            px = float(exit_tca.get("effective_price") or benchmark_px)
-            exit_fees = float(exit_tca.get("commission_and_clearing_fees_usd") or 0.0)
-        exit_tca_total = float(exit_tca.get("total_friction_usd") or 0.0)
+            borrow_cost = float(pos.get("accumulated_borrow_fees", 0.0) or 0.0)
 
-        # Calculate realized P&L (gross and net of exit fees)
-        if asset_class == "Futures":
-            if side == "BUY":
-                gross_pnl = (benchmark_px - entry_px) * qty * mult
-                net_pnl = (px - entry_px) * qty * mult - exit_fees
+            # Calculate cash settlement & gross/net realized P&L
+            if asset_class == "Futures":
+                if side == "BUY":
+                    cash_pnl = (px - entry_px) * qty * mult - exit_fees
+                else:
+                    cash_pnl = (entry_px - px) * qty * mult - exit_fees
+                returned_capital = float(pos.get("margin_committed", cost_basis)) + cash_pnl
+            elif asset_class == "Options":
+                net_proceeds = max(0.0, px * qty * mult - exit_fees)
+                if side == "BUY":
+                    cash_pnl = net_proceeds - cost_basis
+                    returned_capital = net_proceeds
+                else:
+                    cash_pnl = cost_basis - (px * qty * mult + exit_fees)
+                    returned_capital = cost_basis + cash_pnl
             else:
-                gross_pnl = (entry_px - benchmark_px) * qty * mult
-                net_pnl = (entry_px - px) * qty * mult - exit_fees
-            returned_capital = float(pos.get("margin_committed", cost_basis)) + net_pnl
-        elif asset_class == "Options":
-            gross_proceeds = benchmark_px * qty * mult
-            net_proceeds = max(0.0, px * qty * mult - exit_fees)
-            if side == "BUY":
-                gross_pnl = gross_proceeds - cost_basis
-                net_pnl = net_proceeds - cost_basis
-                returned_capital = net_proceeds
+                net_proceeds = max(0.0, px * qty * mult - exit_fees)
+                if side == "BUY":
+                    cash_pnl = net_proceeds - cost_basis
+                    returned_capital = net_proceeds
+                else:
+                    cash_pnl = cost_basis - (px * qty * mult + exit_fees)
+                    returned_capital = cost_basis + cash_pnl
+
+            if eff_tca:
+                entry_tca_for_pnl = dict(pos.get("tca") or {}) if pos.get("entry_tca_applied", True) else {}
+                pnl_breakdown = TCAModelV2.compute_trade_pnl_breakdown(
+                    side=side,
+                    quantity=qty,
+                    multiplier=mult,
+                    benchmark_entry_price=bench_entry_px,
+                    benchmark_exit_price=benchmark_px,
+                    entry_tca=entry_tca_for_pnl,
+                    exit_tca=exit_tca,
+                    borrow_cost=borrow_cost,
+                )
+                gross_realized_pnl = pnl_breakdown["gross_pnl"]
+                net_realized_pnl = pnl_breakdown["net_pnl"]
+                realized_pnl = net_realized_pnl
+                spread_cost = pnl_breakdown["spread_cost"]
+                slippage_cost = pnl_breakdown["slippage_cost"]
             else:
-                gross_pnl = cost_basis - gross_proceeds
-                net_pnl = cost_basis - (px * qty * mult + exit_fees)
-                returned_capital = cost_basis + net_pnl
-        else:
-            gross_proceeds = benchmark_px * qty * mult
-            net_proceeds = max(0.0, px * qty * mult - exit_fees)
-            if side == "BUY":
-                gross_pnl = gross_proceeds - cost_basis
-                net_pnl = net_proceeds - cost_basis
-                returned_capital = net_proceeds
-            else:
-                gross_pnl = cost_basis - gross_proceeds
-                net_pnl = cost_basis - (px * qty * mult + exit_fees)
-                returned_capital = cost_basis + net_pnl
+                gross_realized_pnl = round(
+                    ((benchmark_px - bench_entry_px) if str(side).upper() == "BUY" else (bench_entry_px - benchmark_px))
+                    * qty
+                    * mult,
+                    2,
+                )
+                net_realized_pnl = round(gross_realized_pnl - borrow_cost, 2)
+                realized_pnl = round(gross_realized_pnl, 2)
+                spread_cost = 0.0
+                slippage_cost = 0.0
 
-        realized_pnl = round(net_pnl if eff_tca else gross_pnl, 2)
-        gross_realized_pnl = round(gross_pnl, 2)
-        returned_capital = round(max(0.0, returned_capital), 2)
-        ret_pct = round((realized_pnl / cost_basis) * 100.0, 2) if cost_basis > 0 else 0.0
+            returned_capital = round(max(0.0, returned_capital), 2)
+            ret_pct = round((realized_pnl / cost_basis) * 100.0, 2) if cost_basis > 0 else 0.0
 
-        cash = float(data.get("cash_balance", INITIAL_PORTFOLIO_CASH))
-        new_cash = round(cash + returned_capital, 2)
+            cash = float(data.get("cash_balance", INITIAL_PORTFOLIO_CASH))
+            new_cash = round(cash + returned_capital, 2)
 
-        timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
-        # Sign closing receipt in Provenance Ledger
-        ledger_id = self.ledger.record(
-            tool="LivePaperTradingClosing",
-            inputs={
+            # Sign closing receipt in Provenance Ledger
+            ledger_id = self.ledger.record(
+                tool="LivePaperTradingClosing",
+                inputs={
+                    "position_id": position_id,
+                    "trade_uuid": tx_uuid,
+                    "symbol": sym,
+                    "exit_price": px,
+                    "benchmark_exit_price": benchmark_px,
+                    "entry_price": entry_px,
+                    "quantity": qty,
+                    "reason": reason,
+                    "entry_tca_friction_usd": round(entry_tca_applied, 2),
+                    "exit_tca_friction_usd": round(exit_tca_total, 2),
+                    "borrow_cost_usd": round(borrow_cost, 2),
+                },
+                output={
+                    "realized_pnl_usd": realized_pnl,
+                    "net_realized_pnl_usd": net_realized_pnl,
+                    "gross_realized_pnl_usd": gross_realized_pnl,
+                    "realized_return_pct": ret_pct,
+                    "credited_cash": returned_capital,
+                    "new_cash_balance": new_cash,
+                    "closed_at": timestamp
+                },
+                source="Live Paper Trading Closing Desk"
+            )
+
+            closed_record = {
                 "position_id": position_id,
+                "trade_uuid": tx_uuid,
                 "symbol": sym,
+                "contract_symbol": pos.get("contract_symbol"),
+                "asset_class": asset_class,
+                "strategy_type": pos["strategy_type"],
+                "side": side,
+                "quantity": qty,
+                "entry_price": entry_px,
+                "benchmark_entry_price": bench_entry_px,
                 "exit_price": px,
                 "benchmark_exit_price": benchmark_px,
-                "entry_price": entry_px,
-                "quantity": qty,
-                "reason": reason,
-                "exit_tca_friction_usd": exit_tca_total,
-            },
-            output={
-                "realized_pnl_usd": realized_pnl,
-                "gross_realized_pnl_usd": gross_realized_pnl,
-                "realized_return_pct": ret_pct,
-                "credited_cash": returned_capital,
-                "new_cash_balance": new_cash,
-                "closed_at": timestamp
-            },
-            source="Live Paper Trading Closing Desk"
-        )
+                "multiplier": mult,
+                "cost_basis": cost_basis,
+                "gross_pnl": gross_realized_pnl,
+                "gross_realized_pnl": gross_realized_pnl,
+                "spread_cost": spread_cost,
+                "slippage_cost": slippage_cost,
+                "borrow_cost": round(borrow_cost, 2),
+                "entry_tca_friction_usd": round(entry_tca_applied, 2),
+                "exit_tca_friction_usd": round(exit_tca_total, 2),
+                "net_pnl": net_realized_pnl,
+                "net_realized_pnl": net_realized_pnl,
+                "realized_pnl": realized_pnl,
+                "realized_pnl_pct": ret_pct,
+                "exit_tca": exit_tca,
+                "entry_tca": pos.get("tca", {}),
+                "accumulated_borrow_fees": borrow_cost,
+                "accumulated_dividends": float(pos.get("accumulated_dividends", 0.0) or 0.0),
+                "opened_at": pos["opened_at"],
+                "closed_at": timestamp,
+                "close_reason": reason,
+                "ledger_id": ledger_id
+            }
 
-        closed_record = {
-            "position_id": position_id,
-            "symbol": sym,
-            "contract_symbol": pos.get("contract_symbol"),
-            "asset_class": asset_class,
-            "strategy_type": pos["strategy_type"],
-            "side": side,
-            "quantity": qty,
-            "entry_price": entry_px,
-            "exit_price": px,
-            "benchmark_exit_price": benchmark_px,
-            "multiplier": mult,
-            "cost_basis": cost_basis,
-            "gross_realized_pnl": gross_realized_pnl,
-            "realized_pnl": realized_pnl,
-            "realized_pnl_pct": ret_pct,
-            "exit_tca": exit_tca,
-            "exit_tca_friction_usd": round(exit_tca_total, 2),
-            "entry_tca": pos.get("tca", {}),
-            "accumulated_borrow_fees": float(pos.get("accumulated_borrow_fees", 0.0) or 0.0),
-            "accumulated_dividends": float(pos.get("accumulated_dividends", 0.0) or 0.0),
-            "opened_at": pos["opened_at"],
-            "closed_at": timestamp,
-            "close_reason": reason,
-            "ledger_id": ledger_id
-        }
+            data["cash_balance"] = new_cash
+            data["positions"] = positions
+            data.setdefault("closed_trades", []).append(closed_record)
+            data["total_realized_pnl"] = round(
+                sum(t.get("realized_pnl", 0.0) for t in data["closed_trades"]), 2
+            )
+            self._sync_portfolio_totals(data)
+            self.save_portfolio(data)
+            if not _from_lifecycle:
+                self.mark_to_market(run_lifecycle=False)
 
-        data["cash_balance"] = new_cash
-        data["positions"] = positions
-        data.setdefault("closed_trades", []).append(closed_record)
-        data["total_realized_pnl"] = round(
-            sum(t.get("realized_pnl", 0.0) for t in data["closed_trades"]), 2
-        )
-        self._sync_portfolio_totals(data)
-        self.save_portfolio(data)
-        if not _from_lifecycle:
-            self.mark_to_market(run_lifecycle=False)
-
-        curr_code = data.get("currency", self.currency)
-        curr_sym = data.get("currency_symbol", get_currency_symbol(curr_code))
-        sign_sym = "+" if realized_pnl >= 0 else ""
-        fee_note = f" | Exit Friction: {curr_sym}{exit_tca_total:,.2f}" if exit_tca_total > 0 else ""
-        msg = (
-            f"✅ CLOSED [{position_id}]: {side} {qty} {sym} @ {curr_sym}{px:,.2f} {curr_code} | "
-            f"Net P&L: {sign_sym}{curr_sym}{realized_pnl:,.2f} ({sign_sym}{ret_pct:.2f}%){fee_note} | "
-            f"Cash Balance: {curr_sym}{new_cash:,.2f} {curr_code} | Ledger: {ledger_id}"
-        )
-        return True, msg, closed_record
+            curr_code = data.get("currency", self.currency)
+            curr_sym = data.get("currency_symbol", get_currency_symbol(curr_code))
+            sign_sym = "+" if realized_pnl >= 0 else ""
+            fee_note = f" | Exit Friction: {curr_sym}{exit_tca_total:,.2f}" if exit_tca_total > 0 else ""
+            msg = (
+                f"✅ CLOSED [{position_id}]: {side} {qty} {sym} @ {curr_sym}{px:,.2f} {curr_code} | "
+                f"Net P&L: {sign_sym}{curr_sym}{realized_pnl:,.2f} ({sign_sym}{ret_pct:.2f}%){fee_note} | "
+                f"Cash Balance: {curr_sym}{new_cash:,.2f} {curr_code} | Ledger: {ledger_id}"
+            )
+            return True, msg, closed_record
 
     def _batch_fetch_live_quotes(
         self,
@@ -1148,6 +1401,7 @@ class PaperTradingEngine:
                     review_date=ord_rec.get("review_date"),
                     contract_symbol=ord_rec.get("contract_symbol"),
                     option_meta=ord_rec.get("option_meta"),
+                    trade_uuid=ord_rec.get("trade_uuid"),
                 )
                 events.append({
                     "event": "WORKING_ORDER_FILLED" if ok_f else "WORKING_ORDER_REJECTED",
@@ -1299,6 +1553,8 @@ class PaperTradingEngine:
                                 if sp_day > opened_day and sp_day <= today_iso and key not in applied and r_val > 0 and r_val != 1.0:
                                     pos["quantity"] = round(float(pos.get("quantity", 0.0)) * r_val, 6)
                                     pos["entry_price"] = round(float(pos.get("entry_price", 0.0)) / r_val, 4)
+                                    if pos.get("benchmark_entry_price"):
+                                        pos["benchmark_entry_price"] = round(float(pos["benchmark_entry_price"]) / r_val, 4)
                                     if pos.get("effective_entry_price"):
                                         pos["effective_entry_price"] = round(float(pos["effective_entry_price"]) / r_val, 4)
                                     applied.append(key)
@@ -1386,95 +1642,229 @@ class PaperTradingEngine:
 
         return events
 
+    @staticmethod
+    def _parse_utc_iso(raw_ts: Any) -> Optional[datetime.datetime]:
+        if isinstance(raw_ts, datetime.datetime):
+            return raw_ts.astimezone(datetime.timezone.utc) if raw_ts.tzinfo else raw_ts.replace(tzinfo=datetime.timezone.utc)
+        if not raw_ts:
+            return None
+        try:
+            dt_val = datetime.datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+            return dt_val.astimezone(datetime.timezone.utc) if dt_val.tzinfo else dt_val.replace(tzinfo=datetime.timezone.utc)
+        except Exception:
+            return None
+
+    def _filter_sane_quotes(
+        self,
+        positions: List[Dict[str, Any]],
+        provided_quotes: Dict[str, float],
+        *,
+        quote_timestamps: Optional[Dict[str, Any]] = None,
+        current_time: Optional[datetime.datetime] = None,
+        enforce_sanity: bool = False,
+    ) -> Tuple[Dict[str, float], List[Dict[str, Any]], bool]:
+        """
+        Validate incoming mark-to-market quotes against staleness and sub-minute abnormal
+        price jumps. Holds the previous valid mark on unconfirmed spikes (requiring 2
+        consecutive agreeing ticks) so bad ticks cannot trigger false stop-losses.
+        """
+        if not enforce_sanity:
+            return dict(provided_quotes), [], False
+
+        cfg_v2 = load_desk_v2_config()
+        now_dt = self._parse_utc_iso(current_time) or datetime.datetime.now(datetime.timezone.utc)
+        now_iso = now_dt.isoformat()
+        sane_quotes = dict(provided_quotes)
+        ts_map = quote_timestamps or {}
+        events: List[Dict[str, Any]] = []
+        state_dirty = False
+
+        for pos in positions:
+            pid = pos.get("position_id", "")
+            contract_sym = str(pos.get("contract_symbol") or "").strip()
+            sym = str(pos.get("symbol") or "").strip().upper()
+            q_key = next((k for k in (pid, contract_sym, sym) if k and k in sane_quotes), None)
+            if not q_key:
+                continue
+
+            cand_px = float(sane_quotes[q_key])
+            prev_px = float(pos.get("current_price") or pos.get("entry_price") or 0.0)
+            ts_val = next((ts_map[k] for k in (pid, contract_sym, sym) if k and k in ts_map), None)
+            if ts_val is not None:
+                fresh_ok, age_s, fresh_msg = RealisticFillModel.check_quote_freshness(
+                    quote_timestamp=ts_val,
+                    max_age_seconds=float(cfg_v2.max_quote_age_seconds),
+                    current_time=now_dt,
+                )
+                if not fresh_ok:
+                    sane_quotes[q_key] = prev_px if prev_px > 0 else cand_px
+                    events.append({
+                        "event": "STALE_QUOTE_IGNORED",
+                        "position_id": pid,
+                        "symbol": sym,
+                        "age_seconds": round(age_s, 1),
+                        "detail": fresh_msg,
+                        "timestamp": now_iso,
+                    })
+                    continue
+
+            last_q_dt = self._parse_utc_iso(pos.get("last_quote_at"))
+            elapsed_s = (now_dt - last_q_dt).total_seconds() if last_q_dt is not None else None
+            if elapsed_s is not None and elapsed_s < 0:
+                elapsed_s = 0.0
+
+            tick_ok, jump_pct, tick_msg = RealisticFillModel.check_tick_sanity(
+                candidate_price=cand_px,
+                reference_price=prev_px if prev_px > 0 else None,
+                max_jump_pct=float(cfg_v2.max_tick_jump_pct),
+                elapsed_seconds=elapsed_s,
+                confirm_window_seconds=60.0,
+            )
+            if not tick_ok:
+                pending = pos.get("_pending_spike_quote")
+                confirmed = False
+                if isinstance(pending, dict) and float(pending.get("price") or 0.0) > 0:
+                    p_ref = float(pending["price"])
+                    if abs(cand_px - p_ref) / p_ref <= 0.02:
+                        confirmed = True
+                if confirmed:
+                    pos.pop("_pending_spike_quote", None)
+                    pos["last_quote_at"] = now_iso
+                    state_dirty = True
+                else:
+                    pos["_pending_spike_quote"] = {"price": cand_px, "at": now_iso}
+                    state_dirty = True
+                    sane_quotes[q_key] = prev_px if prev_px > 0 else cand_px
+                    events.append({
+                        "event": "ABNORMAL_TICK_HELD",
+                        "position_id": pid,
+                        "symbol": sym,
+                        "candidate_price": cand_px,
+                        "held_price": prev_px,
+                        "jump_pct": round(jump_pct * 100.0, 2),
+                        "detail": tick_msg,
+                        "timestamp": now_iso,
+                    })
+            else:
+                if "_pending_spike_quote" in pos:
+                    pos.pop("_pending_spike_quote", None)
+                    state_dirty = True
+                pos["last_quote_at"] = now_iso
+                state_dirty = True
+
+        return sane_quotes, events, state_dirty
+
     def mark_to_market(
         self,
         quotes: Optional[Dict[str, float]] = None,
         current_time: Optional[datetime.datetime] = None,
         run_lifecycle: Optional[bool] = None,
+        quote_timestamps: Optional[Dict[str, Any]] = None,
+        enforce_tick_sanity: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """
         Recalculate real-time mark-to-market valuations, fill crossed working orders / brackets,
         and reconcile dividends, splits, short borrow carry, margin calls, and option expirations.
         """
-        data = self.load_portfolio()
-        positions = data.get("positions", [])
-        open_orders = data.get("open_orders", [])
-        allow_network = quotes is None
-        if quotes is None and (positions or open_orders):
-            provided_quotes = self._batch_fetch_live_quotes(positions, open_orders=open_orders)
-        else:
-            provided_quotes = quotes or {}
-
-        eff_lifecycle = self.real_brokerage_mode if run_lifecycle is None else bool(run_lifecycle)
-        new_events: List[Dict[str, Any]] = []
-        if eff_lifecycle:
-            if open_orders or positions:
-                new_events.extend(self._process_working_orders_and_brackets(provided_quotes, current_time=current_time))
-            cur_day = current_time.date() if isinstance(current_time, datetime.datetime) else None
-            new_events.extend(
-                self._reconcile_real_world_lifecycle(
-                    provided_quotes,
-                    allow_network_corp_actions=allow_network,
-                    current_date=cur_day,
-                )
-            )
+        with self._portfolio_lock():
             data = self.load_portfolio()
             positions = data.get("positions", [])
-
-        total_unrealized = 0.0
-        total_open_value = 0.0
-
-        for pos in positions:
-            qty = pos["quantity"]
-            entry_px = pos["entry_price"]
-            mult = pos["multiplier"]
-            cost_basis = pos["cost_basis"]
-            side = pos["side"]
-            asset_class = pos["asset_class"]
-
-            curr_px = round(self._resolve_position_live_price(pos, provided_quotes), 2)
-            pos["current_price"] = curr_px
-
-            # Value & Unrealized PnL calculation
-            if asset_class == "Futures":
-                if side == "BUY":
-                    unrealized = (curr_px - entry_px) * qty * mult
-                else:
-                    unrealized = (entry_px - curr_px) * qty * mult
-                mkt_val = pos.get("margin_committed", 0.0) + unrealized
-            elif asset_class == "Options":
-                mkt_val = curr_px * qty * mult
-                if side == "BUY":
-                    unrealized = mkt_val - cost_basis
-                else:
-                    unrealized = cost_basis - mkt_val
+            open_orders = data.get("open_orders", [])
+            allow_network = quotes is None
+            if quotes is None and (positions or open_orders):
+                provided_quotes = self._batch_fetch_live_quotes(positions, open_orders=open_orders)
             else:
-                # Equities / Crypto / Bonds
-                mkt_val = curr_px * qty * mult
-                if side == "BUY":
-                    unrealized = mkt_val - cost_basis
+                provided_quotes = quotes or {}
+
+            eff_sanity = (
+                bool(enforce_tick_sanity)
+                if enforce_tick_sanity is not None
+                else (quotes is None or quote_timestamps is not None)
+            )
+            sane_quotes, sanity_events, sanity_dirty = self._filter_sane_quotes(
+                positions=positions,
+                provided_quotes=provided_quotes,
+                quote_timestamps=quote_timestamps,
+                current_time=current_time,
+                enforce_sanity=eff_sanity,
+            )
+            if sanity_dirty or sanity_events:
+                data["positions"] = positions
+                if sanity_events:
+                    hist_ev = list(data.get("brokerage_events", [])) + sanity_events
+                    data["brokerage_events"] = hist_ev[-100:]
+                self.save_portfolio(data)
+
+            eff_lifecycle = self.real_brokerage_mode if run_lifecycle is None else bool(run_lifecycle)
+            new_events: List[Dict[str, Any]] = []
+            if eff_lifecycle:
+                if open_orders or positions:
+                    new_events.extend(self._process_working_orders_and_brackets(sane_quotes, current_time=current_time))
+                cur_day = current_time.date() if isinstance(current_time, datetime.datetime) else None
+                new_events.extend(
+                    self._reconcile_real_world_lifecycle(
+                        sane_quotes,
+                        allow_network_corp_actions=allow_network,
+                        current_date=cur_day,
+                    )
+                )
+                data = self.load_portfolio()
+                positions = data.get("positions", [])
+
+            total_unrealized = 0.0
+            total_open_value = 0.0
+
+            for pos in positions:
+                qty = pos["quantity"]
+                entry_px = pos["entry_price"]
+                mult = pos["multiplier"]
+                cost_basis = pos["cost_basis"]
+                side = pos["side"]
+                asset_class = pos["asset_class"]
+
+                curr_px = round(self._resolve_position_live_price(pos, sane_quotes), 2)
+                pos["current_price"] = curr_px
+
+                # Value & Unrealized PnL calculation
+                if asset_class == "Futures":
+                    if side == "BUY":
+                        unrealized = (curr_px - entry_px) * qty * mult
+                    else:
+                        unrealized = (entry_px - curr_px) * qty * mult
+                    mkt_val = pos.get("margin_committed", 0.0) + unrealized
+                elif asset_class == "Options":
+                    mkt_val = curr_px * qty * mult
+                    if side == "BUY":
+                        unrealized = mkt_val - cost_basis
+                    else:
+                        unrealized = cost_basis - mkt_val
                 else:
-                    unrealized = cost_basis - mkt_val
+                    # Equities / Crypto / Bonds
+                    mkt_val = curr_px * qty * mult
+                    if side == "BUY":
+                        unrealized = mkt_val - cost_basis
+                    else:
+                        unrealized = cost_basis - mkt_val
 
-            unrealized = round(unrealized, 2)
-            mkt_val = round(max(0.0, mkt_val), 2)
-            pnl_pct = round((unrealized / cost_basis) * 100.0, 2) if cost_basis > 0 else 0.0
+                unrealized = round(unrealized, 2)
+                mkt_val = round(max(0.0, mkt_val), 2)
+                pnl_pct = round((unrealized / cost_basis) * 100.0, 2) if cost_basis > 0 else 0.0
 
-            pos["market_value"] = mkt_val
-            pos["unrealized_pnl"] = unrealized
-            pos["unrealized_pnl_pct"] = pnl_pct
+                pos["market_value"] = mkt_val
+                pos["unrealized_pnl"] = unrealized
+                pos["unrealized_pnl_pct"] = pnl_pct
 
-            total_unrealized += unrealized
-            total_open_value += mkt_val
+                total_unrealized += unrealized
+                total_open_value += mkt_val
 
-        data["positions"] = positions
-        if new_events:
-            hist_ev = list(data.get("brokerage_events", [])) + new_events
-            data["brokerage_events"] = hist_ev[-100:]
-        self._sync_portfolio_totals(data)
+            data["positions"] = positions
+            if new_events:
+                hist_ev = list(data.get("brokerage_events", [])) + new_events
+                data["brokerage_events"] = hist_ev[-100:]
+            self._sync_portfolio_totals(data)
 
-        self.save_portfolio(data)
-        return data
+            self.save_portfolio(data)
+            return data
 
     mark_to_market_portfolio = mark_to_market
 
@@ -1585,6 +1975,8 @@ class PaperTradingEngine:
 
                 pos["quantity"] = new_qty
                 pos["entry_price"] = new_entry
+                if "benchmark_entry_price" in pos and pos["benchmark_entry_price"]:
+                    pos["benchmark_entry_price"] = round(float(pos["benchmark_entry_price"]) / split_ratio, 4)
                 if "effective_entry_price" in pos:
                     pos["effective_entry_price"] = round(float(pos["effective_entry_price"]) / split_ratio, 4)
                 if "current_price" in pos:
@@ -1695,32 +2087,34 @@ class PaperTradingEngine:
         currency: Optional[str] = None
     ) -> Dict[str, Any]:
         """Reset paper portfolio back to initial cash balance and currency."""
-        os.makedirs(os.path.dirname(self.portfolio_file), exist_ok=True)
-        init_c = float(initial_cash) if initial_cash is not None else self.initial_capital
-        curr = (currency or self.currency).strip().upper()
-        sym = get_currency_symbol(curr)
-        self.initial_capital = init_c
-        self.currency = curr
-        reset_state = {
-            "initial_cash": init_c,
-            "cash_balance": init_c,
-            "currency": curr,
-            "currency_symbol": sym,
-            "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "last_updated": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "positions": [],
-            "closed_trades": [],
-            "total_invested": 0.0,
-            "total_realized_pnl": 0.0,
-            "total_unrealized_pnl": 0.0,
-            "total_open_value": 0.0,
-            "total_equity": init_c,
-            "net_return_dollar": 0.0,
-            "portfolio_return_pct": 0.0
-        }
-        with open(self.portfolio_file, "w", encoding="utf-8") as f:
-            json.dump(reset_state, f, indent=2)
-        return reset_state
+        with self._portfolio_lock():
+            os.makedirs(os.path.dirname(os.path.abspath(self.portfolio_file)), exist_ok=True)
+            init_c = float(initial_cash) if initial_cash is not None else self.initial_capital
+            curr = (currency or self.currency).strip().upper()
+            sym = get_currency_symbol(curr)
+            self.initial_capital = init_c
+            self.currency = curr
+            reset_state = {
+                "initial_cash": init_c,
+                "cash_balance": init_c,
+                "currency": curr,
+                "currency_symbol": sym,
+                "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "last_updated": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "positions": [],
+                "open_orders": [],
+                "closed_trades": [],
+                "brokerage_events": [],
+                "total_invested": 0.0,
+                "total_realized_pnl": 0.0,
+                "total_unrealized_pnl": 0.0,
+                "total_open_value": 0.0,
+                "total_equity": init_c,
+                "net_return_dollar": 0.0,
+                "portfolio_return_pct": 0.0
+            }
+            self.save_portfolio(reset_state)
+            return self._sync_portfolio_totals(reset_state)
 
     def set_starting_capital(
         self,
