@@ -47,6 +47,7 @@ from tools.risk_budget import (
     is_eod_entry_cutoff_active,
     record_blocked_trade,
 )
+from tools.sleeve_tracker import DEFAULT_SHADOW_TRADES_LOG_PATH, ShadowSleeveEngine
 
 PROJECT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DEFAULT_CONFIG_PATH = os.path.join(PROJECT_DIR, "journal", "auto_pilot_config.json")
@@ -1621,6 +1622,7 @@ class AutoPortfolioManager:
         desk_v2_config: Optional[DeskV2Config] = None,
         desk_v2_config_path: Optional[str] = None,
         blocked_trades_log_path: Optional[str] = None,
+        shadow_trades_log_path: Optional[str] = None,
         alert_dispatcher: Any = None,
     ):
         self.engine = engine or get_paper_trading_engine()
@@ -1646,6 +1648,11 @@ class AutoPortfolioManager:
             str(DEFAULT_BLOCKED_TRADES_LOG_PATH)
             if state_path == DEFAULT_STATE_PATH
             else os.path.join(os.path.dirname(state_path), "blocked_trades.jsonl")
+        )
+        self.shadow_trades_log_path = shadow_trades_log_path or (
+            str(DEFAULT_SHADOW_TRADES_LOG_PATH)
+            if state_path == DEFAULT_STATE_PATH
+            else os.path.join(os.path.dirname(state_path), "shadow_trades.jsonl")
         )
         self.alert_dispatcher = alert_dispatcher
         self._last_macro_signals: Dict[str, Dict[str, Any]] = {}
@@ -2424,6 +2431,8 @@ class AutoPortfolioManager:
                 atr_stop_d = max(atr14 * float(desk_cfg.atr_stop_multiplier), px * float(desk_cfg.min_stop_distance_pct))
                 sizing_stop_px = round(px + atr_stop_d, 2) if exec_side == "SELL" else round(max(0.01, px - atr_stop_d), 2)
 
+            cand_signal_source = "day-trader-skill ORB" if is_day_trade else "Meridian Auto-Pilot"
+            cand_horizon = "intraday" if is_day_trade else "swing"
             beta_ovr = {pick["ticker"]: float(pick["gs_beta"])} if pick.get("gs_beta") is not None else None
             risk_eval = risk_engine.evaluate_entry(
                 symbol=pick["ticker"],
@@ -2435,7 +2444,7 @@ class AutoPortfolioManager:
                 positions=pf_state.get("positions", []),
                 equity_usd=total_eq,
                 available_buying_power=avail_bp_after_reserve,
-                signal_source="Meridian Auto-Pilot",
+                signal_source=cand_signal_source,
                 beta_overrides=beta_ovr,
                 macro_signals=eff_macro,
                 regime_override=eff_regime_override,
@@ -2529,6 +2538,49 @@ class AutoPortfolioManager:
                         if rec_qty >= 1:
                             qty = min(qty, rec_qty)
 
+            thesis_str = (
+                f"AutoPilot {pick.get('mc_verdict', 'APPROVED')} (MC Win={pick.get('mc_prob_profit_pct', pick.get('pop_cf_pct'))}%, "
+                f"MC EV=${pick.get('mc_expected_pnl_usd', pick.get('expected_pnl_usd')):,.2f}, CVaR95={pick.get('mc_cvar_95_pct', 0):.1f}%, "
+                f"Sharpe={pick.get('mc_sharpe_est', 0):.2f}, Trend={pick_audit.get('trend')}, Mom={pick_audit.get('momentum_score')}, "
+                f"ORB={pick.get('orb_status', 'n/a')}, DTS={dts_meta.get('status')} R:R={dts_meta.get('reward_risk_ratio', 'N/A')})"
+            )
+
+            if desk_cfg.is_sleeve_shadow(cand_signal_source):
+                shadow_eng = ShadowSleeveEngine(config=desk_cfg, shadow_log_path=self.shadow_trades_log_path)
+                shadow_rec = shadow_eng.log_hypothetical_entry(
+                    symbol=pick["ticker"],
+                    side=exec_side,
+                    quantity=qty,
+                    price=px,
+                    signal_source=cand_signal_source,
+                    horizon=cand_horizon,
+                    stop_loss_price=sl_px,
+                    take_profit_price=tp_px,
+                    avg_volume=float(pick.get("avg_volume") or 1_000_000.0),
+                    strategy_type=strat_label,
+                    thesis=thesis_str,
+                    risk_eval={
+                        "sector": (risk_eval.get("sector_check") or {}).get("sector"),
+                        "projected_net_beta": (risk_eval.get("beta_check") or {}).get("projected_net_beta"),
+                        "macro_regime": (risk_eval.get("macro_check") or {}).get("regime"),
+                    },
+                )
+                opened_count += 1
+                actions_out.append({
+                    "action": "SHADOW_OPEN",
+                    "symbol": pick["ticker"],
+                    "asset_class": "Equities",
+                    "strategy_type": strat_label,
+                    "signal_source": cand_signal_source,
+                    "horizon": cand_horizon,
+                    "qty": qty,
+                    "price": px,
+                    "shadow_record": shadow_rec,
+                    "ok": True,
+                    "msg": f"SHADOW_OPEN logged for {pick['ticker']} ({cand_signal_source})",
+                })
+                continue
+
             action_name = "OPEN_SHORT" if exec_side == "SELL" else "OPEN_LONG"
             ok, msg, _ = self.engine.execute_trade(
                 symbol=pick["ticker"],
@@ -2537,16 +2589,13 @@ class AutoPortfolioManager:
                 quantity=qty,
                 price=px,
                 strategy_type=strat_label,
+                signal_source=cand_signal_source,
+                horizon=cand_horizon,
                 stop_loss_price=sl_px,
                 take_profit_price=tp_px,
                 average_daily_volume=float(pick.get("avg_volume") or 1_000_000.0),
                 queue_if_closed=not bool(eff_after_hours),
-                thesis=(
-                    f"AutoPilot {pick.get('mc_verdict', 'APPROVED')} (MC Win={pick.get('mc_prob_profit_pct', pick.get('pop_cf_pct'))}%, "
-                    f"MC EV=${pick.get('mc_expected_pnl_usd', pick.get('expected_pnl_usd')):,.2f}, CVaR95={pick.get('mc_cvar_95_pct', 0):.1f}%, "
-                    f"Sharpe={pick.get('mc_sharpe_est', 0):.2f}, Trend={pick_audit.get('trend')}, Mom={pick_audit.get('momentum_score')}, "
-                    f"ORB={pick.get('orb_status', 'n/a')}, DTS={dts_meta.get('status')} R:R={dts_meta.get('reward_risk_ratio', 'N/A')})"
-                ),
+                thesis=thesis_str,
                 invalidation_condition=f"Stop-loss -{eff_sl_pct:.1f}% (${sl_px:,.2f}) or trailing lock -{eff_dd_pct:.1f}%.",
                 review_date=(datetime.date.today() + datetime.timedelta(days=14 if is_day_trade else 60)).isoformat(),
                 enforce_journal_gate=True,

@@ -25,7 +25,7 @@ import logging
 import math
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, Union
 
 import pandas as pd
 from pydantic import BaseModel, Field
@@ -407,13 +407,16 @@ def _execute_paper_bracket_order(
     storage: StorageBackend,
     ledger: ProvenanceLedger = DEFAULT_STRATEGY_LEDGER,
     current_time: Optional[dt.datetime] = None,
+    desk_v2_config: Optional[Any] = None,
+    shadow_log_path: Optional[Union[str, Path]] = None,
 ) -> Tuple[bool, str, Dict[str, Any]]:
     """
     Execute a paper-only bracket order through:
       1. `JournalGate.validate_trade`
-      2. Deterministic `client_order_id`
-      3. `PaperTradingEngine.execute_trade` (with hard SL/TP + enforce_journal_gate=True)
-      4. HMAC-signed `ProvenanceLedger` entry + `storage.record_trade`
+      2. Desk V2 Shadow Mode check (`ChartEngine` sleeve -> log hypothetical fill if shadow)
+      3. Deterministic `client_order_id`
+      4. `PaperTradingEngine.execute_trade` (with hard SL/TP + enforce_journal_gate=True)
+      5. HMAC-signed `ProvenanceLedger` entry + `storage.record_trade`
     """
     enforce_paper_safety_env()
     pf = paper_engine.load_portfolio()
@@ -448,6 +451,32 @@ def _execute_paper_bracket_order(
         run_id=bucket,
     )
 
+    from tools.desk_config import load_desk_v2_config
+    from tools.sleeve_tracker import ShadowSleeveEngine
+
+    desk_cfg = desk_v2_config or load_desk_v2_config()
+    eff_horizon = "intraday" if str(setup.timeframe or "").lower() in ("1m", "2m", "5m", "15m", "30m") else "swing"
+    if desk_cfg.is_sleeve_shadow("ChartEngine"):
+        shadow_engine = ShadowSleeveEngine(config=desk_cfg, shadow_log_path=shadow_log_path)
+        shadow_rec = shadow_engine.log_hypothetical_entry(
+            symbol=setup.symbol,
+            side=setup.side,
+            quantity=float(setup.position_size_shares),
+            price=float(setup.entry_price),
+            signal_source="ChartEngine",
+            horizon=eff_horizon,
+            stop_loss_price=float(setup.stop_loss),
+            take_profit_price=float(setup.take_profit),
+            strategy_type=STRATEGY_NAMES.get(setup.strategy_id, setup.strategy_id),
+            thesis=setup.rationale,
+        )
+        return True, f"SHADOW_OPEN logged for {setup.symbol} (ChartEngine)", {
+            "client_order_id": f"shadow-{shadow_rec['trade_uuid'][:12]}",
+            "ledger_id": "SHADOW_MODE",
+            "execution": shadow_rec,
+            "shadow": True,
+        }
+
     exec_ok, exec_msg, exec_meta = paper_engine.execute_trade(
         symbol=setup.symbol,
         asset_class="Equities",
@@ -464,6 +493,8 @@ def _execute_paper_bracket_order(
         invalidation_condition=invalidation,
         review_date=review_date,
         enforce_journal_gate=True,
+        signal_source="ChartEngine",
+        horizon=eff_horizon,
     )
     if not exec_ok:
         return False, exec_msg, exec_meta

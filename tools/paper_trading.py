@@ -70,6 +70,7 @@ from tools.broker_client import ExecutionCostModel, MultiExchangeRouter
 from tools.desk_config import load_desk_v2_config
 from tools.fill_model import RealisticFillModel
 from tools.journal_gate import JournalGate
+from tools.sleeve_tracker import resolve_signal_source_and_horizon
 from tools.tca_model import TCAModelV2
 from tools.trading_analytics import TradingAnalytics
 
@@ -223,7 +224,17 @@ class PaperTradingEngine:
         initial_cash = float(data.get("initial_cash", self.initial_capital) or self.initial_capital)
 
         total_invested = round(sum(float(p.get("cost_basis", 0.0) or 0.0) for p in positions), 2)
-        total_open_val = round(sum(float(p.get("market_value", p.get("cost_basis", 0.0)) or 0.0) for p in positions), 2)
+        total_open_val = round(sum(
+            (
+                float(p.get("cost_basis", 0.0) or 0.0) + float(p.get("unrealized_pnl", 0.0) or 0.0)
+                if (
+                    str(p.get("side", "BUY")).upper() == "SELL"
+                    and str(p.get("asset_class", "Equities")) != "Futures"
+                )
+                else float(p.get("market_value", p.get("cost_basis", 0.0)) or 0.0)
+            )
+            for p in positions
+        ), 2)
         total_unreal = round(sum(float(p.get("unrealized_pnl", 0.0) or 0.0) for p in positions), 2)
         total_real = round(sum(float(ct.get("realized_pnl", 0.0) or 0.0) for ct in closed_trades), 2)
         reserved_cash = round(sum(float(o.get("estimated_cost", 0.0) or 0.0) for o in open_orders), 2)
@@ -417,6 +428,8 @@ class PaperTradingEngine:
         enforce_quote_staleness: Optional[bool] = None,
         allow_duplicate_symbol: bool = False,
         trade_uuid: Optional[str] = None,
+        signal_source: Optional[str] = None,
+        horizon: Optional[str] = None,
     ) -> Tuple[bool, str, Dict[str, Any]]:
         """
         Execute an order mirroring real live market conditions:
@@ -679,6 +692,11 @@ class PaperTradingEngine:
 
             tx_uuid = str(trade_uuid or uuid.uuid4())
             seq_num = self._next_sequence_num(data)
+            resolved_src, resolved_hz = resolve_signal_source_and_horizon(
+                strategy_type=strategy_type,
+                signal_source=signal_source,
+                horizon=horizon,
+            )
 
             # If US market is closed for Equities/Options OR Limit/Stop hasn't crossed -> queue into open_orders
             if (not market_open_now and eff_queue_closed) or needs_working_queue:
@@ -693,6 +711,8 @@ class PaperTradingEngine:
                     "symbol": sym,
                     "asset_class": clean_asset,
                     "strategy_type": strategy_type,
+                    "signal_source": resolved_src,
+                    "horizon": resolved_hz,
                     "side": clean_side,
                     "order_type": clean_type.upper(),
                     "quantity": qty,
@@ -788,6 +808,8 @@ class PaperTradingEngine:
                 "symbol": sym,
                 "asset_class": clean_asset,
                 "strategy_type": strategy_type,
+                "signal_source": resolved_src,
+                "horizon": resolved_hz,
                 "side": clean_side,
                 "order_type": clean_type.upper(),
                 "quantity": fill_qty,
@@ -1145,6 +1167,11 @@ class PaperTradingEngine:
                 source="Live Paper Trading Closing Desk"
             )
 
+            pos_src, pos_hz = resolve_signal_source_and_horizon(
+                strategy_type=str(pos.get("strategy_type") or ""),
+                signal_source=pos.get("signal_source"),
+                horizon=pos.get("horizon"),
+            )
             closed_record = {
                 "position_id": position_id,
                 "trade_uuid": tx_uuid,
@@ -1152,6 +1179,8 @@ class PaperTradingEngine:
                 "contract_symbol": pos.get("contract_symbol"),
                 "asset_class": asset_class,
                 "strategy_type": pos["strategy_type"],
+                "signal_source": pos_src,
+                "horizon": pos_hz,
                 "side": side,
                 "quantity": qty,
                 "entry_price": entry_px,
@@ -1444,6 +1473,8 @@ class PaperTradingEngine:
                     contract_symbol=ord_rec.get("contract_symbol"),
                     option_meta=ord_rec.get("option_meta"),
                     trade_uuid=ord_rec.get("trade_uuid"),
+                    signal_source=ord_rec.get("signal_source"),
+                    horizon=ord_rec.get("horizon"),
                 )
                 events.append({
                     "event": "WORKING_ORDER_FILLED" if ok_f else "WORKING_ORDER_REJECTED",

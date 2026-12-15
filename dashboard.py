@@ -1603,6 +1603,7 @@ if "pending_page" in st.session_state:
 NAV_CHOICES = [
     "Executive Summary",
     "My Portfolio & Positions",
+    "Desk Risk & Attribution (V2)",
     "Coverage & Screening",
     "Market Terminal & Charts",
     "Chart Engine & Paper Desk",
@@ -2314,14 +2315,22 @@ elif "My Portfolio & Positions" in nav_choice:
     except Exception:
         pass
 
-    tab_autopilot, tab_blotter = st.tabs([
+    tab_autopilot, tab_blotter, tab_desk_v2 = st.tabs([
         "🤖 Auto-Pilot & Live Chart Monitor",
         "💼 Positions Blotter & Quick Trade",
+        "🛡️ Desk Risk & Attribution (V2)",
     ])
 
     with tab_autopilot:
         from views.auto_portfolio_tab import render_auto_portfolio_monitor
         render_auto_portfolio_monitor()
+
+    with tab_desk_v2:
+        from views.desk_v2_tab import render_desk_v2_tab
+        render_desk_v2_tab(
+            render_tab_info_guide=render_tab_info_guide,
+            key_prefix="dv2_portfolio_subtab",
+        )
 
     with tab_blotter:
         # Real-Life Brokerage Order Ticket (Market / Limit / Stop + Stop-Loss / Take-Profit Brackets)
@@ -6776,6 +6785,15 @@ elif "Chart Engine & Paper Desk" in nav_choice:
     render_chart_desk_tab(
         render_tab_info_guide=render_tab_info_guide,
         escape_dollars_fn=_escape_latex_dollars,
+    )
+
+
+# --- MODULE 10F: DESK RISK & ATTRIBUTION (V2) ---
+elif "Desk Risk & Attribution (V2)" in nav_choice:
+    from views.desk_v2_tab import render_desk_v2_tab
+    render_desk_v2_tab(
+        render_tab_info_guide=render_tab_info_guide,
+        key_prefix="dv2_nav_page",
     )
 
 
