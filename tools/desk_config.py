@@ -91,6 +91,10 @@ class DeskV2Config(BaseModel):
     # Promotion scorecard & statistical gating
     soak_target_trading_days: int = Field(default=20, ge=1, le=252)
     min_trades_for_stats: int = Field(default=30, ge=5, le=500)
+    promotion_min_profit_factor: float = Field(default=1.25, ge=0.0, le=20.0)
+    promotion_max_drift_bps: float = Field(default=25.0, ge=0.0, le=500.0)
+    promotion_max_daily_drawdown_pct: float = Field(default=0.02, gt=0.0, le=0.25)
+    promotion_max_peak_drawdown_pct: float = Field(default=0.06, gt=0.0, le=0.50)
 
     sleeves: Dict[str, SleeveConfig] = Field(default_factory=_default_sleeves)
 

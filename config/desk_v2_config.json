@@ -30,6 +30,10 @@
   "ssr_drop_threshold_pct": -0.10,
   "soak_target_trading_days": 20,
   "min_trades_for_stats": 30,
+  "promotion_min_profit_factor": 1.25,
+  "promotion_max_drift_bps": 25.0,
+  "promotion_max_daily_drawdown_pct": 0.02,
+  "promotion_max_peak_drawdown_pct": 0.06,
   "sleeves": {
     "ChartEngine": {
       "mode": "live",

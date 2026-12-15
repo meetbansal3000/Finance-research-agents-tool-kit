@@ -636,9 +636,10 @@ class PaperTradingEngine:
             price_for_cost = effective_px if eff_apply_tca else px
             fee_for_cost = tca.get("commission_and_clearing_fees_usd", 0.0) if eff_apply_tca else 0.0
 
+            fee_sign = -1.0 if clean_side == "SELL" else 1.0
             if clean_asset == "Options":
                 mult = 100.0 if mult == 1.0 else mult
-                cost = round(fill_qty * price_for_cost * mult + fee_for_cost, 2)
+                cost = round(fill_qty * price_for_cost * mult + fee_sign * fee_for_cost, 2)
             elif clean_asset == "Futures":
                 # For futures, margin_per_unit is the exchange initial margin
                 margin_unit = margin_per_unit if margin_per_unit > 0 else (price_for_cost * mult * 0.10)
@@ -648,7 +649,7 @@ class PaperTradingEngine:
                 cost = round(fill_qty * price_for_cost * margin_rate + fee_for_cost, 2)
             else:
                 # Equities / ETFs / Bonds
-                cost = round(fill_qty * price_for_cost * mult + fee_for_cost, 2)
+                cost = round(fill_qty * price_for_cost * mult + fee_sign * fee_for_cost, 2)
 
             # 6. Mandatory Journal Gate Verification
             gate_active = self.enforce_journal_gate if enforce_journal_gate is None else enforce_journal_gate

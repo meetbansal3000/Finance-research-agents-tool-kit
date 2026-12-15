@@ -347,6 +347,12 @@ def test_streamlit_desk_v2_boot_smoke_empty_and_populated(tmp_path):
     assert res_pop["has_runtime_data"] is True
 
     # 3. Full headless Streamlit AppTest boot of dashboard.py & switching to "Desk Risk & Attribution (V2)"
+    # Reset any bare-mode form state leaked by earlier `from dashboard import ...` calls in the same pytest process
+    import streamlit as st
+    for dg in (getattr(st, "sidebar", None), getattr(st, "_main", None)):
+        if dg is not None and hasattr(dg, "_form_data"):
+            dg._form_data = None
+
     dash_path = str(Path(__file__).resolve().parent.parent / "dashboard.py")
     at = AppTest.from_file(dash_path, default_timeout=45)
     at.run()

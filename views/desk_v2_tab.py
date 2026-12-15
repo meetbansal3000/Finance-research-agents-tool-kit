@@ -18,6 +18,7 @@ import streamlit as st
 from tools.desk_config import DeskV2Config, load_desk_v2_config
 from tools.desk_data_loader import DEFAULT_JOURNAL_DIR, load_desk_v2_dashboard_bundle
 from tools.eod_report import generate_eod_report
+from tools.promotion_scorecard import evaluate_promotion_scorecard
 from tools.risk_budget import is_eod_entry_cutoff_active
 from tools.sleeve_tracker import compute_sleeve_attribution
 from tools.ui_components import render_stat_card
@@ -314,20 +315,32 @@ def render_desk_v2_tab(
     # -------------------------------------------------------------------------
     st.subheader("4. 20-Day Paper Soak Promotion Scorecard")
     scorecard = bundle.get("scorecard") or {}
-    if scorecard.get("available"):
-        st.success(
-            f"Scorecard Status: **{scorecard.get('status', 'EVALUATED')}** · "
-            f"Days: `{scorecard.get('trading_days_completed', 0)}/{scorecard.get('target_trading_days', 20)}` · "
-            f"All Gates Passed: `{scorecard.get('all_gates_passed', False)}`"
+    if not scorecard.get("available"):
+        scorecard = evaluate_promotion_scorecard(
+            journal_dir=j_dir,
+            config=cfg,
+            portfolio_state=pf,
+            drift_summaries=bundle.get("drift_summaries") or [],
+            blocked_trades=bundle.get("blocked_trades") or [],
+            shadow_trades=bundle.get("shadow_trades") or [],
         )
-        gates = scorecard.get("gates") or []
-        if gates:
-            st.dataframe(pd.DataFrame(gates), width="stretch", hide_index=True)
+
+    sc_status = str(scorecard.get("status", "IN_PROGRESS")).upper()
+    sc_msg = (
+        f"Scorecard Status: **{sc_status}** · "
+        f"Days Completed: `{scorecard.get('trading_days_completed', 0)}/{scorecard.get('target_trading_days', cfg.soak_target_trading_days)}` · "
+        f"All Gates Passed: `{scorecard.get('all_gates_passed', False)}`"
+    )
+    if sc_status == "READY":
+        st.success(sc_msg)
+    elif sc_status == "BLOCKED":
+        st.error(sc_msg)
     else:
-        st.info(
-            "Awaiting Milestone 5 scorecard evaluation — `journal/promotion_scorecard.json` is not present yet. "
-            f"Target soak window: `{cfg.soak_target_trading_days}` trading days."
-        )
+        st.info(sc_msg)
+
+    gates = scorecard.get("gates") or []
+    if gates:
+        st.dataframe(pd.DataFrame(gates), width="stretch", hide_index=True)
 
     return {
         "rendered": True,

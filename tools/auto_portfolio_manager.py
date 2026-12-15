@@ -2595,6 +2595,7 @@ class AutoPortfolioManager:
                 take_profit_price=tp_px,
                 average_daily_volume=float(pick.get("avg_volume") or 1_000_000.0),
                 queue_if_closed=not bool(eff_after_hours),
+                current_time=eff_now_et,
                 thesis=thesis_str,
                 invalidation_condition=f"Stop-loss -{eff_sl_pct:.1f}% (${sl_px:,.2f}) or trailing lock -{eff_dd_pct:.1f}%.",
                 review_date=(datetime.date.today() + datetime.timedelta(days=14 if is_day_trade else 60)).isoformat(),
@@ -2623,7 +2624,7 @@ class AutoPortfolioManager:
             if ok:
                 opened_count += 1
                 today_entries_map[pick["ticker"]] = int(today_entries_map.get(pick["ticker"], 0)) + 1
-                pf_state = self.engine.mark_to_market(quotes=quotes_override)
+                pf_state = self.engine.mark_to_market(quotes=quotes_override, current_time=eff_now_et)
                 if (
                     quotes_override is None
                     and cfg.mirror_to_alpaca
@@ -3153,7 +3154,7 @@ class AutoPortfolioManager:
             allow_exec = execute_trades and (market_open or eff_after_hours)
 
             t0 = time.perf_counter()
-            pf_state = self.engine.mark_to_market(quotes=quotes_override)
+            pf_state = self.engine.mark_to_market(quotes=quotes_override, current_time=now_et)
             chart_analysis = self.analyze_invested_charts(
                 portfolio_state=pf_state,
                 cfg=cfg,
@@ -3187,7 +3188,7 @@ class AutoPortfolioManager:
                             act_close["alpaca_mirror"] = {"ok": ap_ok, "msg": ap_msg}
                         actions.append(act_close)
                 if actions:
-                    pf_state = self.engine.mark_to_market(quotes=quotes_override)
+                    pf_state = self.engine.mark_to_market(quotes=quotes_override, current_time=now_et)
 
             cb_state = evaluate_daily_circuit_breakers(
                 pf_state,
