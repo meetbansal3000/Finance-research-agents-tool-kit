@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from zoneinfo import ZoneInfo
 
@@ -29,9 +30,12 @@ from tools.auto_portfolio_manager import (
     save_auto_pilot_state,
 )
 from tools.desk_config import DeskV2Config
+from tools.drift_monitor import DriftMonitor
 from tools.eod_report import generate_eod_report
+from tools.eod_report import main as eod_main
 from tools.paper_trading import PaperTradingEngine
 from tools.promotion_scorecard import evaluate_promotion_scorecard, save_promotion_scorecard
+from scripts.replay_harness import main as replay_main
 
 ET_TZ = ZoneInfo("America/New_York")
 
@@ -372,3 +376,30 @@ def test_replay_harness_synthetic_ppi_and_promotion_scorecard(tmp_path):
     )
     assert blocked_sc["status"] == "BLOCKED"
     assert blocked_sc["all_gates_passed"] is False
+
+
+def test_security_path_traversal_guards(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="Invalid report_date"):
+        generate_eod_report(
+            report_date="../../evil",
+            journal_dir=tmp_path,
+            output_dir=tmp_path,
+            skip_alpaca_api=True,
+            persist=True,
+        )
+
+    dm = DriftMonitor(drift_dir=tmp_path / "drift")
+    with pytest.raises(ValueError, match="Invalid session_date"):
+        dm.save_daily_summary({"session_date": "../evil"}, session_date="../evil")
+
+    with pytest.raises(ValueError, match="null byte"):
+        save_promotion_scorecard({"status": "READY"}, scorecard_path=str(tmp_path / "bad\x00.json"))
+
+    outside_dir = tmp_path.anchor + "definitely_outside_allowed_root"
+    monkeypatch.setattr(sys, "argv", ["eod_report", "--date", "2026-12-15", "--output-dir", outside_dir, "--skip-alpaca"])
+    with pytest.raises(ValueError, match="outside project/temp root"):
+        eod_main()
+
+    monkeypatch.setattr(sys, "argv", ["replay_harness", "--output-json", outside_dir + "/out.json"])
+    with pytest.raises(ValueError, match="outside project/temp root"):
+        replay_main()

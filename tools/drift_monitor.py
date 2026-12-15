@@ -13,6 +13,7 @@ import datetime
 import json
 import logging
 import os
+import re
 import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -282,14 +283,31 @@ class DriftMonitor:
         session_date: Optional[str] = None,
     ) -> Path:
         """Atomically persist daily drift summary to `journal/drift_summaries/YYYY-MM-DD.json`."""
-        sess = str(session_date or summary.get("session_date") or datetime.datetime.now(datetime.timezone.utc).date().isoformat())
-        safe_name = "".join(ch for ch in sess if ch.isalnum() or ch in ("-", "_")) or "drift_summary"
-        self.drift_dir.mkdir(parents=True, exist_ok=True)
-        target = (self.drift_dir / f"{safe_name}.json").resolve()
-        root_resolved = self.drift_dir.resolve()
-        if not str(target).startswith(str(root_resolved) + os.sep):
-            raise ValueError(f"Invalid drift summary path: {target}")
-        tmp_path = target.with_name(f"{target.name}.tmp.{os.getpid()}.{threading.get_ident()}")
-        tmp_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp_path, target)
-        return target
+        sess = str(
+            session_date
+            or summary.get("session_date")
+            or datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+        ).strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", sess):
+            raise ValueError(f"Invalid session_date format: {sess!r}")
+
+        base_dir = os.path.normpath(os.path.abspath(str(self.drift_dir)))
+        if "\x00" in base_dir:
+            raise ValueError(f"Invalid drift directory: {base_dir!r}")
+        os.makedirs(base_dir, exist_ok=True)
+
+        target_name = f"{sess}.json"
+        target_path = os.path.normpath(os.path.abspath(os.path.join(base_dir, target_name)))
+        if not target_path.startswith(base_dir + os.sep):
+            raise ValueError(f"Unsafe drift summary path outside base directory: {target_path!r}")
+
+        tmp_path = os.path.normpath(
+            os.path.abspath(os.path.join(base_dir, f"{target_name}.tmp.{os.getpid()}.{threading.get_ident()}"))
+        )
+        if not tmp_path.startswith(base_dir + os.sep):
+            raise ValueError(f"Unsafe temp drift path outside base directory: {tmp_path!r}")
+
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(summary, indent=2) + "\n")
+        os.replace(tmp_path, target_path)
+        return Path(target_path)

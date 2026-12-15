@@ -18,6 +18,8 @@ import argparse
 import datetime
 import json
 import os
+import re
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
@@ -328,7 +330,9 @@ def generate_eod_report(
     persist: bool = True,
 ) -> Dict[str, Any]:
     """Generate structured JSON + Markdown institutional EOD audit report (task-45)."""
-    r_date = report_date or datetime.datetime.now(ET_TZ).date().isoformat()
+    r_date = str(report_date or datetime.datetime.now(ET_TZ).date().isoformat()).strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", r_date):
+        raise ValueError(f"Invalid report_date format: {r_date!r}")
     j_dir = Path(journal_dir) if journal_dir is not None else DEFAULT_JOURNAL_DIR
     out_dir = Path(output_dir) if output_dir is not None else DEFAULT_REPORTS_DIR
     cfg = desk_v2_config or load_desk_v2_config()
@@ -436,15 +440,36 @@ def generate_eod_report(
     report_payload["markdown"] = md_text
 
     if persist:
-        out_dir.mkdir(parents=True, exist_ok=True)
-        md_path = out_dir / f"eod_audit_{r_date}.md"
-        json_path = out_dir / f"eod_audit_{r_date}.json"
-        for target, body in ((md_path, md_text), (json_path, json.dumps(report_payload, indent=2, default=str) + "\n")):
-            tmp = target.with_name(f"{target.name}.tmp.{os.getpid()}.{threading.get_ident()}")
-            tmp.write_text(body, encoding="utf-8")
-            os.replace(tmp, target)
-        report_payload["markdown_path"] = str(md_path)
-        report_payload["json_path"] = str(json_path)
+        base_dir = os.path.normpath(os.path.abspath(str(out_dir)))
+        if "\x00" in base_dir:
+            raise ValueError(f"Invalid output directory: {base_dir!r}")
+        os.makedirs(base_dir, exist_ok=True)
+        md_name = f"eod_audit_{r_date}.md"
+        json_name = f"eod_audit_{r_date}.json"
+        md_target = os.path.normpath(os.path.abspath(os.path.join(base_dir, md_name)))
+        if not md_target.startswith(base_dir + os.sep):
+            raise ValueError(f"Unsafe output path outside base directory: {md_target!r}")
+        json_target = os.path.normpath(os.path.abspath(os.path.join(base_dir, json_name)))
+        if not json_target.startswith(base_dir + os.sep):
+            raise ValueError(f"Unsafe output path outside base directory: {json_target!r}")
+
+        md_tmp = os.path.normpath(os.path.abspath(os.path.join(base_dir, f"{md_name}.tmp.{os.getpid()}.{threading.get_ident()}")))
+        if not md_tmp.startswith(base_dir + os.sep):
+            raise ValueError(f"Unsafe temp path outside base directory: {md_tmp!r}")
+        with open(md_tmp, "w", encoding="utf-8") as fh:
+            fh.write(md_text)
+        os.replace(md_tmp, md_target)
+
+        json_body = json.dumps(report_payload, indent=2, default=str) + "\n"
+        json_tmp = os.path.normpath(os.path.abspath(os.path.join(base_dir, f"{json_name}.tmp.{os.getpid()}.{threading.get_ident()}")))
+        if not json_tmp.startswith(base_dir + os.sep):
+            raise ValueError(f"Unsafe temp path outside base directory: {json_tmp!r}")
+        with open(json_tmp, "w", encoding="utf-8") as fh:
+            fh.write(json_body)
+        os.replace(json_tmp, json_target)
+
+        report_payload["markdown_path"] = md_target
+        report_payload["json_path"] = json_target
 
     return report_payload
 
@@ -524,10 +549,42 @@ def main() -> None:
     parser.add_argument("--skip-alpaca", action="store_true", help="Skip live Alpaca broker query")
     args = parser.parse_args()
 
+    proj_root = os.path.normpath(os.path.abspath(str(PROJECT_ROOT)))
+    tmp_root = os.path.normpath(os.path.abspath(tempfile.gettempdir()))
+
+    safe_journal_dir: Optional[str] = None
+    if args.journal_dir:
+        raw_j = str(args.journal_dir)
+        if "\x00" in raw_j:
+            raise ValueError("Invalid null byte in --journal-dir")
+        norm_j = os.path.normpath(os.path.abspath(raw_j))
+        if norm_j == proj_root or norm_j.startswith(proj_root + os.sep):
+            safe_journal_dir = norm_j
+        elif norm_j == tmp_root or norm_j.startswith(tmp_root + os.sep):
+            safe_journal_dir = norm_j
+        else:
+            raise ValueError(f"Refusing --journal-dir outside project/temp root: {norm_j!r}")
+
+    safe_output_dir: Optional[str] = None
+    if args.output_dir:
+        raw_o = str(args.output_dir)
+        if "\x00" in raw_o:
+            raise ValueError("Invalid null byte in --output-dir")
+        norm_o = os.path.normpath(os.path.abspath(raw_o))
+        if norm_o == proj_root or norm_o.startswith(proj_root + os.sep):
+            safe_output_dir = norm_o
+        elif norm_o == tmp_root or norm_o.startswith(tmp_root + os.sep):
+            safe_output_dir = norm_o
+        else:
+            raise ValueError(f"Refusing --output-dir outside project/temp root: {norm_o!r}")
+
+    if args.date and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(args.date).strip()):
+        raise ValueError(f"Invalid --date format: {args.date!r}")
+
     res = generate_eod_report(
-        report_date=args.date,
-        journal_dir=args.journal_dir,
-        output_dir=args.output_dir,
+        report_date=str(args.date).strip() if args.date else None,
+        journal_dir=safe_journal_dir,
+        output_dir=safe_output_dir,
         skip_alpaca_api=bool(args.skip_alpaca),
         persist=True,
     )

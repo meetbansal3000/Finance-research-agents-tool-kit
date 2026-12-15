@@ -344,9 +344,32 @@ def save_promotion_scorecard(
 ) -> Path:
     """Atomically write the evaluated promotion scorecard to `journal/promotion_scorecard.json`."""
     j_dir = Path(journal_dir) if journal_dir is not None else DEFAULT_JOURNAL_DIR
-    target = Path(scorecard_path) if scorecard_path is not None else (j_dir / "promotion_scorecard.json")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(f"{target.name}.tmp.{os.getpid()}.{threading.get_ident()}")
-    tmp.write_text(json.dumps(scorecard, indent=2, default=str) + "\n", encoding="utf-8")
-    os.replace(tmp, target)
-    return target
+    base_dir = os.path.normpath(os.path.abspath(str(j_dir)))
+    if "\x00" in base_dir:
+        raise ValueError(f"Invalid journal directory: {base_dir!r}")
+
+    if scorecard_path is not None:
+        raw_target = str(scorecard_path)
+        if "\x00" in raw_target:
+            raise ValueError("Invalid null byte in scorecard_path")
+        target_path = os.path.normpath(os.path.abspath(raw_target))
+        target_base = os.path.normpath(os.path.abspath(os.path.dirname(target_path)))
+    else:
+        target_base = base_dir
+        target_path = os.path.normpath(os.path.abspath(os.path.join(target_base, "promotion_scorecard.json")))
+
+    if not target_path.startswith(target_base + os.sep):
+        raise ValueError(f"Unsafe scorecard path outside base directory: {target_path!r}")
+
+    os.makedirs(target_base, exist_ok=True)
+    target_name = os.path.basename(target_path)
+    tmp_path = os.path.normpath(
+        os.path.abspath(os.path.join(target_base, f"{target_name}.tmp.{os.getpid()}.{threading.get_ident()}"))
+    )
+    if not tmp_path.startswith(target_base + os.sep):
+        raise ValueError(f"Unsafe temp scorecard path outside base directory: {tmp_path!r}")
+
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(scorecard, indent=2, default=str) + "\n")
+    os.replace(tmp_path, target_path)
+    return Path(target_path)

@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import os
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -152,14 +153,20 @@ def _generate_synthetic_ppi_fixture(session_date: str = "2026-12-15") -> Dict[st
 
 def _load_csv_bar_steps(csv_dir: Path, session_date: str = "2026-12-15") -> Dict[str, Any]:
     """Load local 1-minute `<SYMBOL>.csv` bar files into replay steps."""
-    files = sorted(csv_dir.glob("*.csv"))
+    base_dir = os.path.normpath(os.path.abspath(str(csv_dir)))
+    if "\x00" in base_dir:
+        raise ValueError(f"Invalid CSV directory: {base_dir!r}")
+    files = sorted(Path(base_dir).glob("*.csv"))
     if not files:
-        raise FileNotFoundError(f"No CSV bar files found in {csv_dir}")
+        raise FileNotFoundError(f"No CSV bar files found in {base_dir}")
 
     frames: Dict[str, pd.DataFrame] = {}
     for fp in files:
+        resolved_fp = os.path.normpath(os.path.abspath(str(fp)))
+        if not resolved_fp.startswith(base_dir + os.sep):
+            raise ValueError(f"Unsafe CSV path outside base directory: {resolved_fp!r}")
         sym = fp.stem.strip().upper()
-        df = pd.read_csv(fp)
+        df = pd.read_csv(resolved_fp)
         if "timestamp" in df.columns:
             df.index = pd.to_datetime(df["timestamp"], utc=True, errors="coerce").tz_convert(ET_TZ)
         elif "Datetime" in df.columns:
@@ -357,15 +364,43 @@ def main() -> None:
     parser.add_argument("--output-json", default=None, help="Optional file path to save JSON summary")
     args = parser.parse_args()
 
+    proj_root = os.path.normpath(os.path.abspath(str(Path(__file__).resolve().parent.parent)))
+    tmp_root = os.path.normpath(os.path.abspath(tempfile.gettempdir()))
+
+    safe_csv_dir: Optional[str] = None
+    if args.csv_dir:
+        raw_csv = str(args.csv_dir)
+        if "\x00" in raw_csv:
+            raise ValueError("Invalid null byte in --csv-dir")
+        norm_csv = os.path.normpath(os.path.abspath(raw_csv))
+        if norm_csv == proj_root or norm_csv.startswith(proj_root + os.sep):
+            safe_csv_dir = norm_csv
+        elif norm_csv == tmp_root or norm_csv.startswith(tmp_root + os.sep):
+            safe_csv_dir = norm_csv
+        else:
+            raise ValueError(f"Refusing --csv-dir outside project/temp root: {norm_csv!r}")
+
     summary = run_replay(
         fixture=args.fixture,
-        csv_dir=args.csv_dir,
+        csv_dir=safe_csv_dir,
         initial_capital=float(args.capital),
     )
     rendered = json.dumps(summary, indent=2)
     print(rendered)
     if args.output_json:
-        Path(args.output_json).write_text(rendered + "\n", encoding="utf-8")
+        raw_out = str(args.output_json)
+        if "\x00" in raw_out:
+            raise ValueError("Invalid null byte in --output-json")
+        norm_out = os.path.normpath(os.path.abspath(raw_out))
+        if norm_out.startswith(proj_root + os.sep):
+            safe_out = norm_out
+        elif norm_out.startswith(tmp_root + os.sep):
+            safe_out = norm_out
+        else:
+            raise ValueError(f"Refusing --output-json outside project/temp root: {norm_out!r}")
+        os.makedirs(os.path.dirname(safe_out), exist_ok=True)
+        with open(safe_out, "w", encoding="utf-8") as fh:
+            fh.write(rendered + "\n")
 
 
 if __name__ == "__main__":
