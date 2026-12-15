@@ -309,7 +309,12 @@ def test_eod_report_dual_desk_recon_diff_exposure_and_cli(tmp_path):
         ],
         capture_output=True,
         text=True,
-        check=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert proc.returncode == 0, (
+        f"tools.eod_report CLI failed (rc={proc.returncode}):\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     )
     assert "EOD report written" in proc.stdout
 

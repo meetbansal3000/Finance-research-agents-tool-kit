@@ -364,18 +364,22 @@ def main() -> None:
     parser.add_argument("--output-json", default=None, help="Optional file path to save JSON summary")
     args = parser.parse_args()
 
-    proj_root = os.path.normpath(os.path.abspath(str(Path(__file__).resolve().parent.parent)))
-    tmp_root = os.path.normpath(os.path.abspath(tempfile.gettempdir()))
+    proj_root = os.path.normpath(os.path.realpath(str(Path(__file__).resolve().parent.parent)))
+    tmp_root = os.path.normpath(os.path.realpath(tempfile.gettempdir()))
+    runner_tmp_env = os.environ.get("RUNNER_TEMP") or ""
+    runner_tmp_root = os.path.normpath(os.path.realpath(runner_tmp_env)) if runner_tmp_env else ""
 
     safe_csv_dir: Optional[str] = None
     if args.csv_dir:
         raw_csv = str(args.csv_dir)
         if "\x00" in raw_csv:
             raise ValueError("Invalid null byte in --csv-dir")
-        norm_csv = os.path.normpath(os.path.abspath(raw_csv))
+        norm_csv = os.path.normpath(os.path.realpath(raw_csv))
         if norm_csv == proj_root or norm_csv.startswith(proj_root + os.sep):
             safe_csv_dir = norm_csv
         elif norm_csv == tmp_root or norm_csv.startswith(tmp_root + os.sep):
+            safe_csv_dir = norm_csv
+        elif runner_tmp_root and (norm_csv == runner_tmp_root or norm_csv.startswith(runner_tmp_root + os.sep)):
             safe_csv_dir = norm_csv
         else:
             raise ValueError(f"Refusing --csv-dir outside project/temp root: {norm_csv!r}")
@@ -391,10 +395,12 @@ def main() -> None:
         raw_out = str(args.output_json)
         if "\x00" in raw_out:
             raise ValueError("Invalid null byte in --output-json")
-        norm_out = os.path.normpath(os.path.abspath(raw_out))
+        norm_out = os.path.normpath(os.path.realpath(raw_out))
         if norm_out.startswith(proj_root + os.sep):
             safe_out = norm_out
         elif norm_out.startswith(tmp_root + os.sep):
+            safe_out = norm_out
+        elif runner_tmp_root and norm_out.startswith(runner_tmp_root + os.sep):
             safe_out = norm_out
         else:
             raise ValueError(f"Refusing --output-json outside project/temp root: {norm_out!r}")

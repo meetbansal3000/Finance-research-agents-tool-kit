@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
+import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from zoneinfo import ZoneInfo
@@ -403,3 +405,36 @@ def test_security_path_traversal_guards(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["replay_harness", "--output-json", outside_dir + "/out.json"])
     with pytest.raises(ValueError, match="outside project/temp root"):
         replay_main()
+
+
+def test_eod_cli_cp1252_and_runner_temp(tmp_path):
+    j_dir = tmp_path / "runner_j"
+    r_dir = tmp_path / "runner_r"
+    j_dir.mkdir(parents=True)
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "cp1252"
+    env["PYTHONUTF8"] = "0"
+    env["RUNNER_TEMP"] = str(tmp_path)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "tools.eod_report",
+            "--date",
+            "2026-12-15",
+            "--journal-dir",
+            str(j_dir),
+            "--output-dir",
+            str(r_dir),
+            "--skip-alpaca",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "EOD report written:" in proc.stdout
+    assert (r_dir / "eod_audit_2026-12-15.md").is_file()
+    assert (r_dir / "eod_audit_2026-12-15.json").is_file()
