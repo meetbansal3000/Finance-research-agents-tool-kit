@@ -1,0 +1,51 @@
+{
+  "schema_version": "2.0.0",
+  "trading_mode": "paper",
+  "live_trading_enabled": false,
+  "enable_tca_v2": true,
+  "enable_vol_targeted_sizing": true,
+  "enable_sector_beta_caps": true,
+  "enable_shadow_mode": true,
+  "risk_per_trade_nav_pct": 0.0035,
+  "max_single_position_pct": 0.08,
+  "max_sector_gross_pct": 0.25,
+  "max_net_beta_exposure": 0.35,
+  "min_short_price_usd": 10.0,
+  "max_vol_participation_pct": 0.02,
+  "atr_stop_multiplier": 1.5,
+  "min_stop_distance_pct": 0.005,
+  "intraday_drawdown_halt_pct": 0.02,
+  "daily_closed_trade_anomaly_cap": 25,
+  "post_exit_cooldown_minutes": 20,
+  "max_entries_per_symbol_per_day": 3,
+  "eod_entry_cutoff_et": "15:25",
+  "max_quote_age_seconds": 120.0,
+  "max_tick_jump_pct": 0.15,
+  "short_borrow_annual_rate_general": 0.03,
+  "short_borrow_annual_rate_htb": 0.12,
+  "ssr_drop_threshold_pct": -0.10,
+  "soak_target_trading_days": 20,
+  "min_trades_for_stats": 30,
+  "sleeves": {
+    "ChartEngine": {
+      "mode": "live",
+      "horizon": "swing",
+      "enabled": true
+    },
+    "day-trader-skill ORB": {
+      "mode": "live",
+      "horizon": "intraday",
+      "enabled": true
+    },
+    "Meridian Auto-Pilot": {
+      "mode": "live",
+      "horizon": "swing",
+      "enabled": true
+    },
+    "Manual": {
+      "mode": "live",
+      "horizon": "swing",
+      "enabled": true
+    }
+  }
+}

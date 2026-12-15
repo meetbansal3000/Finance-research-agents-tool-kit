@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "desk_v2_runtime.schema.json",
+  "title": "Desk V2 Institutional Risk Runtime Artifacts Schema",
+  "description": "Tracked reference schema for local runtime JSON files stored under journal/ (actual runtime files remain gitignored).",
+  "type": "object",
+  "properties": {
+    "paper_portfolio": {
+      "type": "object",
+      "required": [
+        "initial_cash",
+        "cash_balance",
+        "currency",
+        "positions",
+        "closed_trades",
+        "total_equity"
+      ],
+      "properties": {
+        "initial_cash": { "type": "number" },
+        "cash_balance": { "type": "number" },
+        "currency": { "type": "string" },
+        "currency_symbol": { "type": "string" },
+        "total_equity": { "type": "number" },
+        "total_invested": { "type": "number" },
+        "total_realized_pnl": { "type": "number" },
+        "total_unrealized_pnl": { "type": "number" },
+        "gross_exposure": { "type": "number" },
+        "net_exposure": { "type": "number" },
+        "leverage_ratio": { "type": "number" },
+        "positions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["position_id", "symbol", "side", "quantity", "entry_price"],
+            "properties": {
+              "position_id": { "type": "string" },
+              "trade_uuid": { "type": "string" },
+              "symbol": { "type": "string" },
+              "asset_class": { "type": "string" },
+              "signal_source": { "type": "string" },
+              "horizon": { "type": "string", "enum": ["intraday", "swing"] },
+              "side": { "type": "string", "enum": ["BUY", "SELL"] },
+              "quantity": { "type": "number" },
+              "entry_price": { "type": "number" },
+              "stop_loss_price": { "type": ["number", "null"] },
+              "take_profit_price": { "type": ["number", "null"] }
+            }
+          }
+        },
+        "closed_trades": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["position_id", "symbol", "side", "quantity", "entry_price", "exit_price", "realized_pnl"],
+            "properties": {
+              "position_id": { "type": "string" },
+              "trade_uuid": { "type": "string" },
+              "symbol": { "type": "string" },
+              "signal_source": { "type": "string" },
+              "horizon": { "type": "string", "enum": ["intraday", "swing"] },
+              "gross_realized_pnl": { "type": "number" },
+              "spread_cost": { "type": "number" },
+              "slippage_cost": { "type": "number" },
+              "borrow_cost": { "type": "number" },
+              "realized_pnl": { "type": "number" },
+              "net_pnl": { "type": "number" }
+            }
+          }
+        }
+      }
+    },
+    "drift_summary": {
+      "type": "object",
+      "properties": {
+        "session_date": { "type": "string" },
+        "paired_count": { "type": "integer" },
+        "mean_slippage_bps": { "type": "number" },
+        "mean_latency_seconds": { "type": "number" },
+        "total_pnl_divergence_usd": { "type": "number" }
+      }
+    }
+  }
+}

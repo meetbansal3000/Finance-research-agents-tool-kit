@@ -1,0 +1,166 @@
+"""
+tools/desk_config.py - Validated Desk V2 Institutional Risk Configuration Spine.
+
+Provides a Pydantic-validated configuration schema (`DeskV2Config`) loaded from
+`config/desk_v2_config.json` with safe defaults when the config file is absent
+and strict paper-by-default trading safety enforcement.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import threading
+from pathlib import Path
+from typing import Any, Dict, Literal, Optional, Union
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+logger = logging.getLogger(__name__)
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_DESK_V2_CONFIG_PATH = PROJECT_ROOT / "config" / "desk_v2_config.json"
+
+_TIME_HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+
+class SleeveConfig(BaseModel):
+    """Per-strategy sleeve execution mode and horizon configuration."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    mode: Literal["live", "shadow"] = "live"
+    horizon: Literal["intraday", "swing"] = "swing"
+    enabled: bool = True
+
+
+def _default_sleeves() -> Dict[str, SleeveConfig]:
+    return {
+        "ChartEngine": SleeveConfig(mode="live", horizon="swing", enabled=True),
+        "day-trader-skill ORB": SleeveConfig(mode="live", horizon="intraday", enabled=True),
+        "Meridian Auto-Pilot": SleeveConfig(mode="live", horizon="swing", enabled=True),
+        "Manual": SleeveConfig(mode="live", horizon="swing", enabled=True),
+    }
+
+
+class DeskV2Config(BaseModel):
+    """Validated Desk V2 institutional risk, execution, and sleeve configuration."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    schema_version: str = "2.0.0"
+    trading_mode: Literal["paper", "live"] = "paper"
+    live_trading_enabled: bool = False
+
+    # Core Desk V2 feature flags
+    enable_tca_v2: bool = True
+    enable_vol_targeted_sizing: bool = True
+    enable_sector_beta_caps: bool = True
+    enable_shadow_mode: bool = True
+
+    # Calibrated risk & microstructure defaults
+    risk_per_trade_nav_pct: float = Field(default=0.0035, gt=0.0, le=0.05)
+    max_single_position_pct: float = Field(default=0.08, gt=0.0, le=0.50)
+    max_sector_gross_pct: float = Field(default=0.25, gt=0.0, le=1.0)
+    max_net_beta_exposure: float = Field(default=0.35, gt=0.0, le=2.0)
+    min_short_price_usd: float = Field(default=10.0, ge=0.0, le=500.0)
+    max_vol_participation_pct: float = Field(default=0.02, gt=0.0, le=0.50)
+
+    # Sizing, circuit-breaker, and EOD safety parameters
+    atr_stop_multiplier: float = Field(default=1.5, gt=0.1, le=10.0)
+    min_stop_distance_pct: float = Field(default=0.005, gt=0.0, le=0.25)
+    intraday_drawdown_halt_pct: float = Field(default=0.02, gt=0.0, le=0.25)
+    daily_closed_trade_anomaly_cap: int = Field(default=25, ge=1, le=500)
+    post_exit_cooldown_minutes: int = Field(default=20, ge=0, le=1440)
+    max_entries_per_symbol_per_day: int = Field(default=3, ge=1, le=50)
+    eod_entry_cutoff_et: str = "15:25"
+
+    # Quote sanity & microstructure carry defaults
+    max_quote_age_seconds: float = Field(default=120.0, gt=0.0, le=86400.0)
+    max_tick_jump_pct: float = Field(default=0.15, gt=0.0, le=1.0)
+    short_borrow_annual_rate_general: float = Field(default=0.03, ge=0.0, le=2.0)
+    short_borrow_annual_rate_htb: float = Field(default=0.12, ge=0.0, le=5.0)
+    ssr_drop_threshold_pct: float = Field(default=-0.10, lt=0.0, ge=-0.95)
+
+    # Promotion scorecard & statistical gating
+    soak_target_trading_days: int = Field(default=20, ge=1, le=252)
+    min_trades_for_stats: int = Field(default=30, ge=5, le=500)
+
+    sleeves: Dict[str, SleeveConfig] = Field(default_factory=_default_sleeves)
+
+    @field_validator("eod_entry_cutoff_et")
+    @classmethod
+    def _validate_cutoff_hhmm(cls, v: str) -> str:
+        clean = str(v or "").strip()
+        if not _TIME_HHMM_RE.match(clean):
+            raise ValueError(f"eod_entry_cutoff_et must be HH:MM (24h), got {v!r}")
+        return clean
+
+    @field_validator("trading_mode", mode="before")
+    @classmethod
+    def _normalize_trading_mode(cls, v: Any) -> str:
+        return str(v or "paper").strip().lower()
+
+    def is_sleeve_shadow(self, signal_source: str) -> bool:
+        """Return True if shadow mode is globally enabled and the sleeve is set to shadow."""
+        if not self.enable_shadow_mode:
+            return False
+        sleeve = self.sleeves.get(signal_source)
+        return bool(sleeve and sleeve.mode == "shadow")
+
+
+def validate_desk_v2_config(raw: Optional[Dict[str, Any]]) -> DeskV2Config:
+    """Validate a raw dictionary into a `DeskV2Config`, preserving paper-safe defaults."""
+    if not raw:
+        return DeskV2Config()
+    if not isinstance(raw, dict):
+        raise ValueError("Desk V2 config payload must be a JSON object.")
+    merged = dict(raw)
+    if merged.get("trading_mode", "paper") != "paper":
+        # Live trading requires explicit dual environment opt-in elsewhere; config stays paper-safe
+        merged["trading_mode"] = "paper"
+        merged["live_trading_enabled"] = False
+    return DeskV2Config.model_validate(merged)
+
+
+def load_desk_v2_config(
+    config_path: Optional[Union[str, Path]] = None,
+    *,
+    strict: bool = False,
+) -> DeskV2Config:
+    """
+    Load and validate `config/desk_v2_config.json`.
+    When `strict=False` (default), missing or malformed config files fall back cleanly
+    to validated defaults so fresh clones and cloud boots never crash.
+    """
+    target = Path(config_path) if config_path is not None else DEFAULT_DESK_V2_CONFIG_PATH
+    if not target.is_file():
+        if strict:
+            raise FileNotFoundError(f"Desk V2 config file not found: {target}")
+        return DeskV2Config()
+
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        return validate_desk_v2_config(raw)
+    except Exception as exc:
+        if strict:
+            raise
+        logger.warning("Failed to load Desk V2 config from %s (%s); using validated defaults.", target, exc)
+        return DeskV2Config()
+
+
+def save_desk_v2_config(
+    config: Union[DeskV2Config, Dict[str, Any]],
+    config_path: Optional[Union[str, Path]] = None,
+) -> Path:
+    """Validate and atomically write Desk V2 configuration to JSON."""
+    cfg = config if isinstance(config, DeskV2Config) else validate_desk_v2_config(config)
+    target = Path(config_path) if config_path is not None else DEFAULT_DESK_V2_CONFIG_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(f"{target.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    payload = cfg.model_dump(mode="json")
+    tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_path, target)
+    return target

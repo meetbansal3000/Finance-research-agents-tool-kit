@@ -2,12 +2,19 @@
 __pycache__/
 *.pyc
 .env
+.env.*
+!.env.example
 .streamlit/secrets.toml
 *.secrets.toml
 .pytest_cache/
 .ruff_cache/
 *.log
 logs-*.txt
+*.pid
+*.tmp*
+*.lock
+*.key
+*.pem
 library/chroma_db/
 library/cache/
 library/filings/
@@ -30,6 +37,8 @@ alerts/KILL_SWITCH
 alerts/dispatched_webhooks.jsonl
 alerts/alerts_log.jsonl
 alerts/alerts_state.json
+alerts/risk_alerts.jsonl*
+alerts/risk_sentry_state.json
 audit_system_results.json
 agents_and_skills_catalog.xlsx
 phase*_review/
@@ -46,7 +55,9 @@ journal/ai_committee_cache.json
 journal/auto_pilot_state.json
 
 # Private local-only portfolio & investment data (never commit or push)
-journal/
+journal/*
+!journal/schemas/
+!journal/schemas/*.json
 watchlist.txt
 .antigravity_data/
 
