@@ -22,7 +22,49 @@ from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, Any, Iterator, List, Optional, Tuple, Union
 import yfinance as yf
-from filelock import FileLock
+try:
+    from filelock import FileLock
+except ImportError:  # pragma: no cover - stdlib fallback for minimal environments
+    class FileLock:  # type: ignore[no-redef]
+        """Minimal cross-platform advisory file lock fallback when `filelock` is absent."""
+
+        def __init__(self, lock_file: Union[str, os.PathLike[str]], timeout: float = 10.0) -> None:
+            self.lock_file = str(lock_file)
+            self.timeout = float(timeout)
+            self._fh: Any = None
+
+        def __enter__(self) -> "FileLock":
+            os.makedirs(os.path.dirname(os.path.abspath(self.lock_file)), exist_ok=True)
+            self._fh = open(self.lock_file, "a+", encoding="utf-8")
+            deadline = time.monotonic() + max(0.1, self.timeout)
+            while True:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        self._fh.seek(0)
+                        msvcrt.locking(self._fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return self
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out acquiring lock {self.lock_file}")
+                    time.sleep(0.02)
+
+        def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+            if self._fh is not None:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        self._fh.seek(0)
+                        msvcrt.locking(self._fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+                finally:
+                    self._fh.close()
+                    self._fh = None
 from tools.ledger import ProvenanceLedger
 from tools.broker_client import ExecutionCostModel, MultiExchangeRouter
 from tools.desk_config import load_desk_v2_config

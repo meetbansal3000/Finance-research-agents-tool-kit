@@ -66,16 +66,20 @@ class DeskV2Config(BaseModel):
     max_sector_gross_pct: float = Field(default=0.25, gt=0.0, le=1.0)
     max_net_beta_exposure: float = Field(default=0.35, gt=0.0, le=2.0)
     min_short_price_usd: float = Field(default=10.0, ge=0.0, le=500.0)
+    min_short_avg_volume: float = Field(default=500_000.0, ge=0.0, le=100_000_000.0)
     max_vol_participation_pct: float = Field(default=0.02, gt=0.0, le=0.50)
 
     # Sizing, circuit-breaker, and EOD safety parameters
     atr_stop_multiplier: float = Field(default=1.5, gt=0.1, le=10.0)
     min_stop_distance_pct: float = Field(default=0.005, gt=0.0, le=0.25)
     intraday_drawdown_halt_pct: float = Field(default=0.02, gt=0.0, le=0.25)
-    daily_closed_trade_anomaly_cap: int = Field(default=25, ge=1, le=500)
+    daily_closed_trade_anomaly_cap: int = Field(default=40, ge=1, le=500)
     post_exit_cooldown_minutes: int = Field(default=20, ge=0, le=1440)
     max_entries_per_symbol_per_day: int = Field(default=3, ge=1, le=50)
     eod_entry_cutoff_et: str = "15:25"
+    enable_macro_regime_gate: bool = True
+    macro_regime_action: Literal["block", "scale"] = "scale"
+    macro_regime_scale_factor: float = Field(default=0.5, gt=0.0, le=1.0)
 
     # Quote sanity & microstructure carry defaults
     max_quote_age_seconds: float = Field(default=120.0, gt=0.0, le=86400.0)

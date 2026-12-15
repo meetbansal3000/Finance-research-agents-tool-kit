@@ -15,12 +15,17 @@ from __future__ import annotations
 
 import datetime
 import json
+import logging
 import os
+import re
 import threading
 import time
 from dataclasses import asdict, dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
+
+logger = logging.getLogger(__name__)
+_BARE_POS_KEY_RE = re.compile(r"^POS_\d+$")
 
 import numpy as np
 import pandas as pd
@@ -31,8 +36,17 @@ from tools.alpaca_stream import get_alpaca_stream
 from tools.broker_client import AlpacaBrokerClient
 from tools.calc.walk_forward_backtest import AlgoOpportunityScanner
 from tools.day_trader_skill import DayTraderSkillBridge
+from tools.desk_config import DEFAULT_DESK_V2_CONFIG_PATH, DeskV2Config, load_desk_v2_config
 from tools.gs_quant_bridge import GsQuantBridge
 from tools.paper_trading import PORTFOLIO_FILE, PaperTradingEngine, get_paper_trading_engine
+from tools.risk_budget import (
+    DEFAULT_BLOCKED_TRADES_LOG_PATH,
+    RiskBudgetEngine,
+    compute_atr_exit_bands,
+    evaluate_daily_circuit_breakers,
+    is_eod_entry_cutoff_active,
+    record_blocked_trade,
+)
 
 PROJECT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DEFAULT_CONFIG_PATH = os.path.join(PROJECT_DIR, "journal", "auto_pilot_config.json")
@@ -578,7 +592,7 @@ class AutoPilotConfig:
     enable_vol_adjusted_limits: bool = True
     target_annual_vol_pct: float = 25.0
     max_leverage_ratio: float = 1.0
-    max_new_entries_per_cycle: int = 1
+    max_new_entries_per_cycle: int = 2
     max_open_positions: int = 24
     derivatives_budget_pct: float = 0.05
     options_min_dte: int = 7
@@ -589,10 +603,12 @@ class AutoPilotConfig:
     intraday_trailing_drawdown_pct: float = 1.5
     futures_stop_loss_pct: float = 25.0
     futures_take_profit_pct: float = 60.0
+    cash_reserve_pct: float = 0.10
     cash_reserve_usd: float = 50_000.0
     min_deploy_buffer_usd: float = 25_000.0
     min_order_usd: float = 10_000.0
-    max_deploy_equity_pct: float = 0.15
+    max_single_position_pct: float = 0.08
+    max_deploy_equity_pct: float = 0.08
     chart_interval: str = "15m"
     chart_period: str = "5d"
 
@@ -895,6 +911,68 @@ def save_auto_pilot_config(cfg: AutoPilotConfig, config_path: str = DEFAULT_CONF
     _atomic_write_json(config_path, cfg.to_dict())
 
 
+def get_position_hwm_key(pos: Dict[str, Any]) -> str:
+    """Return canonical high-water mark key (`trade_uuid`, else `pid:opened_at`, else `pid`)."""
+    trade_uuid = str(pos.get("trade_uuid") or "").strip()
+    if trade_uuid:
+        return trade_uuid
+    pid = str(pos.get("position_id") or "").strip()
+    opened_at = str(pos.get("opened_at") or pos.get("entry_timestamp") or "").strip()
+    if pid and opened_at:
+        return f"{pid}:{opened_at}"
+    return pid
+
+
+def migrate_auto_pilot_state(
+    state: Optional[Dict[str, Any]],
+    open_positions: Optional[Sequence[Dict[str, Any]]] = None,
+    *,
+    prune_bare_pos_keys: bool = True,
+) -> Dict[str, Any]:
+    """
+    Normalize Auto-Pilot runtime state and prune stale bare `POS_xxxx` high-water marks
+    on startup or cycle refresh so closed/reused IDs cannot corrupt trailing profit locks.
+    """
+    cleaned = dict(state or {})
+    hwm_in = dict(cleaned.get("high_water_marks") or {})
+    hwm_out: Dict[str, Any] = {}
+
+    if open_positions is not None:
+        active_by_key: Dict[str, Dict[str, Any]] = {}
+        for pos in open_positions:
+            key = get_position_hwm_key(pos)
+            if key:
+                active_by_key[key] = pos
+        for key, pos in active_by_key.items():
+            pid = str(pos.get("position_id") or "").strip()
+            opened_at = str(pos.get("opened_at") or pos.get("entry_timestamp") or "").strip()
+            pid_ts_key = f"{pid}:{opened_at}" if (pid and opened_at) else ""
+            if key in hwm_in:
+                hwm_out[key] = hwm_in[key]
+            elif pid_ts_key and pid_ts_key in hwm_in:
+                hwm_out[key] = hwm_in[pid_ts_key]
+            elif pid and pid in hwm_in and not prune_bare_pos_keys:
+                hwm_out[key] = hwm_in[pid]
+        # Keep non-bare active keys cleanly; drop stale bare `POS_xxxx` entries
+        for k, v in hwm_in.items():
+            if k in active_by_key and k not in hwm_out:
+                hwm_out[k] = v
+    else:
+        for k, v in hwm_in.items():
+            if prune_bare_pos_keys and _BARE_POS_KEY_RE.match(str(k or "").strip()):
+                continue
+            hwm_out[k] = v
+
+    cleaned["high_water_marks"] = hwm_out
+    cleaned.setdefault("mc_stats_cache", {})
+    cleaned.setdefault("daily_circuit_breakers", {})
+    cleaned.setdefault("symbol_exit_timestamps", {})
+    cleaned.setdefault("symbol_daily_entries", {})
+    cleaned.setdefault("last_cycle_ts", 0.0)
+    cleaned.setdefault("last_summary", None)
+    return cleaned
+
+
 def load_auto_pilot_state(state_path: str = DEFAULT_STATE_PATH) -> Dict[str, Any]:
     if os.path.isfile(state_path):
         try:
@@ -903,10 +981,21 @@ def load_auto_pilot_state(state_path: str = DEFAULT_STATE_PATH) -> Dict[str, Any
                 if isinstance(data, dict):
                     data.setdefault("high_water_marks", {})
                     data.setdefault("mc_stats_cache", {})
+                    data.setdefault("daily_circuit_breakers", {})
+                    data.setdefault("symbol_exit_timestamps", {})
+                    data.setdefault("symbol_daily_entries", {})
                     return data
         except Exception:
             pass
-    return {"high_water_marks": {}, "mc_stats_cache": {}, "last_cycle_ts": 0.0, "last_summary": None}
+    return {
+        "high_water_marks": {},
+        "mc_stats_cache": {},
+        "daily_circuit_breakers": {},
+        "symbol_exit_timestamps": {},
+        "symbol_daily_entries": {},
+        "last_cycle_ts": 0.0,
+        "last_summary": None,
+    }
 
 
 def save_auto_pilot_state(state: Dict[str, Any], state_path: str = DEFAULT_STATE_PATH) -> None:
@@ -1327,9 +1416,16 @@ def evaluate_position_risk_and_chart(
     pnl_usd = float(pos.get("unrealized_pnl", 0.0) or 0.0)
     pnl_pct = float(pos.get("unrealized_pnl_pct", 0.0) or 0.0)
 
-    prev_peak = float(high_water_marks.get(pid, pnl_pct))
+    hwm_key = get_position_hwm_key(pos)
+    prev_peak = float(
+        high_water_marks.get(
+            hwm_key,
+            high_water_marks.get(pid, pnl_pct),
+        )
+    )
     peak_pnl_pct = round(max(prev_peak, pnl_pct), 2)
-    high_water_marks[pid] = peak_pnl_pct
+    if hwm_key:
+        high_water_marks[hwm_key] = peak_pnl_pct
 
     should_close = False
     trigger_type = "HOLD"
@@ -1367,7 +1463,7 @@ def evaluate_position_risk_and_chart(
             should_close = True
             trigger_type = "THETA_CLIFF"
             reason = f"Theta Cliff Roll/Exit ({dte_rem} DTE <= {cfg.options_dte_exit})"
-        elif cfg.enable_trailing_stop and peak_pnl_pct >= 25.0 and pnl_pct <= trailing_floor_pct:
+        elif cfg.enable_trailing_stop and pnl_pct > 1.0 and peak_pnl_pct >= 25.0 and pnl_pct <= trailing_floor_pct:
             should_close = True
             trigger_type = "TRAILING_LOCK"
             reason = f"Option Trailing Profit Lock (Peak +{peak_pnl_pct:.1f}% -> {pnl_pct:.1f}%)"
@@ -1390,7 +1486,7 @@ def evaluate_position_risk_and_chart(
             should_close = True
             trigger_type = "TAKE_PROFIT"
             reason = f"Futures Profit-Taking Target Hit (+{pnl_pct:.1f}% >= +{target_level_pct:.0f}%)"
-        elif cfg.enable_trailing_stop and peak_pnl_pct >= fut_trail_act and pnl_pct <= trailing_floor_pct:
+        elif cfg.enable_trailing_stop and pnl_pct > 1.0 and peak_pnl_pct >= fut_trail_act and pnl_pct <= trailing_floor_pct:
             should_close = True
             trigger_type = "TRAILING_LOCK"
             reason = f"Futures Trailing Profit Lock (Peak +{peak_pnl_pct:.1f}% -> {pnl_pct:.1f}%)"
@@ -1400,10 +1496,23 @@ def evaluate_position_risk_and_chart(
             getattr(cfg, "enable_day_trading_mode", False)
             and any(tag in strat_str for tag in ("day-trade", "intraday", "orb", "leveraged", "scalp"))
         )
-        eff_sl_pct = float(getattr(cfg, "intraday_stop_loss_pct", 4.0)) if is_intraday_pos else float(cfg.equity_stop_loss_pct)
-        eff_tp_pct = float(getattr(cfg, "intraday_take_profit_pct", 10.0)) if is_intraday_pos else float(cfg.equity_take_profit_pct)
-        eff_t_act = float(getattr(cfg, "intraday_trailing_activation_pct", 4.0)) if is_intraday_pos else float(cfg.trailing_activation_pct)
-        eff_t_dd = float(getattr(cfg, "intraday_trailing_drawdown_pct", 1.5)) if is_intraday_pos else float(cfg.trailing_drawdown_pct)
+        atr_bands = pos.get("atr_exit_bands") if isinstance(pos.get("atr_exit_bands"), dict) else {}
+        eff_sl_pct = float(
+            atr_bands.get("stop_loss_pct")
+            or (getattr(cfg, "intraday_stop_loss_pct", 4.0) if is_intraday_pos else cfg.equity_stop_loss_pct)
+        )
+        eff_tp_pct = float(
+            atr_bands.get("take_profit_pct")
+            or (getattr(cfg, "intraday_take_profit_pct", 10.0) if is_intraday_pos else cfg.equity_take_profit_pct)
+        )
+        eff_t_act = float(
+            atr_bands.get("trailing_activation_pct")
+            or (getattr(cfg, "intraday_trailing_activation_pct", 4.0) if is_intraday_pos else cfg.trailing_activation_pct)
+        )
+        eff_t_dd = float(
+            atr_bands.get("trailing_drawdown_pct")
+            or (getattr(cfg, "intraday_trailing_drawdown_pct", 1.5) if is_intraday_pos else cfg.trailing_drawdown_pct)
+        )
 
         stop_level_pct = -abs(eff_sl_pct)
         target_level_pct = abs(eff_tp_pct)
@@ -1427,7 +1536,7 @@ def evaluate_position_risk_and_chart(
             should_close = True
             trigger_type = "TAKE_PROFIT"
             reason = f"Equity Profit-Taking Target Hit (+{pnl_pct:.1f}% >= +{target_level_pct:.0f}%)"
-        elif cfg.enable_trailing_stop and peak_pnl_pct >= eff_t_act and pnl_pct <= trailing_floor_pct:
+        elif cfg.enable_trailing_stop and pnl_pct > 1.0 and peak_pnl_pct >= eff_t_act and pnl_pct <= trailing_floor_pct:
             should_close = True
             trigger_type = "TRAILING_LOCK"
             reason = f"Trailing Profit Lock (Peak +{peak_pnl_pct:.1f}% -> {pnl_pct:.1f}%)"
@@ -1509,6 +1618,10 @@ class AutoPortfolioManager:
         state_path: str = DEFAULT_STATE_PATH,
         log_path: str = DEFAULT_LOG_PATH,
         ai_cache_path: Optional[str] = None,
+        desk_v2_config: Optional[DeskV2Config] = None,
+        desk_v2_config_path: Optional[str] = None,
+        blocked_trades_log_path: Optional[str] = None,
+        alert_dispatcher: Any = None,
     ):
         self.engine = engine or get_paper_trading_engine()
         self.config_path = config_path
@@ -1526,6 +1639,37 @@ class AutoPortfolioManager:
             DEFAULT_DYNAMIC_WATCHLIST_PATH
             if state_path == DEFAULT_STATE_PATH
             else os.path.join(os.path.dirname(state_path), "dynamic_watchlist.json")
+        )
+        self._desk_v2_config_override = desk_v2_config
+        self.desk_v2_config_path = desk_v2_config_path or str(DEFAULT_DESK_V2_CONFIG_PATH)
+        self.blocked_trades_log_path = blocked_trades_log_path or (
+            str(DEFAULT_BLOCKED_TRADES_LOG_PATH)
+            if state_path == DEFAULT_STATE_PATH
+            else os.path.join(os.path.dirname(state_path), "blocked_trades.jsonl")
+        )
+        self.alert_dispatcher = alert_dispatcher
+        self._last_macro_signals: Dict[str, Dict[str, Any]] = {}
+
+        # Migrate auto-pilot state if already persisted on disk (prune stale bare POS_xxxx keys)
+        if os.path.isfile(self.state_path):
+            try:
+                cur_pf = self.engine.load_portfolio()
+                st_cur = load_auto_pilot_state(self.state_path)
+                migrated = migrate_auto_pilot_state(st_cur, open_positions=cur_pf.get("positions", []))
+                if migrated.get("high_water_marks") != st_cur.get("high_water_marks"):
+                    save_auto_pilot_state(migrated, self.state_path)
+            except Exception as exc:
+                logger.debug("AutoPilot state migration skipped on init: %s", exc)
+
+    def get_desk_v2_config(self) -> DeskV2Config:
+        if self._desk_v2_config_override is not None:
+            return self._desk_v2_config_override
+        return load_desk_v2_config(self.desk_v2_config_path)
+
+    def get_risk_budget_engine(self) -> RiskBudgetEngine:
+        return RiskBudgetEngine(
+            config=self.get_desk_v2_config(),
+            blocked_trades_log_path=self.blocked_trades_log_path,
         )
 
     def get_active_candidate_universe(self, cfg: Optional[AutoPilotConfig] = None) -> Tuple[List[str], List[str], Dict[str, Any]]:
@@ -1717,7 +1861,10 @@ class AutoPortfolioManager:
         cfg = cfg or self.get_config()
         state = portfolio_state or self.engine.load_portfolio()
         positions = list(state.get("positions", []))
-        ap_state = load_auto_pilot_state(self.state_path)
+        ap_state = migrate_auto_pilot_state(
+            load_auto_pilot_state(self.state_path),
+            open_positions=positions,
+        )
         hwm = dict(ap_state.get("high_water_marks", {}))
 
         unique_syms = sorted({str(p.get("symbol") or "").strip().upper() for p in positions if p.get("symbol")})
@@ -1824,6 +1971,15 @@ class AutoPortfolioManager:
             if not spy_df.empty and "Close" in spy_df.columns
             else None
         )
+        macro_sigs: Dict[str, Dict[str, Any]] = {}
+        for idx_sym in ("SPY", "QQQ", "IWM"):
+            idx_df = ohlcv_daily_map.get(idx_sym)
+            if isinstance(idx_df, pd.DataFrame) and len(idx_df) >= 20:
+                idx_sig = summarize_chart_signal(compute_technical_indicators(idx_df), idx_sym)
+                macro_sigs[idx_sym] = idx_sig
+                with _CACHE_LOCK:
+                    _LAST_SIGNAL_CACHE[idx_sym] = idx_sig
+        self._last_macro_signals = macro_sigs
 
         news_signals_map: Dict[str, Dict[str, Any]] = {}
         if is_live_scan and getattr(cfg, "enable_news_due_diligence", True):
@@ -1882,6 +2038,8 @@ class AutoPortfolioManager:
                 avg_volume=avg_vol,
                 trend=sig["trend"],
             )
+            cal["atr14"] = float(sig.get("atr14", 0.0) or 0.0)
+            cal["gs_beta"] = gs_metrics.get("beta_vs_benchmark")
             mc_stats_update[sym] = cal
             mc_specs.append({"symbol": sym, **cal})
 
@@ -2023,6 +2181,8 @@ class AutoPortfolioManager:
                 "already_open": False,
                 "spot_price": c["spot_price"],
                 "avg_volume": float(c.get("avg_volume") or 1_000_000.0),
+                "atr14": float(c.get("atr14") or 0.0),
+                "gs_beta": c.get("gs_beta"),
                 "committee_verdict": "APPROVED" if m["mc_verdict"] in ("MC_STRONG_BUY", "MC_BUY", "MC_STRONG_SHORT", "MC_SELL_SHORT") else "REJECTED",
                 "pop_cf_pct": m["mc_prob_profit_pct"],
                 "expected_pnl_usd": m["mc_expected_pnl_usd"],
@@ -2078,6 +2238,11 @@ class AutoPortfolioManager:
         quotes_override: Optional[Dict[str, float]] = None,
         ai_committee: Optional[Dict[str, Any]] = None,
         precomputed_audits: Optional[List[Tuple[Dict[str, Any], Dict[str, Any]]]] = None,
+        ap_state: Optional[Dict[str, Any]] = None,
+        circuit_breaker_state: Optional[Dict[str, Any]] = None,
+        now_et: Optional[datetime.datetime] = None,
+        regime_override: Optional[Dict[str, Any]] = None,
+        macro_signals: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
         """Evaluate MC + Committee rules and execute top market entry if deployable cash/margin permits."""
         acts, pf_state = self._execute_mc_auto_deploy_batch(
@@ -2091,6 +2256,11 @@ class AutoPortfolioManager:
             ai_committee=ai_committee,
             precomputed_audits=precomputed_audits,
             max_entries=1,
+            ap_state=ap_state,
+            circuit_breaker_state=circuit_breaker_state,
+            now_et=now_et,
+            regime_override=regime_override,
+            macro_signals=macro_signals,
         )
         return (acts[0] if acts else None), pf_state
 
@@ -2106,10 +2276,54 @@ class AutoPortfolioManager:
         ai_committee: Optional[Dict[str, Any]] = None,
         precomputed_audits: Optional[List[Tuple[Dict[str, Any], Dict[str, Any]]]] = None,
         max_entries: Optional[int] = None,
+        ap_state: Optional[Dict[str, Any]] = None,
+        circuit_breaker_state: Optional[Dict[str, Any]] = None,
+        now_et: Optional[datetime.datetime] = None,
+        regime_override: Optional[Dict[str, Any]] = None,
+        macro_signals: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """Execute up to max_entries eligible equity/leveraged-ETF setups using cash or margin buying power."""
         if not (allow_exec and cfg.auto_deploy_cash):
             return [], pf_state
+
+        eff_now_et = (now_et or datetime.datetime.now(ZoneInfo("America/New_York"))).astimezone(ZoneInfo("America/New_York"))
+        desk_cfg = self.get_desk_v2_config()
+        risk_engine = self.get_risk_budget_engine()
+
+        # Hard EOD entry cutoff (15:25 ET) and intraday circuit-breaker halt block all new entries
+        eod_blocked, eod_reason = is_eod_entry_cutoff_active(
+            now_et=eff_now_et,
+            cutoff_hhmm=desk_cfg.eod_entry_cutoff_et,
+            allow_after_hours=eff_after_hours,
+        )
+        if eod_blocked:
+            record_blocked_trade(
+                {
+                    "symbol": "PORTFOLIO",
+                    "side": "ENTRY",
+                    "signal_source": "Meridian Auto-Pilot",
+                    "rule": "EOD_ENTRY_CUTOFF",
+                    "rejection_reason": eod_reason,
+                    "action": "BLOCKED",
+                },
+                log_path=self.blocked_trades_log_path,
+            )
+            return [{"action": "EOD_ENTRY_CUTOFF_BLOCK", "symbol": "PORTFOLIO", "qty": 0, "ok": False, "msg": eod_reason}], pf_state
+
+        if circuit_breaker_state and circuit_breaker_state.get("tripped"):
+            halt_msg = "; ".join(circuit_breaker_state.get("triggers") or ["Intraday circuit breaker active."])
+            record_blocked_trade(
+                {
+                    "symbol": "PORTFOLIO",
+                    "side": "ENTRY",
+                    "signal_source": "Meridian Auto-Pilot",
+                    "rule": "INTRADAY_CIRCUIT_BREAKER",
+                    "rejection_reason": halt_msg,
+                    "action": "BLOCKED",
+                },
+                log_path=self.blocked_trades_log_path,
+            )
+            return [{"action": "CIRCUIT_BREAKER_HALT", "symbol": "PORTFOLIO", "qty": 0, "ok": False, "msg": halt_msg}], pf_state
 
         if precomputed_audits is not None:
             eligible_pairs = precomputed_audits
@@ -2124,14 +2338,27 @@ class AutoPortfolioManager:
         if not eligible_pairs:
             return [], pf_state
 
-        entry_cap = max(1, int(max_entries if max_entries is not None else getattr(cfg, "max_new_entries_per_cycle", 1)))
+        entry_cap = max(1, int(max_entries if max_entries is not None else getattr(cfg, "max_new_entries_per_cycle", 2)))
         max_pos = int(getattr(cfg, "max_open_positions", 24))
         allow_margin = float(getattr(cfg, "max_leverage_ratio", 1.0) or 1.0) > 1.0
         is_day_trade = bool(getattr(cfg, "enable_day_trading_mode", False))
+        eff_macro = macro_signals if macro_signals is not None else self._last_macro_signals
+        eff_regime_override = regime_override
+        if (
+            eff_regime_override is None
+            and bool(getattr(cfg, "enable_leveraged_etfs", False))
+            and float(getattr(cfg, "max_leverage_ratio", 1.0) or 1.0) >= 2.0
+        ):
+            eff_regime_override = {"approved": True, "reason": "Explicit leveraged-ETF margin configuration"}
+
+        today_str = eff_now_et.date().isoformat()
+        daily_entries_root = (ap_state or {}).setdefault("symbol_daily_entries", {})
+        today_entries_map = daily_entries_root.setdefault(today_str, {})
         actions_out: List[Dict[str, Any]] = []
+        opened_count = 0
 
         for pick, pick_audit in eligible_pairs:
-            if len(actions_out) >= entry_cap:
+            if opened_count >= entry_cap:
                 break
             if len(pf_state.get("positions", [])) >= max_pos:
                 break
@@ -2140,39 +2367,106 @@ class AutoPortfolioManager:
             reserved = float(pf_state.get("reserved_cash", 0.0) or 0.0)
             default_bp = max(0.0, cash - reserved)
             buying_power = float(pf_state.get("buying_power", default_bp) or 0.0)
-            if buying_power <= (cfg.cash_reserve_usd + cfg.min_deploy_buffer_usd):
-                break
-
             total_eq = float(pf_state.get("total_equity", 1_000_000.0) or 1_000_000.0)
-            limit_info = compute_ticker_risk_adjusted_limit(pick, cfg)
-            ticker_eq_cap_pct = float(limit_info["equity_limit_pct"])
-            max_deploy_budget = min(buying_power - cfg.cash_reserve_usd, total_eq * ticker_eq_cap_pct)
-            if max_deploy_budget < cfg.min_order_usd:
+            eff_cash_reserve = max(
+                float(cfg.cash_reserve_usd),
+                total_eq * float(getattr(cfg, "cash_reserve_pct", 0.10) or 0.10),
+            )
+            avail_bp_after_reserve = buying_power - eff_cash_reserve
+            if buying_power <= (eff_cash_reserve + cfg.min_deploy_buffer_usd):
                 break
 
             px = float(pick.get("spot_price") or 0.0)
             if px <= 0:
                 continue
 
-            # Half-Kelly / MC-Kelly sizing clamped cleanly between min_order_usd and per-ticker risk-adjusted cap
-            kelly_frac = max(0.02, min(ticker_eq_cap_pct, float(pick.get("mc_kelly_pct", pick.get("half_kelly_pct", 10.0)) or 10.0) / 100.0))
-            kelly_budget = total_eq * kelly_frac
-            deploy_budget = min(max_deploy_budget, max(cfg.min_order_usd, kelly_budget))
-            qty = int(deploy_budget // px)
-            if qty < 1:
+            exec_side = "SELL" if str(pick.get("bias", "LONG")).upper() == "SHORT" else "BUY"
+            atr14 = float(pick.get("atr14") or 0.0)
+            atr_bands: Optional[Dict[str, float]] = None
+
+            if is_day_trade and desk_cfg.enable_vol_targeted_sizing and atr14 > 0:
+                atr_bands = compute_atr_exit_bands(entry_price=px, atr14=atr14, side=exec_side)
+                eff_sl_pct = atr_bands["stop_loss_pct"]
+                eff_tp_pct = atr_bands["take_profit_pct"]
+                eff_dd_pct = atr_bands["trailing_drawdown_pct"]
+                sl_px = atr_bands["stop_loss_price"]
+                tp_px = atr_bands["take_profit_price"]
+            else:
+                eff_sl_pct = float(getattr(cfg, "intraday_stop_loss_pct", 4.0)) if is_day_trade else float(cfg.equity_stop_loss_pct)
+                eff_tp_pct = float(getattr(cfg, "intraday_take_profit_pct", 10.0)) if is_day_trade else float(cfg.equity_take_profit_pct)
+                eff_dd_pct = float(getattr(cfg, "intraday_trailing_drawdown_pct", 1.5)) if is_day_trade else float(cfg.trailing_drawdown_pct)
+                if exec_side == "BUY":
+                    sl_px = round(px * (1.0 - abs(eff_sl_pct) / 100.0), 2)
+                    tp_px = round(px * (1.0 + abs(eff_tp_pct) / 100.0), 2)
+                else:
+                    sl_px = round(px * (1.0 + abs(eff_sl_pct) / 100.0), 2)
+                    tp_px = round(px * (1.0 - abs(eff_tp_pct) / 100.0), 2)
+
+            if is_day_trade:
+                strat_label = "Day-Trade ORB Leveraged" if pick.get("is_leveraged_etf") else "Day-Trade Intraday Momentum"
+            else:
+                strat_label = "Zero-Latency MC Auto-Pilot" if cfg.enable_mc_decision_engine else "Integrated Auto-Pilot Alpha"
+
+            # Scale min order floor cleanly for smaller NAV accounts when Desk V2 sizing caps single names at 8%
+            eff_min_order = (
+                min(float(cfg.min_order_usd), max(250.0, total_eq * 0.01))
+                if desk_cfg.enable_vol_targeted_sizing
+                else float(cfg.min_order_usd)
+            )
+            limit_info = compute_ticker_risk_adjusted_limit(pick, cfg)
+            ticker_eq_cap_pct = float(limit_info["equity_limit_pct"])
+            max_deploy_budget = min(avail_bp_after_reserve, total_eq * ticker_eq_cap_pct)
+            if max_deploy_budget < eff_min_order:
+                break
+
+            sizing_stop_px = sl_px
+            if (not is_day_trade) and atr14 > 0:
+                atr_stop_d = max(atr14 * float(desk_cfg.atr_stop_multiplier), px * float(desk_cfg.min_stop_distance_pct))
+                sizing_stop_px = round(px + atr_stop_d, 2) if exec_side == "SELL" else round(max(0.01, px - atr_stop_d), 2)
+
+            beta_ovr = {pick["ticker"]: float(pick["gs_beta"])} if pick.get("gs_beta") is not None else None
+            risk_eval = risk_engine.evaluate_entry(
+                symbol=pick["ticker"],
+                side=exec_side,
+                entry_price=px,
+                stop_price=sizing_stop_px,
+                atr14=atr14,
+                avg_volume=float(pick.get("avg_volume") or 1_000_000.0),
+                positions=pf_state.get("positions", []),
+                equity_usd=total_eq,
+                available_buying_power=avail_bp_after_reserve,
+                signal_source="Meridian Auto-Pilot",
+                beta_overrides=beta_ovr,
+                macro_signals=eff_macro,
+                regime_override=eff_regime_override,
+                circuit_breaker_state=circuit_breaker_state,
+                daily_symbol_entries=today_entries_map,
+                now_et=eff_now_et,
+                allow_after_hours=eff_after_hours,
+                allow_sector_scale_down=True,
+                min_order_usd=eff_min_order,
+            )
+            if not risk_eval["allowed"]:
+                actions_out.append({
+                    "action": f"RISK_BLOCK_{risk_eval['rule']}",
+                    "symbol": pick["ticker"],
+                    "qty": 0,
+                    "price": px,
+                    "rule": risk_eval["rule"],
+                    "ok": False,
+                    "msg": risk_eval["rejection_reason"],
+                })
                 continue
 
-            eff_sl_pct = float(getattr(cfg, "intraday_stop_loss_pct", 4.0)) if is_day_trade else float(cfg.equity_stop_loss_pct)
-            eff_tp_pct = float(getattr(cfg, "intraday_take_profit_pct", 10.0)) if is_day_trade else float(cfg.equity_take_profit_pct)
-            eff_dd_pct = float(getattr(cfg, "intraday_trailing_drawdown_pct", 1.5)) if is_day_trade else float(cfg.trailing_drawdown_pct)
-
-            exec_side = "SELL" if str(pick.get("bias", "LONG")).upper() == "SHORT" else "BUY"
-            if exec_side == "BUY":
-                sl_px = round(px * (1.0 - abs(eff_sl_pct) / 100.0), 2)
-                tp_px = round(px * (1.0 + abs(eff_tp_pct) / 100.0), 2)
+            if desk_cfg.enable_vol_targeted_sizing:
+                qty = int(risk_eval["shares"])
             else:
-                sl_px = round(px * (1.0 + abs(eff_sl_pct) / 100.0), 2)
-                tp_px = round(px * (1.0 - abs(eff_tp_pct) / 100.0), 2)
+                kelly_frac = max(0.02, min(ticker_eq_cap_pct, float(pick.get("mc_kelly_pct", pick.get("half_kelly_pct", 10.0)) or 10.0) / 100.0))
+                kelly_budget = total_eq * kelly_frac
+                deploy_budget = min(max_deploy_budget, max(eff_min_order, kelly_budget))
+                qty = min(int(deploy_budget // px), int(risk_eval["shares"]))
+            if qty < 1:
+                continue
 
             dts_meta: Dict[str, Any] = {"status": "DISABLED", "bypass_applied": False}
             if getattr(cfg, "enforce_day_trader_skill", True):
@@ -2189,7 +2483,7 @@ class AutoPortfolioManager:
                         max_risk_per_trade_pct=float(getattr(cfg, "day_trader_max_risk_per_trade_pct", 2.0)),
                         max_position_pct=max(20.0, float(cfg.max_deploy_equity_pct) * 100.0 + 5.0),
                         min_reward_risk=float(getattr(cfg, "day_trader_min_rr", 1.5)),
-                        enforce_entry_window=False if eff_after_hours else False,
+                        enforce_entry_window=not bool(eff_after_hours),
                         existing_positions=pf_state.get("positions", []),
                         allow_margin=allow_margin,
                         buying_power_usd=buying_power,
@@ -2235,11 +2529,6 @@ class AutoPortfolioManager:
                         if rec_qty >= 1:
                             qty = min(qty, rec_qty)
 
-            if is_day_trade:
-                strat_label = "Day-Trade ORB Leveraged" if pick.get("is_leveraged_etf") else "Day-Trade Intraday Momentum"
-            else:
-                strat_label = "Zero-Latency MC Auto-Pilot" if cfg.enable_mc_decision_engine else "Integrated Auto-Pilot Alpha"
-
             action_name = "OPEN_SHORT" if exec_side == "SELL" else "OPEN_LONG"
             ok, msg, _ = self.engine.execute_trade(
                 symbol=pick["ticker"],
@@ -2273,10 +2562,18 @@ class AutoPortfolioManager:
                 "mc_compute_ms": pick.get("mc_compute_ms", 0.0),
                 "day_trader_skill": dts_meta,
                 "reasoning_audit": pick_audit,
+                "risk_budget": {
+                    "sector": (risk_eval.get("sector_check") or {}).get("sector"),
+                    "projected_net_beta": (risk_eval.get("beta_check") or {}).get("projected_net_beta"),
+                    "macro_regime": (risk_eval.get("macro_check") or {}).get("regime"),
+                },
+                "atr_exit_bands": atr_bands,
                 "ok": ok,
                 "msg": msg,
             }
             if ok:
+                opened_count += 1
+                today_entries_map[pick["ticker"]] = int(today_entries_map.get(pick["ticker"], 0)) + 1
                 pf_state = self.engine.mark_to_market(quotes=quotes_override)
                 if (
                     quotes_override is None
@@ -2633,15 +2930,19 @@ class AutoPortfolioManager:
         stop_loss_price: float,
         take_profit_price: float,
         cfg: AutoPilotConfig,
+        broker: Optional[AlpacaBrokerClient] = None,
     ) -> Tuple[bool, str]:
-        """Mirror an equity entry onto the user's Alpaca Paper account with optional bracket stops."""
-        ap = AlpacaBrokerClient(is_paper=True)
+        """
+        Mirror an equity entry onto Alpaca Paper with share-class symbol normalization (`BRK-B` -> `BRK.B`).
+        Prefers bracket orders and enforces a mandatory standalone protective stop fallback if bracket fails.
+        """
+        ap = broker or AlpacaBrokerClient(is_paper=True)
         if not ap.is_configured or spot_price <= 0:
             return False, "Alpaca Paper API not configured."
-        sym = symbol.strip().upper()
+        sym = AlpacaBrokerClient._normalize_alpaca_symbol(symbol)
         try:
-            held_syms = {str(p.get("symbol") or "").upper() for p in ap.get_positions()}
-            open_syms = {str(o.get("symbol") or "").upper() for o in ap.get_orders(status="open")}
+            held_syms = {AlpacaBrokerClient._normalize_alpaca_symbol(p.get("symbol") or "") for p in ap.get_positions()}
+            open_syms = {AlpacaBrokerClient._normalize_alpaca_symbol(o.get("symbol") or "") for o in ap.get_orders(status="open")}
             if sym in held_syms or sym in open_syms:
                 return False, f"Alpaca already holds or has an open order for {sym}."
             acct = ap.get_account()
@@ -2655,8 +2956,10 @@ class AutoPortfolioManager:
             ap_qty = int(budget // spot_price)
             if ap_qty < 1:
                 ap_qty = 1
-            if cfg.use_alpaca_bracket_orders:
-                ok, msg, _ = ap.submit_order(
+
+            bracket_msg = ""
+            if cfg.use_alpaca_bracket_orders and float(stop_loss_price or 0.0) > 0 and float(take_profit_price or 0.0) > 0:
+                ok_b, bracket_msg, _ = ap.submit_order(
                     symbol=sym,
                     quantity=ap_qty,
                     side=side,
@@ -2666,15 +2969,44 @@ class AutoPortfolioManager:
                     take_profit_price=take_profit_price,
                     stop_loss_price=stop_loss_price,
                 )
-                if ok:
-                    return True, msg
-            return ap.submit_order(
+                if ok_b:
+                    return True, bracket_msg
+                logger.warning("Alpaca bracket failed for %s (%s); falling back to market + standalone stop.", sym, bracket_msg)
+
+            ok_m, msg_m, _ = ap.submit_order(
                 symbol=sym,
                 quantity=ap_qty,
                 side=side,
                 order_type="market",
                 time_in_force="day",
-            )[:2]
+            )
+            if not ok_m:
+                return False, msg_m
+
+            if float(stop_loss_price or 0.0) > 0:
+                stop_side = "SELL" if str(side or "BUY").upper() == "BUY" else "BUY"
+                ok_s, msg_s, _ = ap.submit_order(
+                    symbol=sym,
+                    quantity=ap_qty,
+                    side=stop_side,
+                    order_type="stop",
+                    stop_price=float(stop_loss_price),
+                    time_in_force="gtc",
+                )
+                if ok_s:
+                    return True, f"{msg_m} | Mandatory standalone stop submitted @ ${float(stop_loss_price):.2f}: {msg_s}"
+                logger.critical(
+                    "Standalone protective stop failed for %s after market fill (%s); triggering emergency unwind.",
+                    sym,
+                    msg_s,
+                )
+                try:
+                    ap.close_position(sym)
+                except Exception as close_exc:
+                    logger.warning("Emergency unwind close_position(%s) failed: %s", sym, close_exc)
+                return False, f"Bracket ({bracket_msg}) and standalone stop ({msg_s}) failed; protective unwind attempted."
+
+            return True, msg_m
         except Exception as exc:
             return False, f"Alpaca mirror error: {exc}"
 
@@ -2718,14 +3050,17 @@ class AutoPortfolioManager:
             return False, f"Alpaca option mirror error: {exc}"
 
     @staticmethod
-    def _mirror_close_to_alpaca(symbol: str) -> Tuple[bool, str]:
+    def _mirror_close_to_alpaca(
+        symbol: str,
+        broker: Optional[AlpacaBrokerClient] = None,
+    ) -> Tuple[bool, str]:
         """Close an equity position on Alpaca Paper if currently open there."""
-        ap = AlpacaBrokerClient(is_paper=True)
+        ap = broker or AlpacaBrokerClient(is_paper=True)
         if not ap.is_configured:
             return False, "Alpaca Paper API not configured."
-        sym = symbol.strip().upper()
+        sym = AlpacaBrokerClient._normalize_alpaca_symbol(symbol)
         try:
-            held_syms = {str(p.get("symbol") or "").upper() for p in ap.get_positions()}
+            held_syms = {AlpacaBrokerClient._normalize_alpaca_symbol(p.get("symbol") or "") for p in ap.get_positions()}
             if sym not in held_syms:
                 return False, f"{sym} not open on Alpaca."
             ok, msg, _ = ap.close_position(sym)
@@ -2741,6 +3076,9 @@ class AutoPortfolioManager:
         quotes_override: Optional[Dict[str, float]] = None,
         intraday_ohlcv_override: Optional[Dict[str, pd.DataFrame]] = None,
         daily_ohlcv_override: Optional[Dict[str, pd.DataFrame]] = None,
+        now_et_override: Optional[datetime.datetime] = None,
+        regime_override: Optional[Dict[str, Any]] = None,
+        macro_signals_override: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """
         Run a full mark-to-market -> chart risk evaluation -> exit -> deploy cycle.
@@ -2748,6 +3086,7 @@ class AutoPortfolioManager:
         """
         with _CYCLE_LOCK:
             cfg = self.get_config()
+            desk_cfg = self.get_desk_v2_config()
             self._sync_engine_leverage(cfg)
             ap_state = load_auto_pilot_state(self.state_path)
             now_epoch = time.time()
@@ -2757,12 +3096,12 @@ class AutoPortfolioManager:
                 if isinstance(cached_summary, dict):
                     return {**cached_summary, "cooldown_skipped": True}
 
-            now_et = datetime.datetime.now(ZoneInfo("America/New_York"))
-            market_open = is_us_market_open(now_et)
-            allow_exec = execute_trades and (
-                market_open
-                or (force_after_hours if force_after_hours is not None else cfg.allow_after_hours_paper)
+            now_et = (now_et_override or datetime.datetime.now(ZoneInfo("America/New_York"))).astimezone(
+                ZoneInfo("America/New_York")
             )
+            market_open = is_us_market_open(now_et)
+            eff_after_hours = bool(force_after_hours if force_after_hours is not None else cfg.allow_after_hours_paper)
+            allow_exec = execute_trades and (market_open or eff_after_hours)
 
             t0 = time.perf_counter()
             pf_state = self.engine.mark_to_market(quotes=quotes_override)
@@ -2776,7 +3115,12 @@ class AutoPortfolioManager:
             if allow_exec:
                 for ev in chart_analysis["evaluations"]:
                     if ev["should_close"]:
-                        ok, msg, _ = self.engine.close_position(ev["position_id"], reason=ev["close_reason"])
+                        exit_px = float(ev.get("current_price") or 0.0) or None
+                        ok, msg, _ = self.engine.close_position(
+                            ev["position_id"],
+                            exit_price=exit_px,
+                            reason=ev["close_reason"],
+                        )
                         act_close = {
                             "action": "CLOSE",
                             "trigger_type": ev["trigger_type"],
@@ -2786,6 +3130,8 @@ class AutoPortfolioManager:
                             "reason": ev["close_reason"],
                             "msg": msg,
                         }
+                        if ok:
+                            ap_state.setdefault("symbol_exit_timestamps", {})[str(ev["symbol"]).upper()] = now_et.isoformat()
                         if ok and ev.get("asset_class") in ("Equities", "Options") and quotes_override is None and cfg.mirror_to_alpaca and self._is_live_portfolio_engine():
                             mirror_sym = ev.get("display_symbol") if ev.get("asset_class") == "Options" else ev["symbol"]
                             ap_ok, ap_msg = self._mirror_close_to_alpaca(mirror_sym)
@@ -2794,8 +3140,19 @@ class AutoPortfolioManager:
                 if actions:
                     pf_state = self.engine.mark_to_market(quotes=quotes_override)
 
-            float(pf_state.get("cash_balance", 0.0) or 0.0)
-            float(pf_state.get("total_equity", 1_000_000.0) or 1_000_000.0)
+            cb_state = evaluate_daily_circuit_breakers(
+                pf_state,
+                ap_state=ap_state,
+                desk_v2_cfg=desk_cfg,
+                now_et=now_et,
+                alert_dispatcher=self.alert_dispatcher,
+            )
+            eod_blocked, _ = is_eod_entry_cutoff_active(
+                now_et=now_et,
+                cutoff_hhmm=desk_cfg.eod_entry_cutoff_et,
+                allow_after_hours=eff_after_hours,
+            )
+
             open_eq_syms = {
                 str(p.get("symbol") or "").upper()
                 for p in pf_state.get("positions", [])
@@ -2826,7 +3183,6 @@ class AutoPortfolioManager:
                 ai_committee_verdicts = load_ai_committee_cache(self.ai_committee.cache_path)
 
             cand_ai_map = ai_committee_verdicts.get("candidate_verdicts") or {}
-            eff_after_hours = bool(force_after_hours if force_after_hours is not None else cfg.allow_after_hours_paper)
             eligible_pairs, reasoning_audits = self._audit_opportunities(
                 opportunities=opportunities,
                 cfg=cfg,
@@ -2843,20 +3199,26 @@ class AutoPortfolioManager:
                 quotes_override=quotes_override,
                 ai_committee=ai_committee_verdicts,
                 precomputed_audits=eligible_pairs,
+                ap_state=ap_state,
+                circuit_breaker_state=cb_state,
+                now_et=now_et,
+                regime_override=regime_override,
+                macro_signals=macro_signals_override,
             )
             if deploy_acts:
                 actions.extend(deploy_acts)
 
-            deriv_acts, pf_state = self._deploy_derivatives_setups(
-                pf_state=pf_state,
-                opportunities=opportunities,
-                cfg=cfg,
-                allow_exec=allow_exec,
-                eff_after_hours=eff_after_hours,
-                quotes_override=quotes_override,
-            )
-            if deriv_acts:
-                actions.extend(deriv_acts)
+            if not cb_state.get("tripped") and not eod_blocked:
+                deriv_acts, pf_state = self._deploy_derivatives_setups(
+                    pf_state=pf_state,
+                    opportunities=opportunities,
+                    cfg=cfg,
+                    allow_exec=allow_exec,
+                    eff_after_hours=eff_after_hours,
+                    quotes_override=quotes_override,
+                )
+                if deriv_acts:
+                    actions.extend(deriv_acts)
 
             watchlist_summary: Dict[str, Any] = {"enabled": bool(getattr(cfg, "enable_dynamic_watchlist", True)), "revised": False}
             if quotes_override is None and getattr(cfg, "enable_dynamic_watchlist", True):
@@ -2868,6 +3230,9 @@ class AutoPortfolioManager:
                 "timestamp_et": now_et.isoformat(),
                 "market_open": market_open,
                 "execution_enabled": allow_exec,
+                "circuit_breaker_tripped": bool(cb_state.get("tripped")),
+                "circuit_breaker_triggers": list(cb_state.get("triggers") or []),
+                "eod_cutoff_blocked": bool(eod_blocked),
                 "latency_ms": elapsed_ms,
                 "mc_compute_ms": mc_compute_ms,
                 "total_equity": pf_state["total_equity"],
@@ -2890,6 +3255,7 @@ class AutoPortfolioManager:
 
             latest_state = load_auto_pilot_state(self.state_path)
             ap_state["mc_stats_cache"] = latest_state.get("mc_stats_cache", ap_state.get("mc_stats_cache", {}))
+            ap_state = migrate_auto_pilot_state(ap_state, open_positions=pf_state.get("positions", []))
             ap_state["last_cycle_ts"] = now_epoch
             ap_state["last_summary"] = {
                 k: v for k, v in summary.items() if k not in ("evaluations", "top_opportunities")
@@ -3058,6 +3424,9 @@ class AutoPortfolioManager:
         execute_trades: bool = True,
         force_after_hours: Optional[bool] = None,
         quotes_override: Optional[Dict[str, float]] = None,
+        now_et_override: Optional[datetime.datetime] = None,
+        regime_override: Optional[Dict[str, Any]] = None,
+        macro_signals_override: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """
         Ultra-low-latency Fast Risk Tick (<500ms warm):
@@ -3070,17 +3439,21 @@ class AutoPortfolioManager:
         with _CYCLE_LOCK:
             t0 = time.perf_counter()
             cfg = self.get_config()
+            desk_cfg = self.get_desk_v2_config()
             self._sync_engine_leverage(cfg)
-            now_et = datetime.datetime.now(ZoneInfo("America/New_York"))
-            market_open = is_us_market_open(now_et)
-            allow_exec = execute_trades and (
-                market_open
-                or (force_after_hours if force_after_hours is not None else cfg.allow_after_hours_paper)
+            now_et = (now_et_override or datetime.datetime.now(ZoneInfo("America/New_York"))).astimezone(
+                ZoneInfo("America/New_York")
             )
+            market_open = is_us_market_open(now_et)
+            eff_after_hours = bool(force_after_hours if force_after_hours is not None else cfg.allow_after_hours_paper)
+            allow_exec = execute_trades and (market_open or eff_after_hours)
 
             pre_state = self.engine.load_portfolio()
             positions = list(pre_state.get("positions", []))
-            ap_state = load_auto_pilot_state(self.state_path)
+            ap_state = migrate_auto_pilot_state(
+                load_auto_pilot_state(self.state_path),
+                open_positions=positions,
+            )
 
             if quotes_override is not None:
                 fast_quotes = dict(quotes_override)
@@ -3135,6 +3508,8 @@ class AutoPortfolioManager:
                             "reason": ev["close_reason"],
                             "msg": msg,
                         }
+                        if ok:
+                            ap_state.setdefault("symbol_exit_timestamps", {})[str(ev["symbol"]).upper()] = now_et.isoformat()
                         if ok and ev.get("asset_class") in ("Equities", "Options") and quotes_override is None and cfg.mirror_to_alpaca and self._is_live_portfolio_engine():
                             mirror_sym = ev.get("display_symbol") if ev.get("asset_class") == "Options" else ev["symbol"]
                             ap_ok, ap_msg = self._mirror_close_to_alpaca(mirror_sym)
@@ -3142,6 +3517,14 @@ class AutoPortfolioManager:
                         actions.append(act_close)
                 if actions:
                     pf_state = self.engine.mark_to_market(quotes=fast_quotes)
+
+            cb_state = evaluate_daily_circuit_breakers(
+                pf_state,
+                ap_state=ap_state,
+                desk_v2_cfg=desk_cfg,
+                now_et=now_et,
+                alert_dispatcher=self.alert_dispatcher,
+            )
 
             mc_opps: List[Dict[str, Any]] = []
             mc_compute_ms = 0.0
@@ -3157,7 +3540,6 @@ class AutoPortfolioManager:
                     cfg=cfg,
                     ap_state=ap_state,
                 )
-                eff_after_hours = bool(force_after_hours if force_after_hours is not None else cfg.allow_after_hours_paper)
                 from tools.ai_portfolio_committee import load_ai_committee_cache
                 ai_cache = load_ai_committee_cache(self.ai_committee.cache_path)
                 deploy_act, pf_state = self._execute_mc_auto_deploy(
@@ -3169,11 +3551,17 @@ class AutoPortfolioManager:
                     cand_ai_map=ai_cache.get("candidate_verdicts") or {},
                     quotes_override=fast_quotes,
                     ai_committee=ai_cache,
+                    ap_state=ap_state,
+                    circuit_breaker_state=cb_state,
+                    now_et=now_et,
+                    regime_override=regime_override,
+                    macro_signals=macro_signals_override,
                 )
                 if deploy_act:
                     actions.append(deploy_act)
 
             ap_state["high_water_marks"] = hwm
+            ap_state = migrate_auto_pilot_state(ap_state, open_positions=pf_state.get("positions", []))
             save_auto_pilot_state(ap_state, self.state_path)
 
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
@@ -3182,6 +3570,7 @@ class AutoPortfolioManager:
                 "timestamp_et": now_et.isoformat(),
                 "market_open": market_open,
                 "execution_enabled": allow_exec,
+                "circuit_breaker_tripped": bool(cb_state.get("tripped")),
                 "latency_ms": elapsed_ms,
                 "mc_compute_ms": mc_compute_ms,
                 "mc_top_candidates": mc_opps[:5],
@@ -3206,6 +3595,7 @@ class AutoPortfolioManager:
         self,
         execute_trades: bool = True,
         force_after_hours: Optional[bool] = None,
+        now_et_override: Optional[datetime.datetime] = None,
     ) -> Dict[str, Any]:
         """
         Full 60s refresh: updates option-chain marks cache, refreshes intraday charts/signals,
@@ -3215,6 +3605,7 @@ class AutoPortfolioManager:
             execute_trades=execute_trades,
             force_after_hours=force_after_hours,
             min_cooldown_seconds=0.0,
+            now_et_override=now_et_override,
         )
         # Seed _OPTION_MARK_CACHE from fresh MTM option marks
         pf_state = res.get("portfolio_state") or self.engine.load_portfolio()

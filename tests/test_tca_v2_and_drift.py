@@ -356,9 +356,22 @@ def test_drift_monitor_pairing_slippage_and_persistence(tmp_path):
     assert summary["total_pnl_divergence_usd"] == pytest.approx(-25.0, abs=0.01)
     assert summary["by_ticker"]["NVDA"]["mean_slippage_bps"] == pytest.approx(10.0, abs=0.05)
 
+    saved_path = monitor.save_daily_summary(summary, session_date="2026-12-15")
+    assert saved_path.is_file()
     loaded = load_drift_summaries(journal_dir=j_dir)
     assert len(loaded) == 1
-    assert loaded[0]["session_date"] == "2026-12-15"
+    row = loaded[0]
+    for key in (
+        "session_date",
+        "paired_count",
+        "unpaired_meridian_count",
+        "unpaired_alpaca_count",
+        "mean_slippage_bps",
+        "mean_latency_seconds",
+        "total_pnl_divergence_usd",
+        "by_ticker",
+    ):
+        assert row[key] == summary[key]
 
 
 def test_iex_wide_spread_and_trade_deviation_filter_and_brk_normalization(monkeypatch):

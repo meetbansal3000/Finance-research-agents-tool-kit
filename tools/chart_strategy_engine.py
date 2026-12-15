@@ -774,10 +774,12 @@ def run_chart_strategy_cycle(
     storage: Optional[StorageBackend] = None,
     enable_vision: bool = False,
     now_utc: Optional[dt.datetime] = None,
+    allow_after_hours: bool = False,
 ) -> Dict[str, Any]:
     """
     Daemon-callable paper-mode cycle:
       - Respects TRADING_KILL_SWITCH
+      - Enforces hard 15:25 ET EOD new-entry cutoff
       - Uses strict_cloud=True when Supabase is configured
       - Evaluates configured auto_paper_enabled tickers (or explicit `tickers`)
     """
@@ -785,6 +787,18 @@ def run_chart_strategy_cycle(
     killed, kill_reason = is_kill_switch_active()
     if killed:
         return {"ok": False, "status": "BLOCKED_BY_KILL_SWITCH", "reason": kill_reason, "results": []}
+
+    from tools.desk_config import load_desk_v2_config
+    from tools.risk_budget import is_eod_entry_cutoff_active
+
+    desk_cfg = load_desk_v2_config()
+    eod_blocked, eod_reason = is_eod_entry_cutoff_active(
+        now_et=now_utc,
+        cutoff_hhmm=desk_cfg.eod_entry_cutoff_et,
+        allow_after_hours=allow_after_hours,
+    )
+    if eod_blocked:
+        return {"ok": True, "status": "BLOCKED_EOD_CUTOFF", "reason": eod_reason, "results": []}
 
     resolved_storage = storage
     if resolved_storage is None:
@@ -822,6 +836,7 @@ def run_chart_strategy_cycle(
                 strict_cloud=strict_cloud,
                 storage=resolved_storage,
                 config=cfg,
+                current_time=now_utc,
             )
             results.append(outcome)
         except Exception as exc:

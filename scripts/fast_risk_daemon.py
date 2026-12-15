@@ -32,6 +32,7 @@ from tools.auto_portfolio_manager import (
 from tools.broker_client import is_kill_switch_active
 from tools.chart_strategy_engine import run_chart_strategy_cycle
 from tools.paper_trading import PaperTradingEngine
+from tools.risk_budget import is_eod_entry_cutoff_active
 
 logger = logging.getLogger(__name__)
 
@@ -55,9 +56,12 @@ def run_daemon_iteration(
     status_path: str = DEFAULT_DAEMON_STATUS_PATH,
     force_slow: bool = False,
     slow_scan_lock: Optional[threading.Lock] = None,
+    now_et_override: Optional[datetime.datetime] = None,
 ) -> Dict[str, Any]:
     """Execute one fast-tick (and periodic slow-scan) iteration and update heartbeat status."""
     cfg = mgr.get_config()
+    desk_cfg = mgr.get_desk_v2_config() if hasattr(mgr, "get_desk_v2_config") else None
+    cutoff_hhmm = desk_cfg.eod_entry_cutoff_et if desk_cfg is not None else "15:25"
     now_mono = time.monotonic()
     slow_due = force_slow or (now_mono - last_slow_ts) >= max(15.0, float(cfg.slow_scan_seconds))
     scan_lock = slow_scan_lock or _SLOW_SCAN_GUARD_LOCK
@@ -89,18 +93,33 @@ def run_daemon_iteration(
             }
         else:
             try:
-                res = mgr.run_slow_scan(
-                    execute_trades=bool(cfg.enabled),
-                    force_after_hours=bool(cfg.allow_after_hours_paper),
-                )
+                slow_kw: Dict[str, Any] = {
+                    "execute_trades": bool(cfg.enabled),
+                    "force_after_hours": bool(cfg.allow_after_hours_paper),
+                }
+                if now_et_override is not None:
+                    slow_kw["now_et_override"] = now_et_override
+                res = mgr.run_slow_scan(**slow_kw)
                 new_slow_ts = time.monotonic()
                 mode = "SLOW_SCAN"
                 killed, kill_reason = is_kill_switch_active()
+                eod_blocked, eod_reason = is_eod_entry_cutoff_active(
+                    now_et=now_et_override,
+                    cutoff_hhmm=cutoff_hhmm,
+                    allow_after_hours=bool(cfg.allow_after_hours_paper),
+                )
                 if killed:
                     chart_cycle_res = {
                         "ok": False,
                         "status": "BLOCKED_BY_KILL_SWITCH",
                         "reason": kill_reason,
+                        "results": [],
+                    }
+                elif eod_blocked:
+                    chart_cycle_res = {
+                        "ok": True,
+                        "status": "BLOCKED_EOD_CUTOFF",
+                        "reason": eod_reason,
                         "results": [],
                     }
                 else:
@@ -109,6 +128,8 @@ def run_daemon_iteration(
                             paper_engine=mgr.engine,
                             strict_cloud=True,
                             enable_vision=False,
+                            now_utc=now_et_override,
+                            allow_after_hours=bool(cfg.allow_after_hours_paper),
                         )
                     except Exception as exc:
                         logger.warning("Chart strategy cycle failed: %s", exc)
