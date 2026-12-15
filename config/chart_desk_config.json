@@ -36,13 +36,6 @@
       "start_date": null,
       "end_date": null
     },
-    "intraday_momentum": {
-      "execution_tf": "15m",
-      "trend_tf": "4h",
-      "lookback": "1mo",
-      "start_date": null,
-      "end_date": null
-    },
     "swing_trend": {
       "execution_tf": "1h",
       "trend_tf": "1d",
@@ -54,6 +47,13 @@
       "execution_tf": "1d",
       "trend_tf": "1wk",
       "lookback": "1y",
+      "start_date": null,
+      "end_date": null
+    },
+    "intraday_momentum": {
+      "execution_tf": "15m",
+      "trend_tf": "4h",
+      "lookback": "1mo",
       "start_date": null,
       "end_date": null
     }
@@ -69,5 +69,7 @@
     "1wk": "1wk"
   },
   "ticker_overrides": {},
-  "auto_paper_enabled": {}
+  "auto_paper_enabled": {
+    "APP": false
+  }
 }
