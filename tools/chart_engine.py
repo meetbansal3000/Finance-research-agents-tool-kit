@@ -877,21 +877,23 @@ def render_chart_png(
         raw_out = os.fspath(output_path)
         if "\x00" in raw_out:
             raise ValueError("Unsafe chart output path")
-        resolved_out = os.path.realpath(os.path.normpath(raw_out))
-        project_root = os.path.realpath(os.path.join(os.path.dirname(__file__), ".."))
-        allowed_roots = (
-            os.path.realpath(os.path.join(project_root, "data", "chart_snapshots")),
-            os.path.realpath(os.path.join(project_root, "reports")),
-            os.path.realpath(tempfile.gettempdir()),
-        )
-        if not any(
-            resolved_out.startswith(root + os.sep)
-            and os.path.commonpath([root, resolved_out]) == root
-            for root in allowed_roots
-        ):
+        resolved_out = os.path.normpath(os.path.realpath(raw_out))
+        project_root = os.path.normpath(os.path.realpath(os.path.join(os.path.dirname(__file__), "..")))
+        snapshots_root = os.path.normpath(os.path.realpath(os.path.join(project_root, "data", "chart_snapshots")))
+        reports_root = os.path.normpath(os.path.realpath(os.path.join(project_root, "reports")))
+        temp_root = os.path.normpath(os.path.realpath(tempfile.gettempdir()))
+
+        if resolved_out.startswith(snapshots_root + os.sep):
+            safe_out = resolved_out
+        elif resolved_out.startswith(reports_root + os.sep):
+            safe_out = resolved_out
+        elif resolved_out.startswith(temp_root + os.sep):
+            safe_out = resolved_out
+        else:
             raise ValueError(f"Unsafe chart output path: {output_path!r}")
-        os.makedirs(os.path.dirname(resolved_out), exist_ok=True)
-        with open(resolved_out, "wb") as fh:
+
+        os.makedirs(os.path.dirname(safe_out), exist_ok=True)
+        with open(safe_out, "wb") as fh:
             fh.write(png_bytes)
 
     return png_bytes

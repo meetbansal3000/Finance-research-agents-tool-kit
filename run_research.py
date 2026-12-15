@@ -98,31 +98,30 @@ def run_pipeline(
         raw_dir = os.fspath(output_dir)
         if "\x00" in raw_dir:
             raise ValueError("Unsafe output directory path")
-        target_dir = os.path.realpath(os.path.normpath(raw_dir))
-        allowed_bases = (
-            os.path.realpath("reports"),
-            os.path.realpath(os.getcwd()),
-            os.path.realpath(tempfile.gettempdir()),
-        )
-        if not any(
-            target_dir.startswith(base + os.sep)
-            and os.path.commonpath([base, target_dir]) == base
-            for base in allowed_bases
-        ):
+        resolved_dir = os.path.normpath(os.path.realpath(raw_dir))
+        reports_base = os.path.normpath(os.path.realpath("reports"))
+        cwd_base = os.path.normpath(os.path.realpath(os.getcwd()))
+        temp_base = os.path.normpath(os.path.realpath(tempfile.gettempdir()))
+        if resolved_dir.startswith(reports_base + os.sep):
+            target_dir = resolved_dir
+        elif resolved_dir.startswith(cwd_base + os.sep):
+            target_dir = resolved_dir
+        elif resolved_dir.startswith(temp_base + os.sep):
+            target_dir = resolved_dir
+        else:
             raise ValueError(f"Unsafe output directory path: {output_dir!r}")
     else:
-        reports_base = os.path.realpath("reports")
+        reports_base = os.path.normpath(os.path.realpath("reports"))
         raw_folder = f"{ticker}_{date_str}"
         if "\x00" in raw_folder:
             raise ValueError(f"Unsafe report directory path: {raw_folder!r}")
         safe_folder_name = re.sub(r"[^A-Za-z0-9._-]", "", os.path.basename(raw_folder.strip()))
         if not safe_folder_name or safe_folder_name in (".", "..") or ".." in safe_folder_name:
             raise ValueError(f"Invalid report directory: {raw_folder!r}")
-        target_dir = os.path.realpath(os.path.join(reports_base, safe_folder_name))
-        if (
-            os.path.commonpath([reports_base, target_dir]) != reports_base
-            or not target_dir.startswith(reports_base + os.sep)
-        ):
+        target_dir = os.path.normpath(os.path.realpath(os.path.join(reports_base, safe_folder_name)))
+        if os.path.commonpath([reports_base, target_dir]) != reports_base:
+            raise ValueError(f"Unsafe report directory path: {safe_folder_name!r}")
+        if not target_dir.startswith(reports_base + os.sep):
             raise ValueError(f"Unsafe report directory path: {safe_folder_name!r}")
     os.makedirs(target_dir, exist_ok=True)
 
