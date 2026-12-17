@@ -132,6 +132,7 @@ def evaluate_promotion_scorecard(
     shadow_trades: Optional[Sequence[Dict[str, Any]]] = None,
     uncontained_cb_failures: int = 0,
     verification_suite_passed: Optional[bool] = None,
+    walk_forward_summary: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Evaluate all 6 institutional promotion gates over the configured soak window (20 days).
@@ -337,6 +338,17 @@ def evaluate_promotion_scorecard(
             "max_daily_drawdown_pct": dd["max_daily_drawdown_pct"],
             "peak_to_trough_drawdown_pct": dd["peak_to_trough_drawdown_pct"],
         },
+        "walk_forward": (
+            {
+                "available": True,
+                "wfe_ratio": float((walk_forward_summary.get("walk_forward_efficiency") or {}).get("wfe_ratio", 0.0) or 0.0),
+                "net_alpha_vs_spy_pct": float(walk_forward_summary.get("net_alpha_vs_spy_pct", 0.0) or 0.0),
+                "sharpe_ratio": float((walk_forward_summary.get("metrics") or {}).get("sharpe_ratio", 0.0) or 0.0),
+                "total_trades": int(walk_forward_summary.get("total_trades", 0) or 0),
+            }
+            if walk_forward_summary
+            else {"available": False}
+        ),
         "evaluated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
 

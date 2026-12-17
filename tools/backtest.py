@@ -477,6 +477,39 @@ class BacktestSandbox:
         self._save_walk_forward_report(report_path, res)
         return res
 
+    def run_autopilot_walk_forward(
+        self,
+        tickers: List[str],
+        benchmark: str = "SPY",
+        train_window: int = 180,
+        test_window: int = 60,
+        step_days: Optional[int] = None,
+        initial_capital: float = 200_000.0,
+        ohlcv_map: Optional[Dict[str, pd.DataFrame]] = None,
+        period: str = "3y",
+        allow_synthetic_fallback: bool = False,
+        autopilot_config: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Run AutoPortfolioManager + TCAModelV2 walk-forward validation and save institutional report."""
+        from tools.calc.walk_forward_backtest import WalkForwardBacktester
+
+        tester = WalkForwardBacktester(initial_capital=initial_capital)
+        res = tester.run_autopilot_walk_forward(
+            tickers=tickers,
+            benchmark=benchmark,
+            train_window=train_window,
+            test_window=test_window,
+            step_days=step_days,
+            ohlcv_map=ohlcv_map,
+            period=period,
+            allow_synthetic_fallback=allow_synthetic_fallback,
+            autopilot_config=autopilot_config,
+        )
+        date_str = datetime.datetime.now().strftime("%Y-%m-%d")
+        report_path = os.path.join(self.output_dir, f"walk_forward_autopilot_{date_str}.md")
+        self._save_walk_forward_report(report_path, res)
+        return res
+
     def scan_algo_opportunities(
         self,
         tickers: Optional[List[str]] = None,

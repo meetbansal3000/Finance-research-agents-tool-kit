@@ -168,12 +168,19 @@ def _load_csv_bar_steps(csv_dir: Path, session_date: str = "2026-12-15") -> Dict
         sym = fp.stem.strip().upper()
         df = pd.read_csv(resolved_fp)
         if "timestamp" in df.columns:
-            df.index = pd.to_datetime(df["timestamp"], utc=True, errors="coerce").tz_convert(ET_TZ)
+            df.index = pd.DatetimeIndex(pd.to_datetime(df["timestamp"], utc=True, errors="coerce")).tz_convert(ET_TZ)
         elif "Datetime" in df.columns:
-            df.index = pd.to_datetime(df["Datetime"], utc=True, errors="coerce").tz_convert(ET_TZ)
+            df.index = pd.DatetimeIndex(pd.to_datetime(df["Datetime"], utc=True, errors="coerce")).tz_convert(ET_TZ)
         frames[sym] = df.sort_index()
 
     all_ts = sorted({ts for df in frames.values() for ts in df.index})
+    agg_rules = {
+        "Open": "first",
+        "High": "max",
+        "Low": "min",
+        "Close": "last",
+        "Volume": "sum",
+    }
     steps: List[Dict[str, Any]] = []
     for idx in range(20, len(all_ts)):
         ts = all_ts[idx]
@@ -182,6 +189,7 @@ def _load_csv_bar_steps(csv_dir: Path, session_date: str = "2026-12-15") -> Dict
             now_et = now_et.replace(tzinfo=ET_TZ)
         else:
             now_et = now_et.astimezone(ET_TZ)
+        cur_date = now_et.date()
         quotes: Dict[str, float] = {}
         daily_map: Dict[str, pd.DataFrame] = {}
         intraday_map: Dict[str, pd.DataFrame] = {}
@@ -189,7 +197,16 @@ def _load_csv_bar_steps(csv_dir: Path, session_date: str = "2026-12-15") -> Dict
             sub = df.loc[:ts]
             if len(sub) >= 20:
                 quotes[sym] = float(sub["Close"].iloc[-1])
-                daily_map[sym] = sub.tail(90)
+                et_dates = sub.index.tz_convert(ET_TZ).date if sub.index.tzinfo else pd.DatetimeIndex(sub.index).date
+                completed_prior = sub[et_dates < cur_date]
+                src_for_daily = completed_prior if not completed_prior.empty else sub
+                daily_bars = (
+                    src_for_daily[[c for c in ("Open", "High", "Low", "Close", "Volume") if c in src_for_daily.columns]]
+                    .resample("1D")
+                    .agg({k: v for k, v in agg_rules.items() if k in src_for_daily.columns})
+                    .dropna(subset=["Close"])
+                )
+                daily_map[sym] = daily_bars.tail(90)
                 intraday_map[sym] = sub.tail(60)
         if quotes:
             steps.append({

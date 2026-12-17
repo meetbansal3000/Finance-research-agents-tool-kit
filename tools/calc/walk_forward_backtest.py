@@ -27,11 +27,12 @@ Features:
    - Supports automated routing dispatch and real-time webhook alerts.
 """
 
+import datetime
+import math
 import os
 import sys
-import math
-import datetime
-from typing import Dict, Any, List, Optional, Tuple, Union
+import tempfile
+from typing import Any, Dict, List, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
 
@@ -869,6 +870,252 @@ class WalkForwardBacktester:
             "daily_benchmark": [round(v, 2) for v in daily_bench]
         }
 
+    def run_autopilot_walk_forward(
+        self,
+        tickers: List[str],
+        benchmark: str = "SPY",
+        train_window: int = 180,
+        test_window: int = 60,
+        step_days: Optional[int] = None,
+        ohlcv_map: Optional[Dict[str, pd.DataFrame]] = None,
+        period: str = "3y",
+        allow_synthetic_fallback: bool = False,
+        autopilot_config: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Run zero-lookahead multi-fold walk-forward validation through AutoPortfolioManager + TCAModelV2."""
+        from zoneinfo import ZoneInfo
+        from tools.auto_portfolio_manager import AutoPilotConfig, AutoPortfolioManager
+        from tools.desk_config import DeskV2Config
+        from tools.paper_trading import PaperTradingEngine
+
+        et_tz = ZoneInfo("America/New_York")
+        clean_tickers = [str(t).strip().upper() for t in (tickers or []) if str(t).strip()]
+        bench_sym = str(benchmark or "SPY").strip().upper()
+        all_syms = list(dict.fromkeys(clean_tickers + [bench_sym]))
+
+        frames: Dict[str, pd.DataFrame] = {}
+        data_source = "CALLER_OHLCV"
+
+        if ohlcv_map is not None:
+            for sym in all_syms:
+                raw_df = ohlcv_map.get(sym)
+                if raw_df is not None and not raw_df.empty and "Close" in raw_df.columns:
+                    df_c = raw_df.copy().sort_index()
+                    for col in ("Open", "High", "Low", "Close"):
+                        if col not in df_c.columns:
+                            df_c[col] = df_c["Close"]
+                    if "Volume" not in df_c.columns:
+                        df_c["Volume"] = 1000.0 * 1000.0
+                    frames[sym] = df_c[["Open", "High", "Low", "Close", "Volume"]].dropna()
+        else:
+            try:
+                import yfinance as yf
+                raw_dl = yf.download(all_syms, period=period, interval="1d", progress=False, auto_adjust=True)
+                if raw_dl is not None and not raw_dl.empty:
+                    data_source = "LIVE_YFINANCE"
+                    for sym in all_syms:
+                        if isinstance(raw_dl.columns, pd.MultiIndex):
+                            if sym in raw_dl.columns.get_level_values(0):
+                                sub = raw_dl[sym].dropna()
+                            elif sym in raw_dl.columns.get_level_values(-1):
+                                sub = raw_dl.xs(sym, axis=1, level=-1).dropna()
+                            else:
+                                continue
+                        elif len(all_syms) == 1:
+                            sub = raw_dl.dropna()
+                        else:
+                            continue
+                        if not sub.empty and "Close" in sub.columns:
+                            frames[sym] = sub[["Open", "High", "Low", "Close", "Volume"]].copy()
+            except Exception:
+                frames = {}
+
+        if bench_sym not in frames or not any(t in frames for t in clean_tickers):
+            if not allow_synthetic_fallback:
+                raise ValueError(
+                    f"Market OHLCV history unavailable for {clean_tickers} / {bench_sym} and allow_synthetic_fallback=False."
+                )
+            data_source = "SYNTHETIC_FALLBACK"
+            synth_df = self.generate_synthetic_data(tickers=all_syms, days=max(360, train_window + test_window * 2))
+            for sym in all_syms:
+                c = synth_df[sym].astype(float)
+                frames[sym] = pd.DataFrame({
+                    "Open": c * 0.998,
+                    "High": c * 1.008,
+                    "Low": c * 0.992,
+                    "Close": c,
+                    "Volume": 2000.0 * 1000.0,
+                }, index=pd.DatetimeIndex(synth_df.index))
+
+        valid_tickers = [t for t in clean_tickers if t in frames]
+        common_idx = frames[bench_sym].index
+        for t in valid_tickers:
+            common_idx = common_idx.intersection(frames[t].index)
+        common_idx = common_idx.sort_values()
+
+        total_days = len(common_idx)
+        splits = WalkForwardSplitter.split(total_days, train_window, test_window, step_days=step_days or test_window)
+        if not splits:
+            if not allow_synthetic_fallback:
+                raise ValueError(
+                    f"Insufficient overlapping history ({total_days} bars) for train={train_window}, test={test_window} with allow_synthetic_fallback=False."
+                )
+            raise ValueError(f"Insufficient historical bars ({total_days}) for walk-forward split.")
+
+        for sym in valid_tickers + [bench_sym]:
+            frames[sym] = frames[sym].loc[common_idx]
+
+        bench_close = frames[bench_sym]["Close"].astype(float).values
+        capital = float(self.initial_capital)
+        initial_bench_p = float(bench_close[splits[0][1][0]])
+        daily_equity: List[float] = [capital]
+        daily_bench: List[float] = [capital]
+        daily_dates: List[str] = [str(common_idx[splits[0][1][0]])[:10]]
+        is_sharpes: List[float] = []
+        oos_sharpes: List[float] = []
+        window_reports: List[Dict[str, Any]] = []
+        all_trade_pnls: List[float] = []
+        all_tca_costs: List[float] = []
+
+        with tempfile.TemporaryDirectory(prefix="wf_autopilot_") as tmp_root:
+            for fold_idx, ((tr_s, tr_e), (te_s, te_e)) in enumerate(splits):
+                tr_rets = []
+                for t in valid_tickers:
+                    c_tr = frames[t]["Close"].iloc[tr_s:tr_e].astype(float).values
+                    if len(c_tr) > 2:
+                        tr_rets.append(np.diff(c_tr) / c_tr[:-1])
+                if tr_rets:
+                    port_is = np.mean(np.column_stack(tr_rets), axis=1)
+                    is_std = float(np.std(port_is, ddof=1)) if len(port_is) > 1 else 0.015
+                    is_sharpe = float(((np.mean(port_is) - 0.0425 / 252.0) / max(1e-6, is_std)) * math.sqrt(252.0))
+                else:
+                    is_sharpe = 0.0
+                is_sharpes.append(is_sharpe)
+
+                fold_dir = os.path.join(tmp_root, f"fold_{fold_idx}")
+                os.makedirs(fold_dir, exist_ok=True)
+                fold_start_cap = capital
+                pe = PaperTradingEngine(
+                    portfolio_file=os.path.join(fold_dir, "pf.json"),
+                    journal_csv_path=os.path.join(fold_dir, "journal.csv"),
+                    initial_capital=fold_start_cap,
+                    enforce_journal_gate=False,
+                    real_brokerage_mode=True,
+                )
+                ap_kw: Dict[str, Any] = {
+                    "enabled": True,
+                    "allow_after_hours_paper": True,
+                    "auto_deploy_cash": True,
+                    "enable_mc_decision_engine": True,
+                    "enable_ai_committee_gate": False,
+                    "enable_news_due_diligence": False,
+                    "enable_news_discovery": False,
+                    "enable_dynamic_watchlist": False,
+                    "mirror_to_alpaca": False,
+                    "enforce_day_trader_skill": False,
+                    "cash_reserve_usd": max(2_500.0, fold_start_cap * 0.10),
+                    "min_deploy_buffer_usd": 500.0,
+                    "min_order_usd": min(5_000.0, max(500.0, fold_start_cap * 0.02)),
+                    "equity_stop_loss_pct": 8.0,
+                    "equity_take_profit_pct": 18.0,
+                }
+                if autopilot_config:
+                    ap_kw.update(autopilot_config)
+                mgr = AutoPortfolioManager(
+                    engine=pe,
+                    config_path=os.path.join(fold_dir, "cfg.json"),
+                    state_path=os.path.join(fold_dir, "state.json"),
+                    log_path=os.path.join(fold_dir, "log.jsonl"),
+                    blocked_trades_log_path=os.path.join(fold_dir, "blocked.jsonl"),
+                    shadow_trades_log_path=os.path.join(fold_dir, "shadow.jsonl"),
+                    desk_v2_config=DeskV2Config(enable_tca_v2=True, enable_macro_regime_gate=False),
+                )
+                mgr.update_config(AutoPilotConfig(**ap_kw))
+                mgr.watchlist = list(valid_tickers)
+
+                fold_eq: List[float] = [fold_start_cap]
+                for d_idx in range(te_s, te_e):
+                    ts = common_idx[d_idx]
+                    ts_dt = ts.to_pydatetime() if hasattr(ts, "to_pydatetime") else datetime.datetime.combine(ts, datetime.time(15, 0))
+                    now_et = (ts_dt.replace(tzinfo=et_tz) if ts_dt.tzinfo is None else ts_dt.astimezone(et_tz)).replace(hour=14, minute=30)
+
+                    quotes: Dict[str, float] = {}
+                    daily_slice: Dict[str, pd.DataFrame] = {}
+                    intraday_slice: Dict[str, pd.DataFrame] = {}
+                    for t in valid_tickers:
+                        sub = frames[t].iloc[: d_idx + 1]
+                        quotes[t] = float(sub["Close"].iloc[-1])
+                        daily_slice[t] = sub.tail(120)
+                        intraday_slice[t] = sub.tail(60)
+
+                    res = mgr.run_cycle(
+                        execute_trades=True,
+                        force_after_hours=True,
+                        quotes_override=quotes,
+                        daily_ohlcv_override=daily_slice,
+                        intraday_ohlcv_override=intraday_slice,
+                        now_et_override=now_et,
+                    )
+                    eq_now = float(res.get("total_equity") or fold_eq[-1])
+                    fold_eq.append(eq_now)
+                    daily_equity.append(eq_now)
+                    daily_bench.append(self.initial_capital * (float(bench_close[d_idx]) / initial_bench_p))
+                    daily_dates.append(str(ts)[:10])
+
+                capital = fold_eq[-1]
+                pf_end = pe.load_portfolio()
+                closed = list(pf_end.get("closed_trades") or [])
+                all_trade_pnls.extend(float(c.get("net_realized_pnl", c.get("realized_pnl", 0.0)) or 0.0) for c in closed)
+                all_tca_costs.append(float(pf_end.get("total_tca_paid_usd", 0.0) or 0.0))
+
+                oos_arr = np.asarray(fold_eq, dtype=float)
+                oos_rets = np.diff(oos_arr) / np.maximum(1.0, oos_arr[:-1])
+                oos_std = float(np.std(oos_rets, ddof=1)) if len(oos_rets) > 1 else 0.015
+                oos_sharpe = float(((np.mean(oos_rets) - 0.0425 / 252.0) / max(1e-6, oos_std)) * math.sqrt(252.0))
+                oos_sharpes.append(oos_sharpe)
+                window_reports.append({
+                    "fold": fold_idx + 1,
+                    "train_dates": f"{str(common_idx[tr_s])[:10]} to {str(common_idx[tr_e - 1])[:10]}",
+                    "test_dates": f"{str(common_idx[te_s])[:10]} to {str(common_idx[te_e - 1])[:10]}",
+                    "in_sample_sharpe": round(is_sharpe, 2),
+                    "out_of_sample_sharpe": round(oos_sharpe, 2),
+                    "out_of_sample_return_pct": round(((fold_eq[-1] - fold_start_cap) / max(1.0, fold_start_cap)) * 100.0, 2),
+                    "closed_trades": len(closed),
+                })
+
+        metrics = calculate_institutional_metrics(
+            portfolio_series=daily_equity,
+            benchmark_series=daily_bench,
+            trade_pnls=all_trade_pnls,
+            tca_costs=all_tca_costs,
+        )
+        avg_is = float(np.mean(is_sharpes)) if is_sharpes else 0.0
+        avg_oos = float(np.mean(oos_sharpes)) if oos_sharpes else 0.0
+        wfe_ratio = round((avg_oos / avg_is), 4) if avg_is > 0 else 0.0
+        net_alpha = round(float(metrics["total_return_pct"]) - float(metrics["benchmark_return_pct"]), 2)
+        return {
+            "strategy": "AutoPortfolioManager_WalkForward",
+            "data_source": data_source,
+            "tickers": valid_tickers,
+            "benchmark": bench_sym,
+            "initial_capital_usd": self.initial_capital,
+            "ending_capital_usd": round(daily_equity[-1], 2),
+            "metrics": metrics,
+            "walk_forward_efficiency": {
+                "in_sample_avg_sharpe": round(avg_is, 2),
+                "out_of_sample_avg_sharpe": round(avg_oos, 2),
+                "wfe_ratio": wfe_ratio,
+                "robustness_verdict": "ROBUST_EDGE" if wfe_ratio >= 0.50 else "POTENTIAL_OVERFIT",
+            },
+            "net_alpha_vs_spy_pct": net_alpha,
+            "total_trades": len(all_trade_pnls),
+            "total_tca_cost_usd": round(sum(all_tca_costs), 2),
+            "windows": window_reports,
+            "daily_dates": daily_dates,
+            "daily_equity": [round(v, 2) for v in daily_equity],
+            "daily_benchmark": [round(v, 2) for v in daily_bench],
+        }
+
 
 # =============================================================================
 # 4. ALGO OPPORTUNITY SCANNER & COMMITTEE GATEKEEPER
@@ -1049,3 +1296,30 @@ class AlgoOpportunityScanner:
         # Sort descending by Expected PnL
         opportunities.sort(key=lambda x: x["expected_pnl_usd"], reverse=True)
         return opportunities
+
+
+def run_autopilot_walk_forward(
+    *,
+    tickers: List[str],
+    benchmark: str = "SPY",
+    train_window: int = 180,
+    test_window: int = 60,
+    step_days: Optional[int] = None,
+    initial_capital: float = 200_000.0,
+    ohlcv_map: Optional[Dict[str, pd.DataFrame]] = None,
+    period: str = "3y",
+    allow_synthetic_fallback: bool = False,
+    autopilot_config: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Convenience entrypoint delegating to `WalkForwardBacktester.run_autopilot_walk_forward`."""
+    return WalkForwardBacktester(initial_capital=initial_capital).run_autopilot_walk_forward(
+        tickers=tickers,
+        benchmark=benchmark,
+        train_window=train_window,
+        test_window=test_window,
+        step_days=step_days,
+        ohlcv_map=ohlcv_map,
+        period=period,
+        allow_synthetic_fallback=allow_synthetic_fallback,
+        autopilot_config=autopilot_config,
+    )
