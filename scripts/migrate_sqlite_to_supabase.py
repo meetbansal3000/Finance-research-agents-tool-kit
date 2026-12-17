@@ -38,6 +38,18 @@ def _parse_json_dict(raw: Any) -> Dict[str, Any]:
     return {}
 
 
+def _parse_json_val(raw: Any, default: Any) -> Any:
+    if isinstance(raw, type(default)):
+        return raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, type(default)) else default
+        except Exception:
+            return default
+    return default
+
+
 def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
     row = conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
@@ -47,16 +59,29 @@ def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
 
 
 def load_sqlite_export(db_path: Path, tenant_id: str | None = None) -> Dict[str, List[Dict[str, Any]]]:
-    """Read and normalize all migration rows from a local SQLite database."""
+    """Read and normalize all migration rows from a local SQLite database (7 tables)."""
     resolved_tenant = get_tenant_id(tenant_id)
+    empty_payload: Dict[str, List[Dict[str, Any]]] = {
+        "sentiment_cache": [],
+        "sentiment_snapshots": [],
+        "signal_ledger": [],
+        "trade_ledger": [],
+        "portfolio_snapshots": [],
+        "chart_analyses": [],
+        "pending_trade_setups": [],
+    }
     if not db_path.exists():
-        return {"sentiment_cache": [], "sentiment_snapshots": [], "signal_ledger": []}
+        return empty_payload
 
     conn = sqlite3.connect(str(db_path), timeout=15)
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
     cache_rows: List[Dict[str, Any]] = []
     snapshot_map: Dict[tuple[str, str], Dict[str, Any]] = {}
     signal_rows: List[Dict[str, Any]] = []
+    trade_rows: List[Dict[str, Any]] = []
+    portfolio_rows: List[Dict[str, Any]] = []
+    chart_rows: List[Dict[str, Any]] = []
+    setup_rows: List[Dict[str, Any]] = []
 
     try:
         if _table_exists(conn, "sentiment_cache"):
@@ -142,6 +167,97 @@ def load_sqlite_export(db_path: Path, tenant_id: str | None = None) -> Dict[str,
                         "is_demo": bool(int(r[12] or 0)),
                     }
                 )
+
+        if _table_exists(conn, "trade_ledger"):
+            for r in conn.execute(
+                "SELECT tenant_id, client_order_id, executed_at, mode, ticker, side, quantity, "
+                "entry_price, stop_loss, take_profit, status, strategy_name, rationale, metadata_json "
+                "FROM trade_ledger"
+            ).fetchall():
+                trade_rows.append(
+                    {
+                        "tenant_id": str(r[0] or resolved_tenant),
+                        "client_order_id": str(r[1]),
+                        "executed_at": str(r[2] or now_iso),
+                        "mode": str(r[3] or "paper").strip().lower(),
+                        "ticker": str(r[4]).strip().upper(),
+                        "side": str(r[5]).strip().upper(),
+                        "quantity": float(r[6]),
+                        "entry_price": r[7],
+                        "stop_loss": r[8],
+                        "take_profit": r[9],
+                        "status": str(r[10] or "SUBMITTED"),
+                        "strategy_name": r[11],
+                        "rationale": r[12],
+                        "metadata": _parse_json_dict(r[13]),
+                    }
+                )
+
+        if _table_exists(conn, "portfolio_snapshots"):
+            for r in conn.execute(
+                "SELECT tenant_id, snapshot_at, mode, equity, cash, buying_power, positions_json "
+                "FROM portfolio_snapshots"
+            ).fetchall():
+                portfolio_rows.append(
+                    {
+                        "tenant_id": str(r[0] or resolved_tenant),
+                        "snapshot_at": str(r[1] or now_iso),
+                        "mode": str(r[2] or "paper").strip().lower(),
+                        "equity": float(r[3]),
+                        "cash": float(r[4]),
+                        "buying_power": r[5],
+                        "positions_json": _parse_json_val(r[6], []),
+                    }
+                )
+
+        if _table_exists(conn, "chart_analyses"):
+            for r in conn.execute(
+                "SELECT tenant_id, ticker, timeframe, lookback, regime, patterns_json, sr_zones_json, "
+                "forecast_json, vision_review_json, provider_used, strategy_selected, created_at, "
+                "realized_price_horizon, direction_hit FROM chart_analyses"
+            ).fetchall():
+                chart_rows.append(
+                    {
+                        "tenant_id": str(r[0] or resolved_tenant),
+                        "ticker": str(r[1]).strip().upper(),
+                        "timeframe": str(r[2]),
+                        "lookback": str(r[3] or "3mo"),
+                        "regime": str(r[4]),
+                        "patterns_json": _parse_json_val(r[5], []),
+                        "sr_zones_json": _parse_json_dict(r[6]),
+                        "forecast_json": _parse_json_dict(r[7]),
+                        "vision_review_json": _parse_json_dict(r[8]),
+                        "provider_used": r[9],
+                        "strategy_selected": r[10],
+                        "created_at": str(r[11] or now_iso),
+                        "realized_price_horizon": r[12],
+                        "direction_hit": None if r[13] is None else bool(int(r[13])),
+                    }
+                )
+
+        if _table_exists(conn, "pending_trade_setups"):
+            for r in conn.execute(
+                "SELECT tenant_id, symbol, timeframe, strategy_id, side, entry, stop_loss, "
+                "take_profit, qty, status, client_order_id, created_at, decided_at "
+                "FROM pending_trade_setups"
+            ).fetchall():
+                setup_rows.append(
+                    {
+                        "tenant_id": str(r[0] or resolved_tenant),
+                        "symbol": str(r[1]).strip().upper(),
+                        "timeframe": str(r[2]),
+                        "strategy_id": str(r[3]),
+                        "side": str(r[4]).strip().upper(),
+                        "entry": float(r[5]),
+                        "stop_loss": float(r[6]),
+                        "take_profit": float(r[7]),
+                        "qty": float(r[8]),
+                        "status": str(r[9] or "PENDING_APPROVAL"),
+                        "client_order_id": r[10],
+                        "created_at": str(r[11] or now_iso),
+                        "decided_at": r[12],
+                    }
+                )
     finally:
         conn.close()
 
@@ -149,6 +265,10 @@ def load_sqlite_export(db_path: Path, tenant_id: str | None = None) -> Dict[str,
         "sentiment_cache": cache_rows,
         "sentiment_snapshots": list(snapshot_map.values()),
         "signal_ledger": signal_rows,
+        "trade_ledger": trade_rows,
+        "portfolio_snapshots": portfolio_rows,
+        "chart_analyses": chart_rows,
+        "pending_trade_setups": setup_rows,
     }
 
 
@@ -156,6 +276,7 @@ def migrate_sqlite_to_supabase(
     db_path: Path = DEFAULT_DB_PATH,
     supabase_storage: SupabaseStorage | None = None,
     batch_size: int = 100,
+    include_all_tables: bool = False,
 ) -> Dict[str, int]:
     """Read local SQLite tables and idempotently upsert batches of 100 into Supabase."""
     payloads = load_sqlite_export(Path(db_path))
@@ -186,7 +307,39 @@ def migrate_sqlite_to_supabase(
         on_conflict="tenant_id,ticker,signal_date,is_demo",
         batch_size=batch_size,
     )
-    return {"cache": n_cache, "snapshots": n_snap, "signals": n_sig}
+    n_trades = supabase_storage.batch_upsert_table(
+        "trade_ledger",
+        payloads["trade_ledger"],
+        on_conflict="tenant_id,client_order_id",
+        batch_size=batch_size,
+    )
+    n_pf_snaps = supabase_storage.batch_upsert_table(
+        "portfolio_snapshots",
+        payloads["portfolio_snapshots"],
+        on_conflict="tenant_id,mode,snapshot_at",
+        batch_size=batch_size,
+    )
+    n_charts = supabase_storage.batch_upsert_table(
+        "chart_analyses",
+        payloads["chart_analyses"],
+        on_conflict="tenant_id,ticker,timeframe,created_at",
+        batch_size=batch_size,
+    )
+    n_setups = supabase_storage.batch_upsert_table(
+        "pending_trade_setups",
+        payloads["pending_trade_setups"],
+        on_conflict="tenant_id,symbol,timeframe,strategy_id,created_at",
+        batch_size=batch_size,
+    )
+    result: Dict[str, int] = {"cache": n_cache, "snapshots": n_snap, "signals": n_sig}
+    if include_all_tables or any((n_trades, n_pf_snaps, n_charts, n_setups)):
+        result.update({
+            "trades": n_trades,
+            "portfolio_snapshots": n_pf_snaps,
+            "chart_analyses": n_charts,
+            "pending_trade_setups": n_setups,
+        })
+    return result
 
 
 def main() -> int:

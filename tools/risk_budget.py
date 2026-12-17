@@ -909,14 +909,9 @@ def record_blocked_trade(
         "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         **record,
     }
-    line = json.dumps(payload, default=str) + "\n"
-    with _LOG_WRITE_LOCK:
-        os.makedirs(base_dir, exist_ok=True)
-        with open(target_path, "a", encoding="utf-8") as fh:
-            fh.write(line)
-            fh.flush()
-            os.fsync(fh.fileno())
-    return Path(target_path)
+    from tools.file_io import append_jsonl_rotating
+
+    return append_jsonl_rotating(target_path, payload)
 
 
 class RiskBudgetEngine:

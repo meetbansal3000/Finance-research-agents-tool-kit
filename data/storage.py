@@ -196,6 +196,18 @@ class StorageBackend(ABC):
     ) -> Optional[Dict[str, Any]]:
         ...
 
+    @abstractmethod
+    def record_portfolio_snapshot(self, snapshot: Dict[str, Any]) -> None:
+        ...
+
+    @abstractmethod
+    def fetch_portfolio_snapshots(
+        self,
+        mode: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        ...
+
 
 # -----------------------------------------------------------------------------
 # Local SQLite Implementation (Fallback & Isolated Test DB)
@@ -215,6 +227,7 @@ class SQLiteStorage(StorageBackend):
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.db_path), timeout=15)
         try:
+            conn.execute("PRAGMA busy_timeout=15000")
             conn.execute("PRAGMA journal_mode=WAL")
             yield conn
             conn.commit()
@@ -313,7 +326,8 @@ class SQLiteStorage(StorageBackend):
                     equity REAL NOT NULL,
                     cash REAL NOT NULL,
                     buying_power REAL,
-                    positions_json TEXT NOT NULL DEFAULT '[]'
+                    positions_json TEXT NOT NULL DEFAULT '[]',
+                    UNIQUE(tenant_id, mode, snapshot_at)
                 )
                 """
             )
@@ -374,6 +388,15 @@ class SQLiteStorage(StorageBackend):
                 "tenant_id, ticker, signal_date, is_demo",
                 "idx_sqlite_signal_ledger_tenant_key",
             )
+            for idx_sql in (
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_sqlite_portfolio_snapshots_tenant_key ON portfolio_snapshots (tenant_id, mode, snapshot_at)",
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_sqlite_chart_analyses_tenant_key ON chart_analyses (tenant_id, ticker, timeframe, created_at)",
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_sqlite_pending_setups_tenant_key ON pending_trade_setups (tenant_id, symbol, timeframe, strategy_id, created_at)",
+            ):
+                try:
+                    conn.execute(idx_sql)
+                except sqlite3.IntegrityError:
+                    logger.debug("Skipping unique index %s due to pre-existing duplicate rows.", idx_sql)
 
     def get_cached_sentiment(self, cache_key: str, ttl_hours: int = 6) -> Optional[Dict[str, Any]]:
         try:
@@ -937,6 +960,79 @@ class SQLiteStorage(StorageBackend):
         except Exception as exc:
             raise StorageWriteError(f"SQLite update_pending_setup_status failed: {exc}") from exc
 
+    def record_portfolio_snapshot(self, snapshot: Dict[str, Any]) -> None:
+        try:
+            snap_at = str(
+                snapshot.get("snapshot_at") or datetime.datetime.now(datetime.timezone.utc).isoformat()
+            )
+            mode = str(snapshot.get("mode") or "paper").strip().lower()
+            positions = snapshot.get("positions")
+            if positions is None:
+                positions_json = str(snapshot.get("positions_json") or "[]")
+            elif isinstance(positions, str):
+                positions_json = positions
+            else:
+                positions_json = json.dumps(positions, default=str)
+            with self._connection() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO portfolio_snapshots (
+                        tenant_id, snapshot_at, mode, equity, cash, buying_power, positions_json
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(tenant_id, mode, snapshot_at) DO UPDATE SET
+                        equity = excluded.equity,
+                        cash = excluded.cash,
+                        buying_power = excluded.buying_power,
+                        positions_json = excluded.positions_json
+                    """,
+                    (
+                        self.tenant_id,
+                        snap_at,
+                        mode,
+                        float(snapshot["equity"]),
+                        float(snapshot["cash"]),
+                        float(snapshot["buying_power"]) if snapshot.get("buying_power") is not None else None,
+                        positions_json,
+                    ),
+                )
+        except Exception as exc:
+            raise StorageWriteError(f"SQLite record_portfolio_snapshot failed: {exc}") from exc
+
+    def fetch_portfolio_snapshots(
+        self,
+        mode: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        try:
+            with self._connection() as conn:
+                sql = (
+                    "SELECT id, tenant_id, snapshot_at, mode, equity, cash, buying_power, positions_json "
+                    "FROM portfolio_snapshots WHERE tenant_id = ? "
+                )
+                params: List[Any] = [self.tenant_id]
+                if mode:
+                    sql += "AND mode = ? "
+                    params.append(mode.strip().lower())
+                sql += "ORDER BY snapshot_at DESC, id DESC LIMIT ?"
+                params.append(int(limit))
+                rows = conn.execute(sql, params).fetchall()
+        except Exception:
+            return []
+        return [
+            {
+                "id": r[0],
+                "tenant_id": r[1],
+                "snapshot_at": r[2],
+                "mode": r[3],
+                "equity": float(r[4]),
+                "cash": float(r[5]),
+                "buying_power": float(r[6]) if r[6] is not None else None,
+                "positions": json.loads(r[7]) if r[7] else [],
+            }
+            for r in rows
+        ]
+
 
 # -----------------------------------------------------------------------------
 # Supabase PostgreSQL Implementation
@@ -1404,6 +1500,58 @@ class SupabaseStorage(StorageBackend):
             self.client.table(table_name).upsert(chunk, on_conflict=on_conflict).execute()
             total += len(chunk)
         return total
+
+    def record_portfolio_snapshot(self, snapshot: Dict[str, Any]) -> None:
+        positions = snapshot.get("positions")
+        if positions is None:
+            raw_pj = snapshot.get("positions_json")
+            positions = json.loads(raw_pj) if isinstance(raw_pj, str) else (raw_pj or [])
+        payload: Dict[str, Any] = {
+            "tenant_id": self.tenant_id,
+            "snapshot_at": str(
+                snapshot.get("snapshot_at") or datetime.datetime.now(datetime.timezone.utc).isoformat()
+            ),
+            "mode": str(snapshot.get("mode") or "paper").strip().lower(),
+            "equity": float(snapshot["equity"]),
+            "cash": float(snapshot["cash"]),
+            "positions_json": positions,
+        }
+        if snapshot.get("buying_power") is not None:
+            payload["buying_power"] = float(snapshot["buying_power"])
+        self._run_with_retry(
+            lambda: self.client.table("portfolio_snapshots")
+            .upsert(payload, on_conflict="tenant_id,mode,snapshot_at")
+            .execute(),
+            "record_portfolio_snapshot",
+            raise_on_error=True,
+        )
+
+    def fetch_portfolio_snapshots(
+        self,
+        mode: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        def _query():
+            q = self.client.table("portfolio_snapshots").select("*").eq("tenant_id", self.tenant_id)
+            if mode:
+                q = q.eq("mode", mode.strip().lower())
+            return q.order("snapshot_at", desc=True).order("id", desc=True).limit(int(limit)).execute()
+
+        resp = self._run_with_retry(_query, "fetch_portfolio_snapshots")
+        rows = getattr(resp, "data", None) or []
+        return [
+            {
+                "id": r.get("id"),
+                "tenant_id": str(r.get("tenant_id") or self.tenant_id),
+                "snapshot_at": str(r["snapshot_at"]),
+                "mode": str(r["mode"]),
+                "equity": float(r["equity"]),
+                "cash": float(r["cash"]),
+                "buying_power": float(r["buying_power"]) if r.get("buying_power") is not None else None,
+                "positions": r.get("positions_json") if isinstance(r.get("positions_json"), list) else [],
+            }
+            for r in rows
+        ]
 
 
 # -----------------------------------------------------------------------------

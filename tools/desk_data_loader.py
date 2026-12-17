@@ -17,7 +17,7 @@ import logging
 import os
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from data.storage import StorageBackend, get_storage
 from tools.paper_trading import DEFAULT_CURRENCY, DEFAULT_STARTING_CAPITAL, get_currency_symbol
@@ -26,6 +26,76 @@ logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_JOURNAL_DIR = PROJECT_ROOT / "journal"
+DEFAULT_RUNTIME_SCHEMA_PATH = DEFAULT_JOURNAL_DIR / "schemas" / "desk_v2_runtime.schema.json"
+_SCHEMA_CACHE: Dict[str, Dict[str, Any]] = {}
+
+
+def _validate_node(data: Any, spec: Dict[str, Any], path: str, errors: List[str]) -> None:
+    expected_t = spec.get("type")
+    if expected_t is not None:
+        t_list = expected_t if isinstance(expected_t, list) else [expected_t]
+        py_ok = False
+        for t_name in t_list:
+            if t_name == "object" and isinstance(data, dict):
+                py_ok = True
+            elif t_name == "array" and isinstance(data, list):
+                py_ok = True
+            elif t_name == "string" and isinstance(data, str):
+                py_ok = True
+            elif t_name == "number" and isinstance(data, (int, float)) and not isinstance(data, bool):
+                py_ok = True
+            elif t_name == "integer" and isinstance(data, int) and not isinstance(data, bool):
+                py_ok = True
+            elif t_name == "null" and data is None:
+                py_ok = True
+        if not py_ok:
+            errors.append(f"{path}: expected type {expected_t}, got {type(data).__name__}")
+            return
+    if "enum" in spec and data not in spec["enum"]:
+        errors.append(f"{path}: value {data!r} not in {spec['enum']}")
+    if isinstance(data, dict):
+        for req_k in spec.get("required", []):
+            if req_k not in data:
+                errors.append(f"{path}.{req_k}: missing required key")
+        for prop_k, prop_spec in (spec.get("properties") or {}).items():
+            if prop_k in data:
+                _validate_node(data[prop_k], prop_spec, f"{path}.{prop_k}", errors)
+    elif isinstance(data, list) and "items" in spec:
+        for idx, elem in enumerate(data[:50]):
+            _validate_node(elem, spec["items"], f"{path}[{idx}]", errors)
+
+
+def validate_runtime_payload(
+    section: str,
+    payload: Any,
+    *,
+    schema_path: Optional[Path] = None,
+    strict: bool = False,
+) -> Tuple[bool, List[str]]:
+    """Validate a runtime JSON section against `desk_v2_runtime.schema.json` (advisory by default)."""
+    s_path = Path(schema_path) if schema_path is not None else DEFAULT_RUNTIME_SCHEMA_PATH
+    cache_key = str(s_path)
+    schema = _SCHEMA_CACHE.get(cache_key)
+    if schema is None:
+        loaded = _safe_read_json(s_path)
+        if not isinstance(loaded, dict):
+            return True, []
+        schema = loaded
+        _SCHEMA_CACHE[cache_key] = schema
+
+    section_spec = (schema.get("properties") or {}).get(section)
+    if not isinstance(section_spec, dict):
+        return True, []
+
+    errors: List[str] = []
+    _validate_node(payload, section_spec, section, errors)
+    if errors:
+        msg = f"Schema advisory warning for {section}: " + "; ".join(errors[:5])
+        if strict:
+            raise ValueError(msg)
+        logger.warning(msg)
+        return False, errors
+    return True, []
 
 
 def _empty_portfolio_state() -> Dict[str, Any]:
@@ -152,6 +222,7 @@ def load_portfolio_state(
     if not isinstance(raw, dict):
         return base
 
+    validate_runtime_payload("paper_portfolio", raw, strict=False)
     merged = {**base, **raw, "_data_source": "local_journal"}
     for list_key in ("positions", "open_orders", "closed_trades", "brokerage_events"):
         if not isinstance(merged.get(list_key), list):
@@ -230,6 +301,7 @@ def load_drift_summaries(
                 continue
             item = _safe_read_json(Path(norm_fp))
             if isinstance(item, dict):
+                validate_runtime_payload("drift_summary", item, strict=False)
                 summaries.append(item)
 
     if not summaries:

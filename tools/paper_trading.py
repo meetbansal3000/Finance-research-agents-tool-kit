@@ -22,55 +22,7 @@ from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, Any, Iterator, List, Optional, Tuple, Union
 import yfinance as yf
-try:
-    from filelock import FileLock
-except ImportError:  # pragma: no cover - stdlib fallback for minimal environments
-    class FileLock:  # type: ignore[no-redef]
-        """Minimal cross-platform advisory file lock fallback when `filelock` is absent."""
-
-        def __init__(self, lock_file: Union[str, os.PathLike[str]], timeout: float = 10.0) -> None:
-            self.lock_file = str(lock_file)
-            self.timeout = float(timeout)
-            self._fh: Any = None
-
-        def __enter__(self) -> "FileLock":
-            if "\x00" in self.lock_file:
-                raise ValueError("Invalid null byte in lock_file path")
-            abs_lock = os.path.normpath(os.path.abspath(self.lock_file))
-            lock_dir = os.path.normpath(os.path.abspath(os.path.dirname(abs_lock)))
-            if not abs_lock.startswith(lock_dir + os.sep):
-                raise ValueError(f"Unsafe lock_file path: {abs_lock!r}")
-            os.makedirs(lock_dir, exist_ok=True)
-            self._fh = open(abs_lock, "a+", encoding="utf-8")
-            deadline = time.monotonic() + max(0.1, self.timeout)
-            while True:
-                try:
-                    if os.name == "nt":
-                        import msvcrt
-                        self._fh.seek(0)
-                        msvcrt.locking(self._fh.fileno(), msvcrt.LK_NBLCK, 1)
-                    else:
-                        import fcntl
-                        fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    return self
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(f"Timed out acquiring lock {self.lock_file}")
-                    time.sleep(0.02)
-
-        def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-            if self._fh is not None:
-                try:
-                    if os.name == "nt":
-                        import msvcrt
-                        self._fh.seek(0)
-                        msvcrt.locking(self._fh.fileno(), msvcrt.LK_UNLCK, 1)
-                    else:
-                        import fcntl
-                        fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
-                finally:
-                    self._fh.close()
-                    self._fh = None
+from tools.file_io import FileLock
 from tools.ledger import ProvenanceLedger
 from tools.broker_client import ExecutionCostModel, MultiExchangeRouter
 from tools.desk_config import load_desk_v2_config
@@ -1497,22 +1449,23 @@ class PaperTradingEngine:
 
     def cancel_order(self, order_id: str) -> Tuple[bool, str]:
         """Cancel a queued PENDING_OPEN or WORKING order and release its reserved buying power."""
-        data = self.load_portfolio()
-        open_orders = data.get("open_orders", [])
-        target_idx = next((i for i, o in enumerate(open_orders) if o.get("order_id") == order_id), None)
-        if target_idx is None:
-            return False, f"Working order '{order_id}' not found."
-        removed = open_orders.pop(target_idx)
-        data["open_orders"] = open_orders
-        data.setdefault("brokerage_events", []).append({
-            "event": "ORDER_CANCELLED",
-            "order_id": order_id,
-            "symbol": removed.get("symbol"),
-            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        })
-        self._sync_portfolio_totals(data)
-        self.save_portfolio(data)
-        return True, f"Cancelled working order [{order_id}] for {removed.get('symbol')}."
+        with self._portfolio_lock():
+            data = self.load_portfolio()
+            open_orders = data.get("open_orders", [])
+            target_idx = next((i for i, o in enumerate(open_orders) if o.get("order_id") == order_id), None)
+            if target_idx is None:
+                return False, f"Working order '{order_id}' not found."
+            removed = open_orders.pop(target_idx)
+            data["open_orders"] = open_orders
+            data.setdefault("brokerage_events", []).append({
+                "event": "ORDER_CANCELLED",
+                "order_id": order_id,
+                "symbol": removed.get("symbol"),
+                "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            })
+            self._sync_portfolio_totals(data)
+            self.save_portfolio(data)
+            return True, f"Cancelled working order [{order_id}] for {removed.get('symbol')}."
 
     def update_position_broker_meta(self, position_id: str, meta: Dict[str, Any]) -> bool:
         """Atomically persist broker reconciliation metadata on an open or closed position."""
@@ -2200,46 +2153,47 @@ class PaperTradingEngine:
         if div <= 0:
             return {"success": False, "message": "Dividend per share must be positive."}
 
-        data = self.load_portfolio()
-        cash = float(data.get("cash_balance", INITIAL_PORTFOLIO_CASH))
-        positions = data.get("positions", [])
+        with self._portfolio_lock():
+            data = self.load_portfolio()
+            cash = float(data.get("cash_balance", INITIAL_PORTFOLIO_CASH))
+            positions = data.get("positions", [])
 
-        adjusted_positions = []
-        total_credited = 0.0
-        total_debited = 0.0
+            adjusted_positions = []
+            total_credited = 0.0
+            total_debited = 0.0
 
-        for pos in positions:
-            if pos.get("symbol", "").upper() == sym and pos.get("asset_class", "Equities") in ["Equities", "ETFs"]:
-                qty = float(pos.get("quantity", 0.0))
-                side = pos.get("side", "BUY").upper()
-                amt = round(qty * div, 2)
-                if side == "BUY":
-                    total_credited += amt
-                    pos_action = f"Credited +${amt:,.2f}"
-                else:
-                    total_debited += amt
-                    pos_action = f"Debited -${amt:,.2f}"
+            for pos in positions:
+                if pos.get("symbol", "").upper() == sym and pos.get("asset_class", "Equities") in ["Equities", "ETFs"]:
+                    qty = float(pos.get("quantity", 0.0))
+                    side = pos.get("side", "BUY").upper()
+                    amt = round(qty * div, 2)
+                    if side == "BUY":
+                        total_credited += amt
+                        pos_action = f"Credited +${amt:,.2f}"
+                    else:
+                        total_debited += amt
+                        pos_action = f"Debited -${amt:,.2f}"
 
-                pos.setdefault("dividend_history", []).append({
-                    "dividend_per_share": div,
-                    "ex_date": ex_date or datetime.date.today().isoformat(),
-                    "total_amount": amt,
-                    "action": pos_action,
-                    "applied_at": datetime.datetime.now(datetime.timezone.utc).isoformat()
-                })
-                adjusted_positions.append({
-                    "position_id": pos.get("position_id"),
-                    "side": side,
-                    "quantity": qty,
-                    "amount": amt,
-                    "action": pos_action
-                })
+                    pos.setdefault("dividend_history", []).append({
+                        "dividend_per_share": div,
+                        "ex_date": ex_date or datetime.date.today().isoformat(),
+                        "total_amount": amt,
+                        "action": pos_action,
+                        "applied_at": datetime.datetime.now(datetime.timezone.utc).isoformat()
+                    })
+                    adjusted_positions.append({
+                        "position_id": pos.get("position_id"),
+                        "side": side,
+                        "quantity": qty,
+                        "amount": amt,
+                        "action": pos_action
+                    })
 
-        net_adjustment = round(total_credited - total_debited, 2)
-        new_cash = round(cash + net_adjustment, 2)
-        data["cash_balance"] = new_cash
-        self.save_portfolio(data)
-        self.mark_to_market()
+            net_adjustment = round(total_credited - total_debited, 2)
+            new_cash = round(cash + net_adjustment, 2)
+            data["cash_balance"] = new_cash
+            self.save_portfolio(data)
+            self.mark_to_market()
 
         ledger_id = self.ledger.record(
             tool="PaperTradingEngine.apply_dividend",
@@ -2277,45 +2231,46 @@ class PaperTradingEngine:
         if split_ratio <= 0:
             return {"success": False, "message": "Split ratio must be positive."}
 
-        data = self.load_portfolio()
-        positions = data.get("positions", [])
-        adjusted_positions = []
+        with self._portfolio_lock():
+            data = self.load_portfolio()
+            positions = data.get("positions", [])
+            adjusted_positions = []
 
-        for pos in positions:
-            if pos.get("symbol", "").upper() == sym and pos.get("asset_class", "Equities") in ["Equities", "ETFs"]:
-                old_qty = float(pos.get("quantity", 0.0))
-                old_entry = float(pos.get("entry_price", 0.0))
-                new_qty = round(old_qty * split_ratio, 6)
-                new_entry = round(old_entry / split_ratio, 4)
+            for pos in positions:
+                if pos.get("symbol", "").upper() == sym and pos.get("asset_class", "Equities") in ["Equities", "ETFs"]:
+                    old_qty = float(pos.get("quantity", 0.0))
+                    old_entry = float(pos.get("entry_price", 0.0))
+                    new_qty = round(old_qty * split_ratio, 6)
+                    new_entry = round(old_entry / split_ratio, 4)
 
-                pos["quantity"] = new_qty
-                pos["entry_price"] = new_entry
-                if "benchmark_entry_price" in pos and pos["benchmark_entry_price"]:
-                    pos["benchmark_entry_price"] = round(float(pos["benchmark_entry_price"]) / split_ratio, 4)
-                if "effective_entry_price" in pos:
-                    pos["effective_entry_price"] = round(float(pos["effective_entry_price"]) / split_ratio, 4)
-                if "current_price" in pos:
-                    pos["current_price"] = round(float(pos["current_price"]) / split_ratio, 4)
+                    pos["quantity"] = new_qty
+                    pos["entry_price"] = new_entry
+                    if "benchmark_entry_price" in pos and pos["benchmark_entry_price"]:
+                        pos["benchmark_entry_price"] = round(float(pos["benchmark_entry_price"]) / split_ratio, 4)
+                    if "effective_entry_price" in pos:
+                        pos["effective_entry_price"] = round(float(pos["effective_entry_price"]) / split_ratio, 4)
+                    if "current_price" in pos:
+                        pos["current_price"] = round(float(pos["current_price"]) / split_ratio, 4)
 
-                pos.setdefault("corporate_actions", []).append({
-                    "action": "STOCK_SPLIT",
-                    "split_ratio": split_ratio,
-                    "old_quantity": old_qty,
-                    "new_quantity": new_qty,
-                    "old_entry_price": old_entry,
-                    "new_entry_price": new_entry,
-                    "applied_at": datetime.datetime.now(datetime.timezone.utc).isoformat()
-                })
-                adjusted_positions.append({
-                    "position_id": pos.get("position_id"),
-                    "old_quantity": old_qty,
-                    "new_quantity": new_qty,
-                    "old_entry_price": old_entry,
-                    "new_entry_price": new_entry
-                })
+                    pos.setdefault("corporate_actions", []).append({
+                        "action": "STOCK_SPLIT",
+                        "split_ratio": split_ratio,
+                        "old_quantity": old_qty,
+                        "new_quantity": new_qty,
+                        "old_entry_price": old_entry,
+                        "new_entry_price": new_entry,
+                        "applied_at": datetime.datetime.now(datetime.timezone.utc).isoformat()
+                    })
+                    adjusted_positions.append({
+                        "position_id": pos.get("position_id"),
+                        "old_quantity": old_qty,
+                        "new_quantity": new_qty,
+                        "old_entry_price": old_entry,
+                        "new_entry_price": new_entry
+                    })
 
-        self.save_portfolio(data)
-        self.mark_to_market()
+            self.save_portfolio(data)
+            self.mark_to_market()
 
         ledger_id = self.ledger.record(
             tool="PaperTradingEngine.apply_stock_split",
@@ -2343,41 +2298,42 @@ class PaperTradingEngine:
         Borrow Cost = Notional Value * (annual_borrow_rate / 360) * days
         Debits cash balance and tracks cumulative borrow fee per position.
         """
-        data = self.load_portfolio()
-        cash = float(data.get("cash_balance", INITIAL_PORTFOLIO_CASH))
-        positions = data.get("positions", [])
+        with self._portfolio_lock():
+            data = self.load_portfolio()
+            cash = float(data.get("cash_balance", INITIAL_PORTFOLIO_CASH))
+            positions = data.get("positions", [])
 
-        total_cost = 0.0
-        details = []
+            total_cost = 0.0
+            details = []
 
-        daily_rate = float(annual_borrow_rate) / 360.0
+            daily_rate = float(annual_borrow_rate) / 360.0
 
-        for pos in positions:
-            if pos.get("side", "").upper() == "SELL":
-                qty = float(pos.get("quantity", 0.0))
-                px = float(pos.get("current_price", pos.get("entry_price", 0.0)))
-                mult = float(pos.get("multiplier", 1.0))
-                notional = qty * px * mult
-                cost = round(notional * daily_rate * float(days), 2)
-                total_cost += cost
+            for pos in positions:
+                if pos.get("side", "").upper() == "SELL":
+                    qty = float(pos.get("quantity", 0.0))
+                    px = float(pos.get("current_price", pos.get("entry_price", 0.0)))
+                    mult = float(pos.get("multiplier", 1.0))
+                    notional = qty * px * mult
+                    cost = round(notional * daily_rate * float(days), 2)
+                    total_cost += cost
 
-                pos["accumulated_borrow_fees"] = round(
-                    float(pos.get("accumulated_borrow_fees", 0.0)) + cost, 2
-                )
-                details.append({
-                    "position_id": pos.get("position_id"),
-                    "symbol": pos.get("symbol"),
-                    "notional": notional,
-                    "borrow_cost_usd": cost,
-                    "days": days,
-                    "annual_borrow_rate": annual_borrow_rate
-                })
+                    pos["accumulated_borrow_fees"] = round(
+                        float(pos.get("accumulated_borrow_fees", 0.0)) + cost, 2
+                    )
+                    details.append({
+                        "position_id": pos.get("position_id"),
+                        "symbol": pos.get("symbol"),
+                        "notional": notional,
+                        "borrow_cost_usd": cost,
+                        "days": days,
+                        "annual_borrow_rate": annual_borrow_rate
+                    })
 
-        total_cost = round(total_cost, 2)
-        new_cash = round(cash - total_cost, 2)
-        data["cash_balance"] = new_cash
-        self.save_portfolio(data)
-        self.mark_to_market()
+            total_cost = round(total_cost, 2)
+            new_cash = round(cash - total_cost, 2)
+            data["cash_balance"] = new_cash
+            self.save_portfolio(data)
+            self.mark_to_market()
 
         ledger_id = self.ledger.record(
             tool="PaperTradingEngine.apply_short_borrow_cost",
@@ -2440,22 +2396,23 @@ class PaperTradingEngine:
         reset_positions: bool = False
     ) -> Dict[str, Any]:
         """Configure starting capital and currency."""
-        amt = float(amount)
-        curr = currency.strip().upper()
-        self.initial_capital = amt
-        self.currency = curr
-        if reset_positions:
-            return self.reset_portfolio(initial_cash=amt, currency=curr)
-        data = self.load_portfolio()
-        old_init = float(data.get("initial_cash", amt))
-        delta = amt - old_init
-        data["initial_cash"] = amt
-        data["cash_balance"] = round(float(data.get("cash_balance", amt)) + delta, 2)
-        data["currency"] = curr
-        data["currency_symbol"] = get_currency_symbol(curr)
-        self.save_portfolio(data)
-        self.mark_to_market()
-        return data
+        with self._portfolio_lock():
+            amt = float(amount)
+            curr = currency.strip().upper()
+            self.initial_capital = amt
+            self.currency = curr
+            if reset_positions:
+                return self.reset_portfolio(initial_cash=amt, currency=curr)
+            data = self.load_portfolio()
+            old_init = float(data.get("initial_cash", amt))
+            delta = amt - old_init
+            data["initial_cash"] = amt
+            data["cash_balance"] = round(float(data.get("cash_balance", amt)) + delta, 2)
+            data["currency"] = curr
+            data["currency_symbol"] = get_currency_symbol(curr)
+            self.save_portfolio(data)
+            self.mark_to_market()
+            return data
 
     def get_analytics(
         self,

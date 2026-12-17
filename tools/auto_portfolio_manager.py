@@ -21,7 +21,7 @@ import re
 import threading
 import time
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
@@ -38,8 +38,9 @@ from tools.broker_client import AlpacaBrokerClient
 from tools.calc.walk_forward_backtest import AlgoOpportunityScanner
 from tools.day_trader_skill import DayTraderSkillBridge
 from tools.desk_config import DEFAULT_DESK_V2_CONFIG_PATH, DeskV2Config, load_desk_v2_config
+from tools.file_io import FileLock, append_jsonl_rotating, atomic_write_json
 from tools.gs_quant_bridge import GsQuantBridge
-from tools.paper_trading import PORTFOLIO_FILE, FileLock, PaperTradingEngine, get_paper_trading_engine
+from tools.paper_trading import PORTFOLIO_FILE, PaperTradingEngine, get_paper_trading_engine
 from tools.risk_budget import (
     DEFAULT_BLOCKED_TRADES_LOG_PATH,
     RiskBudgetEngine,
@@ -616,16 +617,22 @@ class AutoPilotConfig:
     max_deploy_equity_pct: float = 0.08
     chart_interval: str = "15m"
     chart_period: str = "5d"
+    _extra_fields: Dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
     @classmethod
     def from_dict(cls, raw: Optional[Dict[str, Any]]) -> "AutoPilotConfig":
         if not raw:
             return cls()
-        valid = {k: v for k, v in raw.items() if k in cls.__dataclass_fields__}
-        return cls(**valid)
+        known = {k for k in cls.__dataclass_fields__ if k != "_extra_fields"}
+        valid = {k: v for k, v in raw.items() if k in known}
+        extras = {k: v for k, v in raw.items() if k not in known and k != "_extra_fields"}
+        if isinstance(raw.get("_extra_fields"), dict):
+            extras = {**raw["_extra_fields"], **extras}
+        return cls(**valid, _extra_fields=extras)
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        core = {k: v for k, v in asdict(self).items() if k != "_extra_fields"}
+        return {**self._extra_fields, **core}
 
 
 def audit_candidate_reasoning(
@@ -944,50 +951,8 @@ def load_auto_pilot_config(config_path: str = DEFAULT_CONFIG_PATH) -> AutoPilotC
 
 
 def _atomic_write_json(path: str, payload: Any) -> None:
-    """Atomically write JSON with per-path locking, fsync, Windows retry backoff, and temp cleanup."""
-    if "\x00" in str(path):
-        raise ValueError("Invalid null byte in path")
-    target_path = os.path.normpath(os.path.abspath(str(path)))
-    parent = os.path.normpath(os.path.abspath(os.path.dirname(target_path)))
-    if not target_path.startswith(parent + os.sep):
-        raise ValueError(f"Unsafe JSON path: {target_path!r}")
-    os.makedirs(parent, exist_ok=True)
-    name = os.path.basename(target_path)
-    lock_path = os.path.normpath(os.path.abspath(os.path.join(parent, f"{name}.lock")))
-    if not lock_path.startswith(parent + os.sep):
-        raise ValueError(f"Unsafe lock JSON path: {lock_path!r}")
-    tmp_path = os.path.normpath(
-        os.path.abspath(
-            os.path.join(parent, f"{name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}")
-        )
-    )
-    if not tmp_path.startswith(parent + os.sep):
-        raise ValueError(f"Unsafe temp JSON path: {tmp_path!r}")
-
-    with _get_json_thread_lock(target_path):
-        with FileLock(lock_path, timeout=10.0):
-            try:
-                with open(tmp_path, "w", encoding="utf-8") as f:
-                    json.dump(payload, f, indent=2, default=str)
-                    f.flush()
-                    os.fsync(f.fileno())
-                last_err: Optional[Exception] = None
-                for attempt in range(12):
-                    try:
-                        os.replace(tmp_path, target_path)
-                        return
-                    except (PermissionError, OSError) as exc:
-                        last_err = exc
-                        if attempt < 11:
-                            time.sleep(min(0.15, 0.02 * (attempt + 1)))
-                if last_err is not None:
-                    raise last_err
-            finally:
-                if os.path.exists(tmp_path):
-                    try:
-                        os.remove(tmp_path)
-                    except OSError:
-                        pass
+    """Atomically write JSON via unified `tools.file_io`, preserving `os.replace` / `time.sleep` seams."""
+    atomic_write_json(path, payload, replace_fn=os.replace, sleep_fn=time.sleep)
 
 
 def save_auto_pilot_config(cfg: AutoPilotConfig, config_path: str = DEFAULT_CONFIG_PATH) -> None:
@@ -1233,11 +1198,7 @@ def _append_log_record(record: Dict[str, Any], log_path: str = DEFAULT_LOG_PATH)
         targets.append(SIDECAR_LOG_PATH)
     for path in targets:
         try:
-            parent = os.path.dirname(path)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-            with open(path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(record, default=str) + "\n")
+            append_jsonl_rotating(path, record)
         except Exception:
             pass
 
