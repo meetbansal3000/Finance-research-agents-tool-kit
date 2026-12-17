@@ -504,6 +504,7 @@ class AlpacaBrokerClient(BaseBrokerClient):
         strategy_name: Optional[str] = None,
         rationale: Optional[str] = None,
         strict_ledger: bool = False,
+        run_id: Optional[str] = None,
     ) -> Tuple[bool, str, Dict[str, Any]]:
         """Submit an order to Alpaca Markets (supports market, limit, trailing_stop, and bracket orders)."""
         killed, kill_reason = is_kill_switch_active()
@@ -527,6 +528,7 @@ class AlpacaBrokerClient(BaseBrokerClient):
                 ticker=sym,
                 side=clean_side,
                 qty=qty,
+                run_id=run_id,
             )
         )
 

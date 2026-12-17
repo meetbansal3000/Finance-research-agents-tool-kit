@@ -2475,6 +2475,7 @@ class AutoPortfolioManager:
         now_et: Optional[datetime.datetime] = None,
         regime_override: Optional[Dict[str, Any]] = None,
         macro_signals: Optional[Dict[str, Dict[str, Any]]] = None,
+        allow_alpaca_mirror: Optional[bool] = None,
     ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
         """Evaluate MC + Committee rules and execute top market entry if deployable cash/margin permits."""
         acts, pf_state = self._execute_mc_auto_deploy_batch(
@@ -2493,6 +2494,7 @@ class AutoPortfolioManager:
             now_et=now_et,
             regime_override=regime_override,
             macro_signals=macro_signals,
+            allow_alpaca_mirror=allow_alpaca_mirror,
         )
         return (acts[0] if acts else None), pf_state
 
@@ -2513,6 +2515,7 @@ class AutoPortfolioManager:
         now_et: Optional[datetime.datetime] = None,
         regime_override: Optional[Dict[str, Any]] = None,
         macro_signals: Optional[Dict[str, Dict[str, Any]]] = None,
+        allow_alpaca_mirror: Optional[bool] = None,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """Execute up to max_entries eligible equity/leveraged-ETF setups using cash or margin buying power."""
         if not (allow_exec and cfg.auto_deploy_cash):
@@ -2808,7 +2811,7 @@ class AutoPortfolioManager:
                 continue
 
             action_name = "OPEN_SHORT" if exec_side == "SELL" else "OPEN_LONG"
-            ok, msg, _ = self.engine.execute_trade(
+            ok, msg, trade_rec = self.engine.execute_trade(
                 symbol=pick["ticker"],
                 asset_class="Equities",
                 side=exec_side,
@@ -2851,20 +2854,26 @@ class AutoPortfolioManager:
                 opened_count += 1
                 today_entries_map[pick["ticker"]] = int(today_entries_map.get(pick["ticker"], 0)) + 1
                 pf_state = self.engine.mark_to_market(quotes=quotes_override, current_time=eff_now_et)
+                should_mirror = (quotes_override is None) if allow_alpaca_mirror is None else bool(allow_alpaca_mirror)
                 if (
-                    quotes_override is None
+                    should_mirror
                     and cfg.mirror_to_alpaca
                     and self._is_live_portfolio_engine()
                 ):
-                    ap_ok, ap_msg = self._mirror_open_to_alpaca(
+                    ap_ok, ap_msg, ap_meta = self._mirror_open_to_alpaca_with_meta(
                         symbol=pick["ticker"],
                         side=exec_side,
                         spot_price=px,
                         stop_loss_price=sl_px,
                         take_profit_price=tp_px,
                         cfg=cfg,
+                        quantity=int(qty),
+                        trade_uuid=(trade_rec or {}).get("trade_uuid"),
                     )
-                    act_rec["alpaca_mirror"] = {"ok": ap_ok, "msg": ap_msg}
+                    act_rec["alpaca_mirror"] = {"ok": ap_ok, "msg": ap_msg, **ap_meta}
+                    pos_id = str((trade_rec or {}).get("position_id") or "").strip()
+                    if pos_id and ap_meta:
+                        self.engine.update_position_broker_meta(pos_id, ap_meta)
             actions_out.append(act_rec)
         return actions_out, pf_state
 
@@ -3199,43 +3208,58 @@ class AutoPortfolioManager:
             return False
 
     @staticmethod
-    def _mirror_open_to_alpaca(
+    def _mirror_open_to_alpaca_with_meta(
         symbol: str,
         side: str,
         spot_price: float,
         stop_loss_price: float,
         take_profit_price: float,
         cfg: AutoPilotConfig,
+        quantity: Optional[int] = None,
+        trade_uuid: Optional[str] = None,
         broker: Optional[AlpacaBrokerClient] = None,
-    ) -> Tuple[bool, str]:
+    ) -> Tuple[bool, str, Dict[str, Any]]:
         """
-        Mirror an equity entry onto Alpaca Paper with share-class symbol normalization (`BRK-B` -> `BRK.B`).
-        Prefers bracket orders and enforces a mandatory standalone protective stop fallback if bracket fails.
+        Mirror an equity entry onto Alpaca Paper with share-class symbol normalization (`BRK-B` -> `BRK.B`),
+        collision-free per-leg `run_id`, and returned broker order metadata for Meridian reconciliation.
         """
         ap = broker or AlpacaBrokerClient(is_paper=True)
         if not ap.is_configured or spot_price <= 0:
-            return False, "Alpaca Paper API not configured."
-        sym = AlpacaBrokerClient._normalize_alpaca_symbol(symbol)
+            msg = "Alpaca Paper API not configured."
+            return False, msg, {"broker_sync_status": "SKIPPED_NOT_CONFIGURED", "broker_sync_error": msg}
+        norm_fn = (
+            getattr(AlpacaBrokerClient, "_normalize_alpaca_symbol", None)
+            or getattr(ap, "_normalize_alpaca_symbol", None)
+            or (lambda s: str(s or "").strip().upper().replace("-", "."))
+        )
+        sym = norm_fn(symbol)
+        base_run_id = str(trade_uuid or "").strip()[:34] or uuid.uuid4().hex[:12]
         try:
-            held_syms = {AlpacaBrokerClient._normalize_alpaca_symbol(p.get("symbol") or "") for p in ap.get_positions()}
-            open_syms = {AlpacaBrokerClient._normalize_alpaca_symbol(o.get("symbol") or "") for o in ap.get_orders(status="open")}
+            held_syms = {norm_fn(p.get("symbol") or "") for p in ap.get_positions()}
+            open_syms = {norm_fn(o.get("symbol") or "") for o in ap.get_orders(status="open")}
             if sym in held_syms or sym in open_syms:
-                return False, f"Alpaca already holds or has an open order for {sym}."
+                msg = f"Alpaca already holds or has an open order for {sym}."
+                return False, msg, {"broker_sync_status": "FAILED", "broker_sync_error": msg}
             acct = ap.get_account()
             acct_eq = float(acct.get("equity_usd") or 0.0)
             acct_cash = float(acct.get("cash_usd") or 0.0)
             acct_bp = float(acct.get("buying_power_usd") or acct_cash)
             eff_funds = acct_bp if float(getattr(cfg, "max_leverage_ratio", 1.0) or 1.0) > 1.0 else acct_cash
-            if acct_eq <= 0 or eff_funds < spot_price:
-                return False, f"Insufficient Alpaca Paper funds (${eff_funds:,.2f}) for {sym}."
-            budget = min(eff_funds * 0.85, acct_eq * float(cfg.max_deploy_equity_pct))
-            ap_qty = int(budget // spot_price)
-            if ap_qty < 1:
-                ap_qty = 1
+            if quantity is not None and int(quantity) > 0:
+                ap_qty = int(quantity)
+                if acct_eq <= 0 or eff_funds < spot_price:
+                    msg = f"Insufficient Alpaca Paper funds (${eff_funds:,.2f}) for {sym}."
+                    return False, msg, {"broker_sync_status": "FAILED", "broker_sync_error": msg}
+            else:
+                if acct_eq <= 0 or eff_funds < spot_price:
+                    msg = f"Insufficient Alpaca Paper funds (${eff_funds:,.2f}) for {sym}."
+                    return False, msg, {"broker_sync_status": "FAILED", "broker_sync_error": msg}
+                budget = min(eff_funds * 0.85, acct_eq * float(cfg.max_deploy_equity_pct))
+                ap_qty = max(1, int(budget // spot_price))
 
             bracket_msg = ""
             if cfg.use_alpaca_bracket_orders and float(stop_loss_price or 0.0) > 0 and float(take_profit_price or 0.0) > 0:
-                ok_b, bracket_msg, _ = ap.submit_order(
+                ok_b, bracket_msg, ord_b = ap.submit_order(
                     symbol=sym,
                     quantity=ap_qty,
                     side=side,
@@ -3244,21 +3268,33 @@ class AutoPortfolioManager:
                     order_class="bracket",
                     take_profit_price=take_profit_price,
                     stop_loss_price=stop_loss_price,
+                    run_id=f"{base_run_id}-b",
                 )
                 if ok_b:
-                    return True, bracket_msg
+                    meta = {
+                        "alpaca_order_id": str((ord_b or {}).get("id") or (ord_b or {}).get("order_id") or ""),
+                        "alpaca_client_order_id": str((ord_b or {}).get("client_order_id") or ""),
+                        "broker_sync_status": "SYNCED",
+                    }
+                    return True, bracket_msg, meta
                 logger.warning("Alpaca bracket failed for %s (%s); falling back to market + standalone stop.", sym, bracket_msg)
 
-            ok_m, msg_m, _ = ap.submit_order(
+            ok_m, msg_m, ord_m = ap.submit_order(
                 symbol=sym,
                 quantity=ap_qty,
                 side=side,
                 order_type="market",
                 time_in_force="day",
+                run_id=f"{base_run_id}-m",
             )
             if not ok_m:
-                return False, msg_m
+                return False, msg_m, {"broker_sync_status": "FAILED", "broker_sync_error": msg_m}
 
+            meta = {
+                "alpaca_order_id": str((ord_m or {}).get("id") or (ord_m or {}).get("order_id") or ""),
+                "alpaca_client_order_id": str((ord_m or {}).get("client_order_id") or ""),
+                "broker_sync_status": "SYNCED",
+            }
             if float(stop_loss_price or 0.0) > 0:
                 stop_side = "SELL" if str(side or "BUY").upper() == "BUY" else "BUY"
                 ok_s, msg_s, _ = ap.submit_order(
@@ -3268,9 +3304,10 @@ class AutoPortfolioManager:
                     order_type="stop",
                     stop_price=float(stop_loss_price),
                     time_in_force="gtc",
+                    run_id=f"{base_run_id}-s",
                 )
                 if ok_s:
-                    return True, f"{msg_m} | Mandatory standalone stop submitted @ ${float(stop_loss_price):.2f}: {msg_s}"
+                    return True, f"{msg_m} | Mandatory standalone stop submitted @ ${float(stop_loss_price):.2f}: {msg_s}", meta
                 logger.critical(
                     "Standalone protective stop failed for %s after market fill (%s); triggering emergency unwind.",
                     sym,
@@ -3280,11 +3317,35 @@ class AutoPortfolioManager:
                     ap.close_position(sym)
                 except Exception as close_exc:
                     logger.warning("Emergency unwind close_position(%s) failed: %s", sym, close_exc)
-                return False, f"Bracket ({bracket_msg}) and standalone stop ({msg_s}) failed; protective unwind attempted."
+                err = f"Bracket ({bracket_msg}) and standalone stop ({msg_s}) failed; protective unwind attempted."
+                return False, err, {"broker_sync_status": "FAILED", "broker_sync_error": err}
 
-            return True, msg_m
+            return True, msg_m, meta
         except Exception as exc:
-            return False, f"Alpaca mirror error: {exc}"
+            err = f"Alpaca mirror error: {exc}"
+            return False, err, {"broker_sync_status": "FAILED", "broker_sync_error": err}
+
+    @staticmethod
+    def _mirror_open_to_alpaca(
+        symbol: str,
+        side: str,
+        spot_price: float,
+        stop_loss_price: float,
+        take_profit_price: float,
+        cfg: AutoPilotConfig,
+        broker: Optional[AlpacaBrokerClient] = None,
+    ) -> Tuple[bool, str]:
+        """Legacy 2-tuple wrapper around `_mirror_open_to_alpaca_with_meta`."""
+        ok, msg, _ = AutoPortfolioManager._mirror_open_to_alpaca_with_meta(
+            symbol=symbol,
+            side=side,
+            spot_price=spot_price,
+            stop_loss_price=stop_loss_price,
+            take_profit_price=take_profit_price,
+            cfg=cfg,
+            broker=broker,
+        )
+        return ok, msg
 
     @staticmethod
     def _mirror_option_open_to_alpaca(
@@ -3984,6 +4045,7 @@ class AutoPortfolioManager:
                         now_et=now_et,
                         regime_override=regime_override,
                         macro_signals=macro_signals_override,
+                        allow_alpaca_mirror=(quotes_override is None),
                     )
                     if deploy_act:
                         actions.append(deploy_act)

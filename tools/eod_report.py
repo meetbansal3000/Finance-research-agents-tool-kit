@@ -219,6 +219,58 @@ def _reconcile_meridian_desk(
     )
 
 
+def reconcile_meridian_vs_alpaca_positions(
+    meridian_positions: Optional[Sequence[Dict[str, Any]]],
+    alpaca_positions: Optional[Sequence[Dict[str, Any]]],
+) -> Dict[str, Any]:
+    """Compare signed equity quantities between Meridian and Alpaca positions using normalized symbols."""
+    m_qty: Dict[str, float] = {}
+    for p in meridian_positions or []:
+        if str(p.get("asset_class") or "Equities").strip() != "Equities":
+            continue
+        sym = AlpacaBrokerClient._normalize_alpaca_symbol(str(p.get("symbol") or ""))
+        if not sym:
+            continue
+        raw_q = float(p.get("quantity", 0.0) or 0.0)
+        signed_q = -abs(raw_q) if str(p.get("side") or "BUY").strip().upper() == "SELL" else abs(raw_q)
+        m_qty[sym] = round(m_qty.get(sym, 0.0) + signed_q, 6)
+
+    a_qty: Dict[str, float] = {}
+    for p in alpaca_positions or []:
+        sym = AlpacaBrokerClient._normalize_alpaca_symbol(str(p.get("symbol") or ""))
+        if not sym:
+            continue
+        raw_q = float(p.get("qty", p.get("quantity", 0.0)) or 0.0)
+        side = str(p.get("side") or "long").strip().lower()
+        signed_q = -abs(raw_q) if side == "short" else abs(raw_q)
+        a_qty[sym] = round(a_qty.get(sym, 0.0) + signed_q, 6)
+
+    discrepancies: List[Dict[str, Any]] = []
+    matched = 0
+    for sym in sorted(set(m_qty.keys()) | set(a_qty.keys())):
+        mq = m_qty.get(sym, 0.0)
+        aq = a_qty.get(sym, 0.0)
+        delta = round(mq - aq, 6)
+        if abs(delta) > 1e-4:
+            discrepancies.append({
+                "symbol": sym,
+                "meridian_qty": mq,
+                "alpaca_qty": aq,
+                "delta_qty": delta,
+            })
+        elif abs(mq) > 1e-4:
+            matched += 1
+
+    return {
+        "available": True,
+        "position_recon_ok": len(discrepancies) == 0,
+        "matched_symbols": matched,
+        "meridian_symbols": len([v for v in m_qty.values() if abs(v) > 1e-4]),
+        "alpaca_symbols": len([v for v in a_qty.values() if abs(v) > 1e-4]),
+        "discrepancies": discrepancies,
+    }
+
+
 def _reconcile_alpaca_desk(
     alpaca_account: Optional[Dict[str, Any]],
     alpaca_positions: Optional[Sequence[Dict[str, Any]]],
@@ -241,7 +293,7 @@ def _reconcile_alpaca_desk(
     eq = float(alpaca_account.get("equity_usd") or 0.0)
     last_eq = float(alpaca_account.get("last_equity_usd") or eq)
     unreal = round(
-        sum(float(p.get("unrealized_pl", p.get("unrealized_pnl", 0.0)) or 0.0) for p in (alpaca_positions or [])),
+        sum(float(p.get("unrealized_pnl_usd", p.get("unrealized_pl", p.get("unrealized_pnl", 0.0))) or 0.0) for p in (alpaca_positions or [])),
         2,
     )
     fees = round(float(alpaca_account.get("fees_usd", alpaca_fees_usd) or 0.0), 2)
@@ -361,6 +413,18 @@ def generate_eod_report(
         alpaca_realized_pnl=alpaca_realized_pnl,
         alpaca_fees_usd=alpaca_fees_usd,
     )
+    position_recon = (
+        reconcile_meridian_vs_alpaca_positions(meridian_positions, eff_alp_pos)
+        if alpaca_recon["available"]
+        else {
+            "available": False,
+            "position_recon_ok": True,
+            "matched_symbols": 0,
+            "meridian_symbols": 0,
+            "alpaca_symbols": 0,
+            "discrepancies": [],
+        }
+    )
 
     meridian_exp = compute_desk_exposure(
         desk_name="Meridian Paper Desk",
@@ -414,7 +478,11 @@ def generate_eod_report(
         "report_date": r_date,
         "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "reconciliation": [alpaca_recon, meridian_recon],
-        "has_recon_break": any(not r["recon_ok"] for r in (alpaca_recon, meridian_recon) if r["available"]),
+        "position_reconciliation": position_recon,
+        "has_recon_break": (
+            any(not r["recon_ok"] for r in (alpaca_recon, meridian_recon) if r["available"])
+            or (alpaca_recon["available"] and not position_recon["position_recon_ok"])
+        ),
         "exposure": [alpaca_exp, meridian_exp],
         "tca_v2": tca_summary,
         "drift": {

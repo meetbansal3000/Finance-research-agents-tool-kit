@@ -1514,6 +1514,21 @@ class PaperTradingEngine:
         self.save_portfolio(data)
         return True, f"Cancelled working order [{order_id}] for {removed.get('symbol')}."
 
+    def update_position_broker_meta(self, position_id: str, meta: Dict[str, Any]) -> bool:
+        """Atomically persist broker reconciliation metadata on an open or closed position."""
+        pid = str(position_id or "").strip()
+        if not pid or not meta:
+            return False
+        with self._portfolio_lock():
+            data = self.load_portfolio()
+            for bucket in ("positions", "closed_trades"):
+                for rec in data.get(bucket, []):
+                    if rec.get("position_id") == pid:
+                        rec.update(dict(meta))
+                        self.save_portfolio(data)
+                        return True
+        return False
+
     def _process_working_orders_and_brackets(
         self,
         provided_quotes: Dict[str, float],

@@ -18,7 +18,9 @@ import sys
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Any, Dict, Optional
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo
 
 PROJECT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if PROJECT_DIR not in sys.path:
@@ -30,8 +32,12 @@ from tools.auto_portfolio_manager import (
     AutoPortfolioManager,
     save_fast_daemon_status,
 )
-from tools.broker_client import is_kill_switch_active
+from tools.broker_client import AlpacaBrokerClient, is_kill_switch_active
 from tools.chart_strategy_engine import run_chart_strategy_cycle
+from tools.desk_data_loader import DEFAULT_JOURNAL_DIR
+from tools.drift_monitor import DriftMonitor
+from tools.eod_report import DEFAULT_REPORTS_DIR, generate_eod_report
+from tools.market_calendar import is_nyse_trading_day
 from tools.paper_trading import FileLock, PaperTradingEngine
 from tools.risk_budget import is_eod_entry_cutoff_active
 from tools.telegram_bot import TelegramCommandBot
@@ -105,10 +111,91 @@ def _execute_slow_scan_and_chart(
                 "reason": str(exc),
                 "results": [],
             }
+    eod_res: Dict[str, Any] = {"ran": False, "reason": "PYTEST_SKIP"}
+    if not os.getenv("PYTEST_CURRENT_TEST"):
+        try:
+            eod_res = maybe_run_eod_reconciliation(mgr, now_et=now_et_override)
+        except Exception as exc:
+            logger.warning("EOD reconciliation trigger failed: %s", exc)
+            eod_res = {"ran": False, "reason": f"ERROR: {exc}"}
     return {
         "result": res,
         "chart_cycle_res": chart_cycle_res,
+        "eod_reconciliation": eod_res,
         "new_slow_ts": finished_ts,
+    }
+
+
+def maybe_run_eod_reconciliation(
+    mgr: AutoPortfolioManager,
+    *,
+    now_et: Optional[datetime.datetime] = None,
+    journal_dir: Optional[Path] = None,
+    output_dir: Optional[Path] = None,
+    broker: Optional[AlpacaBrokerClient] = None,
+    skip_alpaca_api: bool = False,
+) -> Dict[str, Any]:
+    """Run idempotent post-close DriftMonitor + EOD audit once per NYSE trading day (>= 16:05 ET)."""
+    eff_now = (now_et or datetime.datetime.now(ZoneInfo("America/New_York"))).astimezone(ZoneInfo("America/New_York"))
+    if not is_nyse_trading_day(eff_now.date()):
+        return {"ran": False, "reason": "NON_TRADING_DAY"}
+    if (eff_now.hour, eff_now.minute) < (16, 5):
+        return {"ran": False, "reason": "BEFORE_EOD_WINDOW"}
+
+    r_date = eff_now.date().isoformat()
+    eff_out = Path(output_dir) if output_dir else Path(DEFAULT_REPORTS_DIR)
+    target_json = eff_out / f"eod_audit_{r_date}.json"
+    if target_json.is_file():
+        return {"ran": False, "reason": "ALREADY_GENERATED", "json_path": str(target_json)}
+
+    pf_file = getattr(getattr(mgr, "engine", None), "portfolio_file", "")
+    eff_j_dir = Path(journal_dir) if journal_dir else (Path(pf_file).resolve().parent if pf_file else Path(DEFAULT_JOURNAL_DIR))
+
+    alp_acct: Optional[Dict[str, Any]] = None
+    alp_pos: Optional[List[Dict[str, Any]]] = None
+    alp_fills: List[Dict[str, Any]] = []
+    if not skip_alpaca_api:
+        ap = broker or AlpacaBrokerClient(is_paper=True)
+        if ap.is_configured:
+            try:
+                alp_acct = ap.get_account()
+                alp_pos = ap.get_positions()
+                alp_fills = ap.get_orders(status="closed", limit=200) or []
+            except Exception as exc:
+                logger.warning("Alpaca fetch skipped during daemon EOD recon: %s", exc)
+
+    meridian_fills: List[Dict[str, Any]] = []
+    if hasattr(mgr, "engine") and mgr.engine is not None:
+        try:
+            pf_state = mgr.engine.load_portfolio()
+            for rec in list(pf_state.get("positions", [])) + list(pf_state.get("closed_trades", [])):
+                opened = str(rec.get("opened_at") or rec.get("created_at") or rec.get("timestamp") or "")
+                if opened[:10] == r_date or str(rec.get("closed_at") or "")[:10] == r_date:
+                    meridian_fills.append(rec)
+        except Exception as exc:
+            logger.debug("Meridian fill harvest failed during EOD recon: %s", exc)
+
+    drift_res = DriftMonitor(drift_dir=eff_j_dir / "drift_summaries").analyze_session_drift(
+        meridian_fills=meridian_fills,
+        alpaca_fills=alp_fills,
+        session_date=r_date,
+        persist=True,
+    )
+    report = generate_eod_report(
+        report_date=r_date,
+        journal_dir=eff_j_dir,
+        output_dir=eff_out,
+        alpaca_account=alp_acct,
+        alpaca_positions=alp_pos,
+        drift_summary=drift_res,
+        skip_alpaca_api=skip_alpaca_api,
+        persist=True,
+    )
+    return {
+        "ran": True,
+        "report_date": r_date,
+        "drift_paired_count": int(drift_res.get("paired_count", 0) or 0),
+        "report": report,
     }
 
 
