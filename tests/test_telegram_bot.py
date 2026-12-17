@@ -9,8 +9,6 @@ import sys
 import urllib.error
 from unittest.mock import MagicMock
 
-import pytest
-
 from scripts import fast_risk_daemon
 from tools.alert_dispatcher import WebhookAlertDispatcher
 from tools.auto_portfolio_manager import AutoPilotConfig

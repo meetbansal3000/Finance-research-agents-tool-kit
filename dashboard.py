@@ -23,44 +23,23 @@ if PROJECT_DIR not in sys.path:
     sys.path.insert(0, PROJECT_DIR)
 
 import yfinance as yf
-import plotly.graph_objects as go
-from plotly.subplots import make_subplots
 
-from tools.calc.dcf import dcf, reverse_dcf
-from tools.backtest import BacktestSandbox
+from tools.calc.dcf import dcf
 from tools.data_layer import DataLayer
-from tools.alerts import AlertMonitor
-from tools.calc.supply_chain_opt import SupplyChainLogisticsOptimizer
 from tools.ticker_search import (
-    lookup_primary_ticker,
     load_saved_watchlist,
     add_to_watchlist,
-    remove_from_watchlist,
     reset_watchlist,
     set_watchlist,
     compute_ticker_scorecard_metrics,
     DEFAULT_WATCHLIST
 )
 from tools.paper_trading import get_paper_trading_engine
-from tools.fill_model import RealisticFillModel
-from tools.broker_client import ExecutionCostModel
 
 from tools.tradingview import (
-    format_tradingview_symbol,
-    render_tradingview_advanced_chart,
-    render_tradingview_technical_analysis,
-    render_tradingview_financials,
     launch_tradingview_desktop,
     get_tradingview_web_url
 )
-
-from tools.interactive_workflow_3d import render_interactive_3d_workflow
-from tools.journal import DecisionJournal
-from tools.meridian_desk_ui import resolve_and_fetch_live_asset
-from tools.knowledge import LocalKnowledgeBase
-from tools.briefing import WeeklyBriefingGenerator
-from tools.r_bridge import RStudioBridge
-from tools.nvidia_client import NvidiaNimClient, ACTIVE_MODELS
 
 
 def _escape_latex_dollars(text: str) -> str:
@@ -87,7 +66,6 @@ def _safe_subpath(base_dir: str, *parts: str) -> str:
 # Check if running in Streamlit
 try:
     import streamlit as st
-    import streamlit.components.v1 as components
     HAS_STREAMLIT = True
 except ImportError:
     HAS_STREAMLIT = False

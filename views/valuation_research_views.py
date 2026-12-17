@@ -1741,7 +1741,7 @@ def render_financial_copilot(ctx: Dict[str, Any]) -> None:
     with ag_tab5:
         st.subheader("📚 Awesome Quant Library Catalog (`wilsonfreitas/awesome-quant`)")
         st.caption("Searchable index of open-source quantitative pricing, backtesting, factor modeling, calendar, and data libraries.")
-        from tools.awesome_quant_catalog import get_awesome_quant_summary, search_awesome_quant
+        from tools.awesome_quant_catalog import search_awesome_quant
 
 
         aq_sum = _cached_aq_summary()
@@ -1808,7 +1808,6 @@ def render_financial_copilot(ctx: Dict[str, Any]) -> None:
         st.caption("Browse local ChartQA charts and benchmark Gemini 3.8 Flash ($0), Kimi K3.1 Pro, MiniMax M3.1 Flash, or Nemotron 3.5 Parse.")
         from tools.chartqa_connector import (
             VISION_PROVIDERS,
-            get_chartqa_status,
             load_chartqa_example,
             run_chartqa_inference,
             search_chartqa_queries,

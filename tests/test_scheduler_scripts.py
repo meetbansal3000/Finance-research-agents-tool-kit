@@ -5,7 +5,6 @@ Tests for Task 1.2 hardened Windows Task Scheduler generation & dry-run safety.
 
 from __future__ import annotations
 
-import datetime
 import subprocess
 import sys
 from zoneinfo import ZoneInfo

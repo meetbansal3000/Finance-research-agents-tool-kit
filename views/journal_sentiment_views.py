@@ -71,7 +71,6 @@ def render_decision_journal(ctx: Dict[str, Any]) -> None:
         )
 
     journal_obj = DecisionJournal()
-    journal_csv_path = journal_obj.csv_path
     _j_entries_list = journal_obj.list_decisions()
     _j_analytics = get_paper_trading_engine().get_analytics()
     _j_real_pnl = float(_j_analytics.get("realized_pnl_total", 0.0) or 0.0)
@@ -154,7 +153,7 @@ def render_decision_journal(ctx: Dict[str, Any]) -> None:
             st.rerun()
 
     # Pre-calculated values for form
-    prefill_active = st.session_state.pop("prefill_journal", False)
+    st.session_state.pop("prefill_journal", False)
     init_entry = curr_px if curr_px > 0 else 100.0
     init_target = ag["target_exit_guide"] if ag["target_exit_guide"] else round(init_entry * 1.20, 2)
     init_stop = ag["stop_loss_guide"] if ag["stop_loss_guide"] else round(init_entry * 0.85, 2)
@@ -363,7 +362,6 @@ def render_sentiment_conviction(ctx: Dict[str, Any]) -> None:
     render_tab_info_guide = ctx["render_tab_info_guide"]
     from agents.conviction_pipeline import (
         ConvictionReport,
-        get_financial_vader,
         run_conviction_pipeline,
     )
     from data.sentiment_ingest import get_sentiment_history
@@ -771,7 +769,6 @@ def render_regulatory_filings(ctx: Dict[str, Any]) -> None:
         if alerts_list:
             for a in alerts_list:
                 cat = a.get("category") or a.get("form") or "FILING"
-                sev = a.get("severity", "MEDIUM")
                 ticker = a.get("ticker", "GLOBAL")
                 title = a.get("title") or a.get("description") or "Filing Released"
                 url = a.get("url")

@@ -45,6 +45,7 @@ from tools.market_data_feed import (
     check_bar_freshness,
     fetch_us_equity_bars,
     load_chart_desk_config,
+    normalize_us_equity_ticker,
 )
 
 logger = logging.getLogger(__name__)

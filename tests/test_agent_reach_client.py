@@ -329,7 +329,6 @@ def test_rag_prioritizes_filings_and_strips_video_numbers(monkeypatch):
 
 
 def test_auto_portfolio_manager_not_blocked_by_unilateral_reach_caution(tmp_path, monkeypatch):
-    import datetime
     import time
     from tests.test_auto_portfolio_manager import _make_ohlcv
     from tools.auto_portfolio_manager import AutoPilotConfig, AutoPortfolioManager

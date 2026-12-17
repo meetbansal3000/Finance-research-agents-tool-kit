@@ -99,11 +99,11 @@ _STATE_LOCK = threading.Lock()
 _DEPLOY_LOCK = threading.Lock()
 
 from tools.autopilot_mc import (  # noqa: E402
-    _MC_NOISE_BANK,
-    _get_mc_noise_bank,
+    _MC_NOISE_BANK,  # noqa: F401
+    _get_mc_noise_bank,  # noqa: F401
     calibrate_mc_params_from_closes,
     run_zero_latency_mc_batch,
-    simulate_portfolio_monte_carlo,
+    simulate_portfolio_monte_carlo,  # noqa: F401
 )
 from tools.autopilot_technicals import (  # noqa: E402
     compute_technical_indicators,

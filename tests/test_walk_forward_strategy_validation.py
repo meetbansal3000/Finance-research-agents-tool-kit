@@ -11,7 +11,6 @@ Regression tests for Task 3.1:
 from __future__ import annotations
 
 import datetime
-from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import numpy as np

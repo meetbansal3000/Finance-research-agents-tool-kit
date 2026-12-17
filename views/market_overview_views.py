@@ -159,7 +159,6 @@ def render_executive_summary(ctx: Dict[str, Any]) -> None:
     cash_val = float(p_port.get("cash_balance", 100000.0) or 100000.0)
     eq_val = float(p_port.get("total_equity", 100000.0) or 100000.0)
     tot_invested_val = float(p_port.get("total_invested", 0.0) or 0.0)
-    unreal_val = float(p_port.get("total_unrealized_pnl", 0.0) or 0.0)
     net_ret_usd = float(p_port.get("net_return_dollar", 0.0) or 0.0)
     pnl_pct = float(p_port.get("portfolio_return_pct", 0.0) or 0.0)
     pnl_sign = "+" if pnl_pct >= 0 else ""
