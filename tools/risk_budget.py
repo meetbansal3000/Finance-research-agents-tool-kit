@@ -668,10 +668,11 @@ def check_macro_regime_gate(
         checked += 1
         trend = str(sig.get("trend") or "").upper()
         mom = float(sig.get("momentum_score", 50) or 50)
-        if trend == "DOWNTREND" and mom <= 38:
-            bear_count += 1
-        elif trend in ("UPTREND", "BULLISH_BREAKOUT") and mom >= 62:
+        intraday_chg = float(sig.get("intraday_change_pct", 0.0) or 0.0)
+        if intraday_chg >= 0.75 or (trend in ("UPTREND", "BULLISH_BREAKOUT") and mom >= 62 and intraday_chg > -0.50):
             bull_count += 1
+        elif intraday_chg <= -0.75 or (trend == "DOWNTREND" and mom <= 38 and intraday_chg < 0.50):
+            bear_count += 1
 
     if checked == 0:
         return {
@@ -796,6 +797,7 @@ def evaluate_daily_circuit_breakers(
     closed_today: List[Dict[str, Any]] = []
     round_trips_by_symbol: Dict[str, int] = {}
     last_exit_by_symbol: Dict[str, datetime.datetime] = {}
+    stopped_out_symbols_today: set = set()
 
     for tr in closed_trades:
         ts_raw = tr.get("closed_at") or tr.get("exit_timestamp") or tr.get("timestamp")
@@ -809,6 +811,9 @@ def evaluate_daily_circuit_breakers(
             round_trips_by_symbol[sym] = round_trips_by_symbol.get(sym, 0) + 1
             if tr_dt is not None and (sym not in last_exit_by_symbol or tr_dt > last_exit_by_symbol[sym]):
                 last_exit_by_symbol[sym] = tr_dt
+            reason_u = str(tr.get("close_reason") or tr.get("reason") or "").upper()
+            if "STOP_LOSS" in reason_u or "BREAKDOWN" in reason_u:
+                stopped_out_symbols_today.add(sym)
 
     # Merge explicit runtime exit timestamps recorded in auto_pilot_state
     for sym, ts_iso in ((ap_state or {}).get("symbol_exit_timestamps") or {}).items():
@@ -886,6 +891,7 @@ def evaluate_daily_circuit_breakers(
         "closed_trades_today": len(closed_today),
         "round_trips_by_symbol": round_trips_by_symbol,
         "last_exit_by_symbol": last_exit_by_symbol,
+        "stopped_out_symbols_today": sorted(stopped_out_symbols_today),
         "alert_dispatched": bool(cb_store.get("alert_dispatched")),
     }
 
@@ -1038,6 +1044,13 @@ class RiskBudgetEngine:
                     metric=eff_entries,
                     limit=cfg.max_entries_per_symbol_per_day,
                 )
+            if sym in set(circuit_breaker_state.get("stopped_out_symbols_today") or ()):
+                return _reject(
+                    "STOP_LOSS_SAME_DAY_LOCK",
+                    f"{sym} already stopped out today; same-day re-entry locked.",
+                    metric=sym,
+                    limit="1_STOP_LOSS_PER_DAY",
+                )
             last_exit = (circuit_breaker_state.get("last_exit_by_symbol") or {}).get(sym)
             if isinstance(last_exit, datetime.datetime) and int(cfg.post_exit_cooldown_minutes) > 0:
                 mins_since = (dt_et - last_exit).total_seconds() / 60.0
@@ -1111,6 +1124,33 @@ class RiskBudgetEngine:
             return _reject("INSUFFICIENT_SIZE_OR_BUYING_POWER", "Computed position size < 1 share.", sizing=sizing)
 
         notional_usd = float(shares * entry_price)
+
+        # 5b. 1-minute volume participation cap to prevent excessive TCA market-impact slippage
+        if cfg.enable_vol_targeted_sizing and float(avg_volume or 0.0) > 0.0:
+            est_1m_shares = max(100.0, float(avg_volume) / 390.0)
+            max_part_mult = max(0.08, float(cfg.max_vol_participation_pct) * 4.0)
+            max_1m_shares = max(1, int(math.floor(est_1m_shares * max_part_mult)))
+            if shares > max_1m_shares:
+                scaled_notional = float(max_1m_shares * entry_price)
+                if min_order_usd > 0 and scaled_notional < float(min_order_usd):
+                    return _reject(
+                        "LIQUIDITY_PARTICIPATION_CAP",
+                        f"{sym} max 1m-liquidity order (${scaled_notional:,.0f}, {max_1m_shares} sh) below min_order_usd (${min_order_usd:,.0f}).",
+                        metric=round(shares / est_1m_shares * 100.0, 2),
+                        limit=round(max_part_mult * 100.0, 2),
+                    )
+                shares = max_1m_shares
+                notional_usd = scaled_notional
+                self._audit_block(
+                    symbol=sym,
+                    side=clean_side,
+                    signal_source=signal_source,
+                    rule="LIQUIDITY_PARTICIPATION_CAP",
+                    rejection_reason=f"Scaled {sym} to {shares} sh (${notional_usd:,.0f}) to bound 1m volume participation.",
+                    action="SCALED_DOWN",
+                    metric=round(shares / est_1m_shares * 100.0, 2),
+                    limit=round(max_part_mult * 100.0, 2),
+                )
 
         # 6. Sector concentration & SPY/QQQ beta collar (gated by enable_sector_beta_caps)
         sector_chk: Dict[str, Any] = {"allowed": True, "scaled": False, "sector": get_gics_sector(sym, self.custom_sector_map)}

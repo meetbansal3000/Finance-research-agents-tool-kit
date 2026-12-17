@@ -581,3 +581,114 @@ def test_beta_overrides_do_not_pollute_global_rolling_beta_cache():
     assert estimate_rolling_beta("JPM", beta_overrides={"JPM": -2.5}) == pytest.approx(-2.5)
     assert estimate_rolling_beta("JPM") == pytest.approx(baseline_jpm)
 
+
+def test_intraday_macro_rally_blocks_shorts_stop_loss_same_day_lock_and_liquidity_cap(tmp_path):
+    from tools.auto_portfolio_manager import AutoPilotConfig, AutoPortfolioManager, _estimate_tca_roundtrip_pct
+
+    now_et = datetime.datetime(2026, 12, 17, 11, 30, tzinfo=ET_TZ)
+    cfg = DeskV2Config(
+        enable_macro_regime_gate=True,
+        macro_regime_action="block",
+        max_entries_per_symbol_per_day=3,
+        max_vol_participation_pct=0.02,
+    )
+    eng = RiskBudgetEngine(config=cfg, blocked_trades_log_path=tmp_path / "blocked.jsonl")
+
+    # 1. Intraday SPY +3.0% / QQQ +4.1% rally blocks counter-trend SHORT even if daily trend lagged
+    res_macro = eng.evaluate_entry(
+        symbol="ACI",
+        side="SELL",
+        entry_price=10.15,
+        atr14=0.25,
+        avg_volume=6_800_000.0,
+        equity_usd=1_000_000.0,
+        now_et=now_et,
+        macro_signals={
+            "SPY": {"available": True, "trend": "BEARISH_PULLBACK", "momentum_score": 45, "intraday_change_pct": 3.06},
+            "QQQ": {"available": True, "trend": "BEARISH_PULLBACK", "momentum_score": 48, "intraday_change_pct": 4.14},
+        },
+    )
+    assert res_macro["allowed"] is False
+    assert res_macro["rule"] == "MACRO_REGIME_COUNTERTREND"
+
+    # 2. Same-day stop-loss locks out re-entry even before max_entries_per_symbol_per_day
+    cb = evaluate_daily_circuit_breakers(
+        {
+            "total_equity": 995_000.0,
+            "closed_trades": [
+                {
+                    "symbol": "ENPH",
+                    "net_realized_pnl": -2_093.0,
+                    "closed_at": (now_et - datetime.timedelta(minutes=30)).isoformat(),
+                    "close_reason": "STOP_LOSS_TRIGGERED ($21.37)",
+                }
+            ],
+        },
+        ap_state={},
+        desk_v2_cfg=cfg,
+        now_et=now_et,
+    )
+    assert "ENPH" in cb["stopped_out_symbols_today"]
+    res_lock = eng.evaluate_entry(
+        symbol="ENPH",
+        side="SELL",
+        entry_price=21.25,
+        atr14=0.50,
+        avg_volume=4_000_000.0,
+        equity_usd=995_000.0,
+        circuit_breaker_state=cb,
+        now_et=now_et,
+    )
+    assert res_lock["allowed"] is False
+    assert res_lock["rule"] == "STOP_LOSS_SAME_DAY_LOCK"
+
+    # 3. 1-minute liquidity participation cap bounds share size on lower-ADV names
+    res_liq = eng.evaluate_entry(
+        symbol="HNI",
+        side="SELL",
+        entry_price=47.0,
+        atr14=0.70,
+        avg_volume=600_000.0,  # 1m vol ~ 1,538 sh -> 8% cap = 123 sh ($5,781)
+        equity_usd=1_000_000.0,
+        now_et=now_et,
+        min_order_usd=1_000.0,
+    )
+    assert res_liq["allowed"] is True
+    assert res_liq["shares"] <= 123
+
+    # 4. TCA roundtrip estimate reflects higher friction for thin stocks vs mega-caps
+    aapl_tca = _estimate_tca_roundtrip_pct(spot_price=326.0, avg_volume=41_000_000.0, sigma_daily=0.015, side="BUY")
+    mrp_tca = _estimate_tca_roundtrip_pct(spot_price=22.0, avg_volume=1_770_000.0, sigma_daily=0.025, side="SELL")
+    assert mrp_tca > aapl_tca
+
+    # 5. Alpaca mirror scales down oversized local-NAV qty when Alpaca account has smaller buying power
+    submitted = []
+
+    class _SmallAlpaca:
+        is_configured = True
+        def get_positions(self):
+            return []
+        def get_orders(self, status="open"):
+            return []
+        def get_account(self):
+            return {"equity_usd": 96_000.0, "cash_usd": 96_000.0, "buying_power_usd": 33_000.0}
+        def submit_order(self, **kw):
+            submitted.append(kw)
+            return True, "OK", {"id": "ord-scaled", "client_order_id": "cid-scaled"}
+
+    ok_ap, _, meta_ap = AutoPortfolioManager._mirror_open_to_alpaca_with_meta(
+        symbol="MRP",
+        side="SELL",
+        spot_price=22.0,
+        stop_loss_price=22.8,
+        take_profit_price=20.8,
+        cfg=AutoPilotConfig(use_alpaca_bracket_orders=True, max_deploy_equity_pct=0.08),
+        quantity=3561,  # $78.3k local qty > $33k Alpaca BP
+        broker=_SmallAlpaca(),
+    )
+    assert ok_ap is True
+    assert meta_ap["broker_sync_status"] == "SYNCED"
+    assert submitted[0]["quantity"] < 3561
+    assert submitted[0]["quantity"] * 22.0 <= 33_000.0 * 0.85
+
+

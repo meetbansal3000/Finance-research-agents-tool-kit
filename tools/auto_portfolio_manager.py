@@ -50,6 +50,34 @@ from tools.risk_budget import (
     record_blocked_trade,
 )
 from tools.sleeve_tracker import DEFAULT_SHADOW_TRADES_LOG_PATH, ShadowSleeveEngine
+from tools.tca_model import TCAModelV2
+
+
+def _estimate_tca_roundtrip_pct(
+    *,
+    spot_price: float,
+    avg_volume: float,
+    sigma_daily: float,
+    side: str = "BUY",
+    notional_usd: float = 50_000.0,
+) -> float:
+    """Estimate round-trip TCA v2 friction as a decimal fraction (e.g. 0.0024 = 24 bps)."""
+    px = max(0.01, float(spot_price or 0.0))
+    adv = max(100.0, float(avg_volume or 1_000_000.0))
+    est_1m_shares = max(100.0, adv / 390.0)
+    capped_notional = min(max(px, float(notional_usd or 50_000.0)), est_1m_shares * 0.08 * px)
+    qty = max(1.0, capped_notional / px)
+    vol_pct = max(0.2, float(sigma_daily or 0.018) * 100.0)
+    entry_tca = TCAModelV2.calculate_execution_costs(
+        asset_class="Equities",
+        side=side,
+        quantity=qty,
+        price=px,
+        daily_volatility_pct=vol_pct,
+        average_daily_volume=adv,
+    )
+    bps = float(entry_tca.get("friction_basis_points") or 6.0)
+    return round(max(0.0004, min(0.05, (bps * 2.0) / 10_000.0)), 6)
 
 PROJECT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DEFAULT_CONFIG_PATH = os.path.join(PROJECT_DIR, "journal", "auto_pilot_config.json")
@@ -237,6 +265,11 @@ def audit_candidate_reasoning(
         failures.append("AI Committee candidate VETO")
     if cfg.enable_ai_committee_gate and stance == "DEFENSIVE" and pos_action in ("CUT_LOSS", "TIGHTEN_STOP"):
         failures.append(f"AI Committee {pos_action} conflict under DEFENSIVE stance")
+    if cfg.enable_ai_committee_gate and cand_map and bias == "SHORT":
+        if cand_verdict in ("", "UNREVIEWED") and trend != "DOWNTREND":
+            failures.append("AI Committee has not reviewed non-downtrend SHORT setup")
+        elif cand_verdict == "CAUTION" and trend != "DOWNTREND":
+            failures.append("AI Committee CAUTION blocks non-downtrend SHORT setup")
 
     if cfg.enable_mc_decision_engine:
         if mc_verdict not in allowed_mc or mc_ev_usd <= 0:
@@ -302,6 +335,8 @@ def audit_candidate_reasoning(
                 bypass_gaps.append(f"momentum {momentum} > 40")
             if not (28.0 <= rsi14 <= 65.0):
                 bypass_gaps.append(f"RSI-14 {rsi14:.1f} outside [28, 65]")
+            if cfg.enable_ai_committee_gate and cand_map and cand_verdict in ("", "UNREVIEWED", "CAUTION"):
+                bypass_gaps.append(f"AI Committee verdict ({cand_verdict or 'UNREVIEWED'}) blocks SHORT bypass")
         if pos_action in ("CUT_LOSS", "TIGHTEN_STOP"):
             bypass_gaps.append(f"existing position has {pos_action}")
 
@@ -1576,8 +1611,26 @@ class AutoPortfolioManager:
         macro_sigs: Dict[str, Dict[str, Any]] = {}
         for idx_sym in ("SPY", "QQQ", "IWM"):
             idx_df = ohlcv_daily_map.get(idx_sym)
-            if isinstance(idx_df, pd.DataFrame) and len(idx_df) >= 20:
+            idx_5m = intraday_map.get(idx_sym) if intraday_map else None
+            intraday_chg = 0.0
+            if isinstance(idx_df, pd.DataFrame) and len(idx_df) >= 2 and "Close" in idx_df.columns:
+                prev_c = float(idx_df["Close"].dropna().iloc[-2])
+                curr_c = (
+                    float(idx_5m["Close"].dropna().iloc[-1])
+                    if isinstance(idx_5m, pd.DataFrame) and not idx_5m.empty and "Close" in idx_5m.columns
+                    else float(idx_df["Close"].dropna().iloc[-1])
+                )
+                if prev_c > 0:
+                    intraday_chg = round(((curr_c - prev_c) / prev_c) * 100.0, 2)
+            if getattr(cfg, "enable_day_trading_mode", False) and isinstance(idx_5m, pd.DataFrame) and len(idx_5m) >= 15:
+                idx_sig = summarize_chart_signal(compute_technical_indicators(idx_5m), idx_sym)
+                idx_sig["intraday_change_pct"] = intraday_chg
+                macro_sigs[idx_sym] = idx_sig
+                with _CACHE_LOCK:
+                    _LAST_SIGNAL_CACHE[idx_sym] = idx_sig
+            elif isinstance(idx_df, pd.DataFrame) and len(idx_df) >= 20:
                 idx_sig = summarize_chart_signal(compute_technical_indicators(idx_df), idx_sym)
+                idx_sig["intraday_change_pct"] = intraday_chg
                 macro_sigs[idx_sym] = idx_sig
                 with _CACHE_LOCK:
                     _LAST_SIGNAL_CACHE[idx_sym] = idx_sig
@@ -1651,8 +1704,20 @@ class AutoPortfolioManager:
                 avg_volume=avg_vol,
                 trend=sig["trend"],
             )
+            spot_px_mc = sig["last_close"] if (getattr(cfg, "enable_day_trading_mode", False) and sig.get("last_close", 0.0) > 0) else scan_res["spot_price"]
+            n_sig = news_signals_map.get(sym) or {}
             cal["atr14"] = float(sig.get("atr14", 0.0) or 0.0)
             cal["gs_beta"] = gs_metrics.get("beta_vs_benchmark")
+            cal["tca_roundtrip_pct"] = _estimate_tca_roundtrip_pct(
+                spot_price=spot_px_mc,
+                avg_volume=avg_vol,
+                sigma_daily=float(cal.get("sigma_daily", 0.018)),
+                side="SELL" if bias == "SHORT" else "BUY",
+            )
+            cal["news_count"] = int(n_sig.get("news_count", 0) or 0)
+            cal["news_sentiment"] = float(n_sig.get("news_sentiment", 0.0) or 0.0)
+            cal["news_bias"] = str(n_sig.get("news_bias") or "NEUTRAL_NEWS")
+            cal["news_catalysts"] = list(n_sig.get("catalysts") or [])
             mc_stats_update[sym] = cal
             mc_specs.append({"symbol": sym, **cal})
 
@@ -1763,25 +1828,37 @@ class AutoPortfolioManager:
             intraday_shift = float(np.clip((spot - anchor) / max(anchor, 1e-4), -0.05, 0.05))
             bias = str(cal.get("bias", "LONG")).upper()
             mu_adj = float(cal.get("mu_daily", 0.0003)) + (0.005 * intraday_shift)
+            sigma_d = float(cal.get("sigma_daily", 0.018))
+            avg_v = float(cal.get("avg_volume") or 1_000_000.0)
+            tca_rt_est = _estimate_tca_roundtrip_pct(
+                spot_price=spot,
+                avg_volume=avg_v,
+                sigma_daily=sigma_d,
+                side="SELL" if bias == "SHORT" else "BUY",
+            )
             spec = {
                 "symbol": sym_u,
                 "mu_daily": float(np.clip(mu_adj, -0.008, 0.008)),
-                "sigma_daily": float(cal.get("sigma_daily", 0.018)),
+                "sigma_daily": sigma_d,
                 "skewness": float(cal.get("skewness", 0.0)),
                 "bias": bias,
+                "tca_roundtrip_pct": tca_rt_est,
             }
             specs.append(spec)
-            meta_by_sym[sym_u] = {**cal, "spot_price": round(spot, 2), "bias": bias}
+            meta_by_sym[sym_u] = {**cal, "spot_price": round(spot, 2), "bias": bias, "tca_roundtrip_pct": tca_rt_est}
 
         if not specs:
             return [], 0.0
 
+        eff_h = 5 if getattr(cfg, "enable_day_trading_mode", False) else int(cfg.mc_horizon_days)
+        eff_sl = float(getattr(cfg, "intraday_stop_loss_pct", 4.0)) if getattr(cfg, "enable_day_trading_mode", False) else float(cfg.equity_stop_loss_pct)
+        eff_tp = float(getattr(cfg, "intraday_take_profit_pct", 10.0)) if getattr(cfg, "enable_day_trading_mode", False) else float(cfg.equity_take_profit_pct)
         mc_map, mc_ms = run_zero_latency_mc_batch(
             specs,
-            horizon_days=cfg.mc_horizon_days,
+            horizon_days=eff_h,
             n_paths=cfg.mc_paths,
-            stop_loss_pct=cfg.equity_stop_loss_pct,
-            take_profit_pct=cfg.equity_take_profit_pct,
+            stop_loss_pct=eff_sl,
+            take_profit_pct=eff_tp,
             min_win_prob_pct=cfg.mc_min_win_prob_pct,
             max_cvar_95_pct=cfg.mc_max_cvar_95_pct,
         )
@@ -1797,6 +1874,11 @@ class AutoPortfolioManager:
                 "avg_volume": float(c.get("avg_volume") or 1_000_000.0),
                 "atr14": float(c.get("atr14") or 0.0),
                 "gs_beta": c.get("gs_beta"),
+                "tca_roundtrip_pct": float(c.get("tca_roundtrip_pct", 0.0012)),
+                "news_count": int(c.get("news_count", 0) or 0),
+                "news_sentiment": float(c.get("news_sentiment", 0.0) or 0.0),
+                "news_bias": str(c.get("news_bias") or "NEUTRAL_NEWS"),
+                "news_catalysts": list(c.get("news_catalysts") or []),
                 "committee_verdict": "APPROVED" if m["mc_verdict"] in ("MC_STRONG_BUY", "MC_BUY", "MC_STRONG_SHORT", "MC_SELL_SHORT") else "REJECTED",
                 "pop_cf_pct": m["mc_prob_profit_pct"],
                 "expected_pnl_usd": m["mc_expected_pnl_usd"],
@@ -2002,7 +2084,17 @@ class AutoPortfolioManager:
             atr_bands: Optional[Dict[str, float]] = None
 
             if is_day_trade and desk_cfg.enable_vol_targeted_sizing and atr14 > 0:
-                atr_bands = compute_atr_exit_bands(entry_price=px, atr14=atr14, side=exec_side)
+                min_tca_sl = max(
+                    1.5,
+                    round(float(pick.get("tca_roundtrip_pct") or 0.0012) * 100.0 * 2.5, 2),
+                )
+                atr_bands = compute_atr_exit_bands(
+                    entry_price=px,
+                    atr14=atr14,
+                    side=exec_side,
+                    min_sl_pct=min_tca_sl,
+                    min_rr=max(1.5, float(getattr(cfg, "day_trader_min_rr", 1.5))),
+                )
                 eff_sl_pct = atr_bands["stop_loss_pct"]
                 eff_tp_pct = atr_bands["take_profit_pct"]
                 eff_dd_pct = atr_bands["trailing_drawdown_pct"]
@@ -2626,12 +2718,16 @@ class AutoPortfolioManager:
             acct_eq = float(acct.get("equity_usd") or 0.0)
             acct_cash = float(acct.get("cash_usd") or 0.0)
             acct_bp = float(acct.get("buying_power_usd") or acct_cash)
-            eff_funds = acct_bp if float(getattr(cfg, "max_leverage_ratio", 1.0) or 1.0) > 1.0 else acct_cash
+            eff_funds = acct_bp if float(getattr(cfg, "max_leverage_ratio", 1.0) or 1.0) > 1.0 else min(acct_cash, acct_bp)
             if quantity is not None and int(quantity) > 0:
-                ap_qty = int(quantity)
                 if acct_eq <= 0 or eff_funds < spot_price:
                     msg = f"Insufficient Alpaca Paper funds (${eff_funds:,.2f}) for {sym}."
                     return False, msg, {"broker_sync_status": "FAILED", "broker_sync_error": msg}
+                ap_qty = int(quantity)
+                # Scale down proportionally if local NAV order notional exceeds Alpaca Paper buying power or single-name budget
+                max_ap_budget = min(eff_funds * 0.85, max(acct_eq * float(cfg.max_deploy_equity_pct), spot_price))
+                if (ap_qty * spot_price) > (eff_funds * 0.85) or (ap_qty * spot_price) > (acct_eq * max(0.15, float(cfg.max_deploy_equity_pct) * 1.5)):
+                    ap_qty = max(1, int(max_ap_budget // spot_price))
             else:
                 if acct_eq <= 0 or eff_funds < spot_price:
                     msg = f"Insufficient Alpaca Paper funds (${eff_funds:,.2f}) for {sym}."
@@ -3426,7 +3522,7 @@ class AutoPortfolioManager:
                         circuit_breaker_state=cb_state,
                         now_et=now_et,
                         regime_override=regime_override,
-                        macro_signals=macro_signals_override,
+                        macro_signals=(macro_signals_override if macro_signals_override is not None else self._last_macro_signals),
                         allow_alpaca_mirror=(quotes_override is None),
                     )
                     if deploy_act:
