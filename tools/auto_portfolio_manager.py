@@ -510,9 +510,20 @@ def load_auto_pilot_config(config_path: str = DEFAULT_CONFIG_PATH) -> AutoPilotC
     return AutoPilotConfig()
 
 
-def _atomic_write_json(path: str, payload: Any) -> None:
+def _atomic_write_json(
+    path: str,
+    payload: Any,
+    *,
+    allow_inplace_fallback: bool = False,
+) -> None:
     """Atomically write JSON via unified `tools.file_io`, preserving `os.replace` / `time.sleep` seams."""
-    atomic_write_json(path, payload, replace_fn=os.replace, sleep_fn=time.sleep)
+    atomic_write_json(
+        path,
+        payload,
+        replace_fn=os.replace,
+        sleep_fn=time.sleep,
+        allow_inplace_fallback=allow_inplace_fallback,
+    )
 
 
 def save_auto_pilot_config(cfg: AutoPilotConfig, config_path: str = DEFAULT_CONFIG_PATH) -> None:
@@ -749,7 +760,7 @@ def discover_live_market_movers(max_per_bucket: int = 8) -> Dict[str, List[str]]
 
 
 def save_fast_daemon_status(status: Dict[str, Any], status_path: str = DEFAULT_DAEMON_STATUS_PATH) -> None:
-    _atomic_write_json(status_path, status)
+    _atomic_write_json(status_path, status, allow_inplace_fallback=True)
 
 
 def _append_log_record(record: Dict[str, Any], log_path: str = DEFAULT_LOG_PATH) -> None:

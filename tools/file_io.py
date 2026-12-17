@@ -101,6 +101,7 @@ def atomic_write_json(
     *,
     replace_fn: Callable[[str, str], None] = os.replace,
     sleep_fn: Callable[[float], None] = time.sleep,
+    allow_inplace_fallback: bool = False,
 ) -> Path:
     """Atomically write JSON with per-path thread + file locking, fsync, and Windows retry backoff."""
     target_path, parent = _validated_target_path(path)
@@ -110,23 +111,32 @@ def atomic_write_json(
     tmp_path, _ = _validated_target_path(
         os.path.join(parent, f"{name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}")
     )
+    serialized = json.dumps(payload, indent=2, default=str)
 
     with get_path_thread_lock(target_path):
         with FileLock(lock_path, timeout=10.0):
             try:
                 with open(tmp_path, "w", encoding="utf-8") as f:
-                    json.dump(payload, f, indent=2, default=str)
+                    f.write(serialized)
                     f.flush()
                     os.fsync(f.fileno())
                 last_err: Exception | None = None
-                for attempt in range(12):
+                for attempt in range(20):
                     try:
                         replace_fn(tmp_path, target_path)
                         return Path(target_path)
                     except (PermissionError, OSError) as exc:
                         last_err = exc
-                        if attempt < 11:
+                        if attempt < 19:
                             sleep_fn(min(0.15, 0.02 * (attempt + 1)))
+                if allow_inplace_fallback and isinstance(last_err, PermissionError) and os.path.isfile(target_path):
+                    # Windows readers using standard open() omit FILE_SHARE_DELETE, blocking os.replace
+                    # while still permitting an in-place overwrite under the writer FileLock.
+                    with open(target_path, "w", encoding="utf-8") as f:
+                        f.write(serialized)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    return Path(target_path)
                 if last_err is not None:
                     raise last_err
             finally:

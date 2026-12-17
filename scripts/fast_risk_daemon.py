@@ -307,7 +307,10 @@ def run_daemon_iteration(
         "chart_strategy_status": chart_cycle_res.get("status"),
         "chart_strategy_count": len(chart_cycle_res.get("results") or []),
     }
-    save_fast_daemon_status(status, status_path=status_path)
+    try:
+        save_fast_daemon_status(status, status_path=status_path)
+    except (PermissionError, OSError) as exc:
+        logger.warning("Failed to persist fast daemon status heartbeat %s: %s", status_path, exc)
     return {
         "status": status,
         "last_slow_ts": new_slow_ts,
@@ -537,13 +540,16 @@ def main() -> None:
         except Exception as exc:
             logger.warning("Failed to stop Alpaca stream cleanly: %s", exc)
         if not args.telegram_only:
-            save_fast_daemon_status({
-                "running": False,
-                "pid": None,
-                "started_at": started_at,
-                "stopped_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                "ticks": ticks,
-            })
+            try:
+                save_fast_daemon_status({
+                    "running": False,
+                    "pid": None,
+                    "started_at": started_at,
+                    "stopped_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    "ticks": ticks,
+                })
+            except (PermissionError, OSError) as exc:
+                logger.warning("Failed to save shutdown fast daemon status: %s", exc)
         if singleton_lock is not None:
             try:
                 singleton_lock.release()

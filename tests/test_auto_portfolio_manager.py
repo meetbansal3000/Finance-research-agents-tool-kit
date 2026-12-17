@@ -1167,6 +1167,71 @@ def test_fast_risk_daemon_uses_real_brokerage_mode_and_exits_nonzero_on_fatal_er
     assert captured_pe_kw.get("real_brokerage_mode") is True
 
 
+def test_save_fast_daemon_status_handles_windows_permission_error_and_heartbeat_failure(tmp_path, monkeypatch):
+    import tools.auto_portfolio_manager as apm
+    from scripts import fast_risk_daemon
+
+    status_path = tmp_path / "fast_daemon_status.json"
+    apm.save_fast_daemon_status({"running": True, "ticks": 1}, str(status_path))
+    assert apm.load_fast_daemon_status(str(status_path))["ticks"] == 1
+
+    with monkeypatch.context() as mp:
+        mp.setattr(apm.time, "sleep", lambda _s: None)
+        with open(status_path, "r", encoding="utf-8"):
+            apm.save_fast_daemon_status({"running": True, "ticks": 2}, str(status_path))
+        assert apm.load_fast_daemon_status(str(status_path))["ticks"] == 2
+        assert list(tmp_path.glob("*.tmp.*")) == []
+
+        def _always_fail_replace(src, dst):
+            raise PermissionError(5, "Access is denied", src, None, dst)
+
+        mp.setattr(apm.os, "replace", _always_fail_replace)
+        apm.save_fast_daemon_status({"running": True, "ticks": 3}, str(status_path))
+        assert apm.load_fast_daemon_status(str(status_path))["ticks"] == 3
+        assert list(tmp_path.glob("*.tmp.*")) == []
+
+    pf = tmp_path / "portfolio.json"
+    pe = PaperTradingEngine(portfolio_file=str(pf), initial_capital=100_000.0, enforce_journal_gate=False)
+    mgr = AutoPortfolioManager(
+        engine=pe,
+        config_path=str(tmp_path / "cfg.json"),
+        state_path=str(tmp_path / "state.json"),
+        log_path=str(tmp_path / "log.jsonl"),
+    )
+    mgr.update_config(AutoPilotConfig(enabled=False, slow_scan_seconds=60))
+    monkeypatch.setattr(
+        mgr,
+        "run_fast_tick",
+        lambda **kw: {
+            "timestamp_et": "2026-12-17T06:20:00-05:00",
+            "market_open": False,
+            "execution_enabled": False,
+            "latency_ms": 10.0,
+            "total_equity": 100000.0,
+            "cash_balance": 100000.0,
+            "unrealized_pnl": 0.0,
+            "realized_pnl": 0.0,
+            "open_positions": 0,
+            "actions_taken": [],
+        },
+    )
+    monkeypatch.setattr(
+        fast_risk_daemon,
+        "save_fast_daemon_status",
+        lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError(5, "Access is denied")),
+    )
+    step = fast_risk_daemon.run_daemon_iteration(
+        mgr,
+        last_slow_ts=1e12,
+        ticks_count=3,
+        started_at="2026-12-17T04:23:25+00:00",
+        status_path=str(status_path),
+        force_slow=False,
+    )
+    assert step["ticks"] == 4
+    assert step["status"]["ticks"] == 4
+
+
 
 
 
