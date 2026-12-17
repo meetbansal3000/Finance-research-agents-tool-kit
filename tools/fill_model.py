@@ -24,7 +24,13 @@ import zoneinfo
 from typing import Dict, Any, Optional, Tuple, Union
 
 from tools.broker_client import ExecutionCostModel
-
+from tools.market_calendar import (
+    is_nyse_early_close,
+    is_nyse_trading_day,
+    next_nyse_trading_day,
+    nyse_holiday_name,
+    nyse_session_close_time,
+)
 
 ET_TZ = zoneinfo.ZoneInfo("America/New_York")
 
@@ -69,6 +75,7 @@ class RealisticFillModel:
 
         now_et = now_utc.astimezone(ET_TZ)
         weekday = now_et.weekday()  # 0 = Monday, 4 = Friday, 5 = Saturday, 6 = Sunday
+        today_d = now_et.date()
 
         if weekday >= 5:
             day_name = "Saturday" if weekday == 5 else "Sunday"
@@ -78,12 +85,21 @@ class RealisticFillModel:
                 f"Regular hours are Monday-Friday 09:30-16:00 ET."
             )
 
+        holiday_name = nyse_holiday_name(today_d)
+        if holiday_name:
+            return (
+                False,
+                f"Market Closed: NYSE Holiday ({holiday_name}, {today_d.isoformat()})."
+            )
+
+        close_time = nyse_session_close_time(today_d)
         current_tod = now_et.time()
-        if current_tod < cls.MARKET_OPEN_TIME or current_tod >= cls.MARKET_CLOSE_TIME:
+        if current_tod < cls.MARKET_OPEN_TIME or current_tod >= close_time:
+            close_lbl = close_time.strftime("%H:%M:%S")
             return (
                 False,
                 f"Market Closed: Current ET time {now_et.strftime('%H:%M:%S %Z')} is outside "
-                f"regular market hours (09:30:00 - 16:00:00 ET, Mon-Fri)."
+                f"regular market hours (09:30:00 - {close_lbl} ET)."
             )
 
         return True, f"Market Open: Regular trading session active ({now_et.strftime('%H:%M:%S %Z')})."
@@ -104,27 +120,25 @@ class RealisticFillModel:
         now_et = now_utc.astimezone(ET_TZ)
         wd = now_et.weekday()
         tod = now_et.time()
+        today_d = now_et.date()
+        close_time = nyse_session_close_time(today_d)
 
-        if wd >= 5:
-            session_state = "WEEKEND"
-            days_ahead = (7 - wd) % 7
-            next_open_dt = (now_et + datetime.timedelta(days=days_ahead)).replace(
-                hour=9, minute=30, second=0, microsecond=0
-            )
+        if wd >= 5 or not is_nyse_trading_day(today_d):
+            session_state = "WEEKEND" if wd >= 5 else "HOLIDAY"
+            nxt_day = next_nyse_trading_day(today_d)
+            next_open_dt = datetime.datetime.combine(nxt_day, cls.MARKET_OPEN_TIME, tzinfo=ET_TZ)
             is_open = False
         elif tod < cls.MARKET_OPEN_TIME:
             session_state = "PRE_MARKET"
             next_open_dt = now_et.replace(hour=9, minute=30, second=0, microsecond=0)
             is_open = False
-        elif tod >= cls.MARKET_CLOSE_TIME:
+        elif tod >= close_time:
             session_state = "AFTER_HOURS"
-            days_ahead = 3 if wd == 4 else 1
-            next_open_dt = (now_et + datetime.timedelta(days=days_ahead)).replace(
-                hour=9, minute=30, second=0, microsecond=0
-            )
+            nxt_day = next_nyse_trading_day(today_d)
+            next_open_dt = datetime.datetime.combine(nxt_day, cls.MARKET_OPEN_TIME, tzinfo=ET_TZ)
             is_open = False
         else:
-            session_state = "OPEN"
+            session_state = "EARLY_CLOSE_OPEN" if is_nyse_early_close(today_d) else "OPEN"
             next_open_dt = now_et
             is_open = True
 

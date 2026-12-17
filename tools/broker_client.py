@@ -718,18 +718,36 @@ class AlpacaBrokerClient(BaseBrokerClient):
                 return f"{base}.{suffix}"
         return s
 
+    @staticmethod
+    def _parse_iso_utc(raw_ts: Any) -> Optional[datetime.datetime]:
+        txt = str(raw_ts or "").strip()
+        if not txt:
+            return None
+        try:
+            dt_val = datetime.datetime.fromisoformat(txt.replace("Z", "+00:00"))
+            if dt_val.tzinfo is None:
+                dt_val = dt_val.replace(tzinfo=datetime.timezone.utc)
+            return dt_val.astimezone(datetime.timezone.utc)
+        except Exception:
+            return None
+
     def get_latest_snapshots(
         self,
         symbols: List[str],
         feed: str = "iex",
         max_quote_spread_pct: float = 0.025,
         max_trade_dev_pct: float = 0.025,
+        now_utc: Optional[datetime.datetime] = None,
+        max_snapshot_age_seconds: float = 1800.0,
     ) -> Dict[str, float]:
         """
         Batch-fetch latest trade/quote spot prices from Alpaca Data API v2 (~250ms for 15+ symbols).
-        Applies >2.5% spread-width and >2.5% bar/trade-deviation filtering on `latestQuote` fallback
-        to prevent phantom wide-spread IEX midpoints, and normalizes share-class tickers (BRK-B -> BRK.B).
+        Applies >2.5% spread-width filtering, validates present timestamps against staleness/prior-session
+        rollover at 09:30 ET, allows tight opening-gap quotes without rejecting vs prevDailyBar, and
+        normalizes share-class tickers (BRK-B -> BRK.B).
         """
+        from tools.market_data_feed import NY_TZ, is_us_regular_market_hours
+
         raw_syms = [str(s).strip().upper() for s in symbols if str(s).strip() and "=" not in str(s)]
         if not raw_syms or not self.is_configured:
             return {}
@@ -738,6 +756,25 @@ class AlpacaBrokerClient(BaseBrokerClient):
             wire = self._normalize_alpaca_symbol(orig)
             wire_to_raw.setdefault(wire, []).append(orig)
         clean = sorted(wire_to_raw.keys())
+
+        eff_now = now_utc or datetime.datetime.now(datetime.timezone.utc)
+        if eff_now.tzinfo is None:
+            eff_now = eff_now.replace(tzinfo=datetime.timezone.utc)
+        eff_now_et = eff_now.astimezone(NY_TZ)
+        in_rth = is_us_regular_market_hours(eff_now)
+
+        def _ts_is_fresh(raw_t: Any) -> bool:
+            if not raw_t:
+                return True  # Absent-tolerant for unit test fixtures without `"t"`
+            ts_dt = self._parse_iso_utc(raw_t)
+            if ts_dt is None:
+                return True
+            if in_rth and ts_dt.astimezone(NY_TZ).date() < eff_now_et.date():
+                return False
+            age_s = (eff_now - ts_dt).total_seconds()
+            if age_s > float(max_snapshot_age_seconds):
+                return False
+            return True
 
         sym_param = ",".join(clean)
         url = f"https://data.alpaca.markets/v2/stocks/snapshots?symbols={sym_param}&feed={feed}"
@@ -755,21 +792,27 @@ class AlpacaBrokerClient(BaseBrokerClient):
                 db = snap.get("dailyBar") or {}
                 pb = snap.get("prevDailyBar") or {}
 
-                px = float(lt.get("p") or 0.0)
-                bar_ref = float(db.get("c") or pb.get("c") or 0.0)
-                if px <= 0:
+                px = float(lt.get("p") or 0.0) if _ts_is_fresh(lt.get("t")) else 0.0
+                today_bar_px = float(db.get("c") or 0.0)
+                prev_bar_px = float(pb.get("c") or 0.0)
+                bar_ref = today_bar_px or prev_bar_px
+
+                if px <= 0 and _ts_is_fresh(lq.get("t")):
                     bid = float(lq.get("bp") or 0.0)
                     ask = float(lq.get("ap") or 0.0)
                     if bid > 0 and ask >= bid:
                         mid = (bid + ask) / 2.0
                         spread_pct = (ask - bid) / mid if mid > 0 else float("inf")
                         dev_ok = True
-                        if bar_ref > 0:
-                            dev_ok = (abs(mid - bar_ref) / bar_ref) <= float(max_trade_dev_pct)
+                        # During RTH before today's dailyBar prints, don't reject tight gap quotes against prevDailyBar.
+                        ref_for_dev = today_bar_px if in_rth else bar_ref
+                        if ref_for_dev > 0:
+                            dev_ok = (abs(mid - ref_for_dev) / ref_for_dev) <= float(max_trade_dev_pct)
                         if spread_pct <= float(max_quote_spread_pct) and dev_ok:
                             px = mid
                 if px <= 0:
-                    px = bar_ref
+                    # Only fall back to daily bar (never silent yesterday's prevDailyBar during live RTH).
+                    px = today_bar_px if in_rth else bar_ref
                 if px > 0:
                     out[sym_u] = px
                     for orig_key in wire_to_raw.get(sym_u, []):

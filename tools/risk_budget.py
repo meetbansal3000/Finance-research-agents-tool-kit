@@ -722,16 +722,29 @@ def is_eod_entry_cutoff_active(
     allow_after_hours: bool = False,
 ) -> Tuple[bool, str]:
     """
-    Return `(blocked, reason)` when US Eastern time is on or after `cutoff_hhmm` (`15:25 ET`).
+    Return `(blocked, reason)` when US Eastern time is on or after `cutoff_hhmm`
+    (shifted 35m before 13:00 ET close on NYSE half-days) or on NYSE holidays.
     Exits and stop-losses remain active; only new entries are halted.
     """
     if allow_after_hours:
         return False, "AFTER_HOURS_OVERRIDE"
+    from tools.market_calendar import is_nyse_early_close, is_nyse_holiday, nyse_session_close_time
+
     dt_et = (now_et or datetime.datetime.now(ET_TZ)).astimezone(ET_TZ)
+    d_et = dt_et.date()
+    if is_nyse_holiday(d_et):
+        return True, f"NYSE holiday ({d_et.isoformat()}): new entries halted."
     parts = str(cutoff_hhmm or "15:25").split(":", 1)
     cutoff_t = datetime.time(int(parts[0]), int(parts[1]))
+    eff_label = str(cutoff_hhmm or "15:25")
+    if is_nyse_early_close(d_et):
+        early_close_dt = datetime.datetime.combine(d_et, nyse_session_close_time(d_et), tzinfo=ET_TZ)
+        early_cutoff_t = (early_close_dt - datetime.timedelta(minutes=35)).time()
+        if early_cutoff_t < cutoff_t:
+            cutoff_t = early_cutoff_t
+            eff_label = early_cutoff_t.strftime("%H:%M")
     if dt_et.weekday() < 5 and dt_et.time() >= cutoff_t:
-        return True, f"EOD entry cutoff active ({dt_et.strftime('%H:%M')} ET >= {cutoff_hhmm} ET)."
+        return True, f"EOD entry cutoff active ({dt_et.strftime('%H:%M')} ET >= {eff_label} ET)."
     return False, "WITHIN_ENTRY_WINDOW"
 
 

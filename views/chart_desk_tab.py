@@ -685,6 +685,8 @@ def render_chart_desk_tab(
                     end_date=eff_tf.get("end_date"),
                     enable_vision=enable_vision,
                     chart_output_path=snap_path,
+                    bars_df=bars_df,
+                    freshness=feed_res.get("freshness"),
                 )
                 outcome = process_chart_analysis(
                     analysis_res,

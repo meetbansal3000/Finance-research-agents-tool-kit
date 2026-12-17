@@ -1249,31 +1249,45 @@ def analyze_ticker_chart(
     llm_router: Optional[LLMRouter] = None,
     chart_output_path: Optional[Path] = None,
     now_utc: Optional[dt.datetime] = None,
+    bars_df: Optional[pd.DataFrame] = None,
+    freshness: Optional[Dict[str, Any]] = None,
 ) -> ChartAnalysisResult:
-    """Fetch US Equity/ETF bars via `market_data_feed.py` and run `analyze_chart_dataframe`."""
+    """Fetch US Equity/ETF bars via `market_data_feed.py` (or reuse `bars_df`) and run `analyze_chart_dataframe`."""
     cfg = load_chart_desk_config()
     max_age = int(cfg.get("rth_max_age_seconds", 180))
     priority = cfg.get("provider_priority")
 
-    feed_res = fetch_us_equity_bars(
-        ticker=ticker,
-        interval=interval,
-        lookback=lookback,
-        start_date=start_date,
-        end_date=end_date,
-        check_freshness=True,
-        max_age_seconds=max_age,
-        now_utc=now_utc,
-    )
-    bars = feed_res["bars"]
-    if bars is None or bars.empty:
-        raise ValueError(f"No OHLCV bars returned for {ticker} ({interval}).")
+    if bars_df is not None and not bars_df.empty:
+        bars = bars_df
+        eff_ticker = normalize_us_equity_ticker(ticker, target="yfinance")
+        eff_freshness = freshness or check_bar_freshness(
+            bars,
+            interval=interval,
+            now_utc=now_utc,
+            max_age_seconds=max_age,
+        )
+    else:
+        feed_res = fetch_us_equity_bars(
+            ticker=ticker,
+            interval=interval,
+            lookback=lookback,
+            start_date=start_date,
+            end_date=end_date,
+            check_freshness=True,
+            max_age_seconds=max_age,
+            now_utc=now_utc,
+        )
+        bars = feed_res["bars"]
+        eff_ticker = feed_res["ticker"]
+        eff_freshness = feed_res["freshness"]
+        if bars is None or bars.empty:
+            raise ValueError(f"No OHLCV bars returned for {ticker} ({interval}).")
 
     return analyze_chart_dataframe(
         df=bars,
-        ticker=feed_res["ticker"],
+        ticker=eff_ticker,
         interval=interval,
-        freshness=feed_res["freshness"],
+        freshness=eff_freshness,
         now_utc=now_utc,
         max_age_seconds=max_age,
         enable_vision=enable_vision,

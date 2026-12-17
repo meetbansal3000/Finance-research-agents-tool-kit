@@ -15,10 +15,13 @@ import os
 import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
+from zoneinfo import ZoneInfo
 
 DEFAULT_ALPACA_STREAM_URL = "wss://stream.data.alpaca.markets/v2/iex"
 DEFAULT_MAX_QUOTE_SPREAD_PCT = 0.025
 DEFAULT_MAX_TRADE_DEV_PCT = 0.025
+DEFAULT_TRADE_REF_MAX_AGE_SECONDS = 1800.0
+_ET_TZ = ZoneInfo("America/New_York")
 
 
 def _to_alpaca_wire_symbol(sym: str) -> str:
@@ -55,6 +58,7 @@ class AlpacaMarketStream:
         self._lock = threading.Lock()
         self._prices: Dict[str, Tuple[float, float]] = {}  # symbol -> (price, monotonic_ts)
         self._last_trades: Dict[str, Tuple[float, float]] = {}  # symbol -> (trade_price, monotonic_ts)
+        self._last_trade_dates: Dict[str, str] = {}  # symbol -> ET YYYY-MM-DD when `"t"` provided
         self._symbols: Set[str] = set()
         self._authenticated = False
         self._connected = False
@@ -137,6 +141,9 @@ class AlpacaMarketStream:
                     px = float(ev.get("p") or 0.0)
                     if sym and px > 0:
                         self._last_trades[sym] = (px, now)
+                        ev_date = self._extract_et_date(ev.get("t"))
+                        if ev_date:
+                            self._last_trade_dates[sym] = ev_date
                         self._prices[sym] = (px, now)
                         updates.append((sym, px))
                 elif ev_type == "q":  # Quote tick (mid) with wide-spread & trade-deviation guard
@@ -150,7 +157,16 @@ class AlpacaMarketStream:
                     if spread_pct > self.max_quote_spread_pct:
                         self._filtered_quotes += 1
                         continue
+                    ev_date = self._extract_et_date(ev.get("t"))
                     last_trade = self._last_trades.get(sym)
+                    if last_trade:
+                        prev_date = self._last_trade_dates.get(sym)
+                        expired_age = (now - last_trade[1]) > DEFAULT_TRADE_REF_MAX_AGE_SECONDS
+                        date_rolled = bool(ev_date and prev_date and ev_date != prev_date)
+                        if expired_age or date_rolled:
+                            self._last_trades.pop(sym, None)
+                            self._last_trade_dates.pop(sym, None)
+                            last_trade = None
                     if last_trade and last_trade[0] > 0:
                         dev_pct = abs(mid - last_trade[0]) / last_trade[0]
                         if dev_pct > self.max_trade_dev_pct:
@@ -166,6 +182,20 @@ class AlpacaMarketStream:
                 except Exception:
                     pass
         return len(updates)
+
+    @staticmethod
+    def _extract_et_date(raw_t: Any) -> str:
+        txt = str(raw_t or "").strip()
+        if not txt:
+            return ""
+        try:
+            import datetime
+            dt_v = datetime.datetime.fromisoformat(txt.replace("Z", "+00:00"))
+            if dt_v.tzinfo is None:
+                dt_v = dt_v.replace(tzinfo=datetime.timezone.utc)
+            return dt_v.astimezone(_ET_TZ).date().isoformat()
+        except Exception:
+            return ""
 
     async def _run_loop(self) -> None:
         import websockets

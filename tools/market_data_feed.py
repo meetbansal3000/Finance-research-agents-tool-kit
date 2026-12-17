@@ -325,16 +325,29 @@ def get_effective_ticker_timeframe(
     }
 
 
+_INTERVAL_SECONDS = {
+    "1m": 60,
+    "5m": 300,
+    "15m": 900,
+    "1h": 3600,
+    "4h": 14400,
+    "1d": 86400,
+    "1wk": 604800,
+}
+
+
 def is_us_regular_market_hours(now_utc: Optional[dt.datetime] = None) -> bool:
-    """Return True if `now_utc` falls within US Regular Trading Hours (09:30-16:00 ET, Mon-Fri)."""
+    """Return True if `now_utc` falls within US Regular Trading Hours (09:30 to session close ET on NYSE trading days)."""
+    from tools.market_calendar import is_nyse_trading_day, nyse_session_close_time
+
     current = now_utc or dt.datetime.now(UTC_TZ)
     if current.tzinfo is None:
         current = current.replace(tzinfo=UTC_TZ)
     et = current.astimezone(NY_TZ)
-    if et.weekday() >= 5:
+    if not is_nyse_trading_day(et.date()):
         return False
     t = et.time()
-    return dt.time(9, 30) <= t < dt.time(16, 0)
+    return dt.time(9, 30) <= t < nyse_session_close_time(et.date())
 
 
 def check_bar_freshness(
@@ -346,10 +359,14 @@ def check_bar_freshness(
     """
     Verify OHLCV bar freshness.
 
-    During regular US market hours (09:30-16:00 America/New_York, Mon-Fri),
-    reject quotes/bars older than `max_age_seconds` (default 180s = 3 minutes)
-    and return a structured `STALE_DATA` status.
+    During regular US market hours (09:30-close America/New_York on NYSE trading days),
+    reject bars older than `max_age_seconds` (default 180s), EXCEPT:
+    - Daily/weekly bars matching the prior NYSE trading session during RTH.
+    - Intraday bars inside the opening interval grace window (`09:30` to `09:30 + bar_sec + max_age_seconds`)
+      when the latest bar cleanly belongs to the previous NYSE trading session close.
     """
+    from tools.market_calendar import nyse_session_close_time, previous_nyse_trading_day
+
     current = now_utc or dt.datetime.now(UTC_TZ)
     if current.tzinfo is None:
         current = current.replace(tzinfo=UTC_TZ)
@@ -394,7 +411,28 @@ def check_bar_freshness(
             last_ts = last_ts.tz_convert(UTC_TZ)
 
     age_seconds = (current - last_ts.to_pydatetime()).total_seconds()
-    if in_rth and age_seconds > float(max_age_seconds):
+    is_stale = in_rth and age_seconds > float(max_age_seconds)
+    session_open_note = False
+    if is_stale:
+        et_now = current.astimezone(NY_TZ)
+        et_last = last_ts.to_pydatetime().astimezone(NY_TZ)
+        prev_day = previous_nyse_trading_day(et_now.date())
+        bar_sec = int(_INTERVAL_SECONDS.get(interval, 3600))
+        if interval in ("1d", "1wk"):
+            if et_last.date() >= prev_day:
+                is_stale = False
+                session_open_note = True
+        else:
+            open_dt = dt.datetime.combine(et_now.date(), dt.time(9, 30), tzinfo=NY_TZ)
+            opening_grace_end = open_dt + dt.timedelta(seconds=bar_sec + int(max_age_seconds))
+            if open_dt <= et_now <= opening_grace_end:
+                prev_close_dt = dt.datetime.combine(prev_day, nyse_session_close_time(prev_day), tzinfo=NY_TZ)
+                min_valid_prev_bar = prev_close_dt - dt.timedelta(seconds=max(bar_sec, 3600))
+                if et_last >= min_valid_prev_bar:
+                    is_stale = False
+                    session_open_note = True
+
+    if is_stale:
         return {
             "ok": False,
             "is_fresh": False,
@@ -419,7 +457,11 @@ def check_bar_freshness(
         "age_seconds": round(age_seconds, 2),
         "max_age_seconds": int(max_age_seconds),
         "last_bar_utc": last_ts.isoformat(),
-        "reason": "Data is within freshness threshold." if in_rth else "Outside regular US market hours.",
+        "reason": (
+            "Opening session grace window accepted prior NYSE close bar."
+            if session_open_note
+            else ("Data is within freshness threshold." if in_rth else "Outside regular US market hours.")
+        ),
     }
 
 
@@ -505,6 +547,7 @@ def fetch_alpaca_iex_bars(
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
     timeout: float = 15.0,
+    now_utc: Optional[dt.datetime] = None,
 ) -> pd.DataFrame:
     """Fetch free IEX bars from Alpaca Data v2 API."""
     key_id, secret = _alpaca_keys_present()
@@ -516,7 +559,7 @@ def fetch_alpaca_iex_bars(
     if not tf:
         raise ValueError(f"Unsupported interval '{interval}' for Alpaca bars.")
 
-    start_dt, end_dt = _resolve_date_bounds(lookback, start_date, end_date)
+    start_dt, end_dt = _resolve_date_bounds(lookback, start_date, end_date, now_utc=now_utc)
     url = f"https://data.alpaca.markets/v2/stocks/{alpaca_sym}/bars"
     headers = {
         "APCA-API-KEY-ID": key_id,
@@ -641,15 +684,30 @@ def fetch_us_equity_bars(
 
     if key_id and secret:
         try:
-            df = fetch_alpaca_iex_bars(
+            df_iex = fetch_alpaca_iex_bars(
                 norm_ticker,
                 interval=interval,
                 lookback=lookback,
                 start_date=start_date,
                 end_date=end_date,
+                now_utc=now_utc,
             )
-            if not df.empty:
-                source = "alpaca_iex"
+            if not df_iex.empty:
+                iex_stale = (
+                    check_freshness
+                    and not check_bar_freshness(
+                        df_iex,
+                        interval=interval,
+                        now_utc=now_utc,
+                        max_age_seconds=max_age_seconds,
+                    ).get("ok", True)
+                )
+                if not iex_stale:
+                    df = df_iex
+                    source = "alpaca_iex"
+                else:
+                    alpaca_error = "Alpaca IEX bars stale; falling back to yfinance."
+                    logger.info("%s (%s %s)", alpaca_error, norm_ticker, interval)
         except Exception as exc:
             alpaca_error = str(exc)
             logger.warning(

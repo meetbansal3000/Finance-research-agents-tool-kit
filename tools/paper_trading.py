@@ -1562,6 +1562,7 @@ class PaperTradingEngine:
             data["open_orders"] = remaining_orders
             self._sync_portfolio_totals(data)
             self.save_portfolio(data)
+            deferred_orders: List[Dict[str, Any]] = []
             for ord_rec, fill_px in triggered_orders:
                 ok_f, msg_f, pos_f = self.execute_trade(
                     symbol=ord_rec["symbol"],
@@ -1591,14 +1592,55 @@ class PaperTradingEngine:
                     signal_source=ord_rec.get("signal_source"),
                     horizon=ord_rec.get("horizon"),
                 )
-                events.append({
-                    "event": "WORKING_ORDER_FILLED" if ok_f else "WORKING_ORDER_REJECTED",
-                    "order_id": ord_rec.get("order_id"),
-                    "symbol": ord_rec.get("symbol"),
-                    "price": fill_px,
-                    "detail": msg_f,
-                    "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                })
+                if ok_f:
+                    events.append({
+                        "event": "WORKING_ORDER_FILLED",
+                        "order_id": ord_rec.get("order_id"),
+                        "symbol": ord_rec.get("symbol"),
+                        "price": fill_px,
+                        "detail": msg_f,
+                        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    })
+                else:
+                    attempts = int(ord_rec.get("fill_attempts") or 0) + 1
+                    rej_status = str((pos_f or {}).get("status") or "")
+                    is_permanent = (
+                        rej_status == "REJECTED_DUPLICATE_SYMBOL"
+                        or "Insufficient Cash" in str(msg_f)
+                        or "Insufficient Margin" in str(msg_f)
+                        or "Journal Gate" in str(msg_f)
+                        or attempts >= 3
+                    )
+                    if is_permanent:
+                        events.append({
+                            "event": "WORKING_ORDER_REJECTED",
+                            "order_id": ord_rec.get("order_id"),
+                            "symbol": ord_rec.get("symbol"),
+                            "price": fill_px,
+                            "fill_attempts": attempts,
+                            "status": "REJECTED",
+                            "detail": msg_f,
+                            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                        })
+                    else:
+                        retry_rec = dict(ord_rec)
+                        retry_rec["fill_attempts"] = attempts
+                        retry_rec["last_error"] = str(msg_f)
+                        deferred_orders.append(retry_rec)
+                        events.append({
+                            "event": "WORKING_ORDER_DEFERRED",
+                            "order_id": ord_rec.get("order_id"),
+                            "symbol": ord_rec.get("symbol"),
+                            "price": fill_px,
+                            "fill_attempts": attempts,
+                            "detail": msg_f,
+                            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                        })
+            if deferred_orders:
+                d_cur = self.load_portfolio()
+                d_cur["open_orders"] = list(d_cur.get("open_orders") or []) + deferred_orders
+                self._sync_portfolio_totals(d_cur)
+                self.save_portfolio(d_cur)
 
         # Check Stop-Loss / Take-Profit bracket guards on currently open positions
         data = self.load_portfolio()

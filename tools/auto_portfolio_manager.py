@@ -88,7 +88,7 @@ DEFAULT_FUTURES_CANDIDATES = [
 ]
 
 _CACHE_LOCK = threading.Lock()
-_CHART_CACHE: Dict[Tuple[Tuple[str, ...], str, str], Tuple[float, Dict[str, pd.DataFrame]]] = {}
+_CHART_CACHE: Dict[Tuple[str, str, str], Tuple[float, pd.DataFrame]] = {}
 _TICKER_POOL: Dict[str, yf.Ticker] = {}
 _OPTION_MARK_CACHE: Dict[str, Tuple[float, float]] = {}  # position_id -> (ts, mid_price)
 _LAST_SIGNAL_CACHE: Dict[str, Dict[str, Any]] = {}  # symbol -> latest summarize_chart_signal
@@ -884,12 +884,16 @@ def _can_bypass_day_trader_block(
 
 
 def is_us_market_open(now_et: Optional[datetime.datetime] = None) -> bool:
-    """Return True during regular US equity session (Mon-Fri 09:30-16:00 America/New_York)."""
-    dt = now_et or datetime.datetime.now(ZoneInfo("America/New_York"))
-    if dt.weekday() >= 5:
+    """Return True during regular US equity session (NYSE trading days, 09:30 to session close ET)."""
+    from tools.market_calendar import is_nyse_trading_day, nyse_session_close_time
+
+    dt = (now_et or datetime.datetime.now(ZoneInfo("America/New_York"))).astimezone(
+        ZoneInfo("America/New_York")
+    )
+    if not is_nyse_trading_day(dt.date()):
         return False
     t = dt.time()
-    return datetime.time(9, 30) <= t <= datetime.time(16, 0)
+    return datetime.time(9, 30) <= t <= nyse_session_close_time(dt.date())
 
 
 _JSON_LOCKS_GUARD = threading.Lock()
@@ -1300,8 +1304,8 @@ def batch_fetch_ohlcv(
     ttl_seconds: Optional[float] = None,
 ) -> Dict[str, pd.DataFrame]:
     """
-    Fetch OHLCV history for many tickers in one batched yf.download call with TTL memory cache.
-    Eliminates sequential N-ticker HTTP latency.
+    Fetch OHLCV history for many tickers in one batched yf.download call with per-symbol TTL cache.
+    Empty or failed fetches are NOT cached so subsequent ticks retry cleanly.
     """
     clean = sorted({str(t).strip().upper() for t in tickers if str(t).strip()})
     if not clean:
@@ -1310,16 +1314,23 @@ def batch_fetch_ohlcv(
     if ttl_seconds is None:
         ttl_seconds = 15.0 if interval in ("1m", "2m", "5m", "15m", "30m", "60m", "1h") else 60.0
 
-    cache_key = (tuple(clean), period, interval)
     now = time.monotonic()
-    with _CACHE_LOCK:
-        cached = _CHART_CACHE.get(cache_key)
-        if cached and (now - cached[0]) < ttl_seconds:
-            return {k: v.copy() for k, v in cached[1].items()}
-
     out: Dict[str, pd.DataFrame] = {}
-    yf_map: Dict[str, str] = {sym: _normalize_yf_symbol(sym) for sym in clean}
+    missing_syms: List[str] = []
+    with _CACHE_LOCK:
+        for sym in clean:
+            cached = _CHART_CACHE.get((sym, period, interval))
+            if cached and (now - cached[0]) < ttl_seconds and not cached[1].empty:
+                out[sym] = cached[1].copy()
+            else:
+                missing_syms.append(sym)
+
+    if not missing_syms:
+        return out
+
+    yf_map: Dict[str, str] = {sym: _normalize_yf_symbol(sym) for sym in missing_syms}
     yf_clean = sorted(set(yf_map.values()))
+    fetched_frames: Dict[str, pd.DataFrame] = {}
     try:
         raw = yf.download(
             tickers=yf_clean if len(yf_clean) > 1 else yf_clean[0],
@@ -1334,12 +1345,16 @@ def batch_fetch_ohlcv(
         for orig_sym, yf_sym in yf_map.items():
             df = _extract_ticker_df(raw, yf_sym, single_mode=single_mode)
             if not df.empty:
+                fetched_frames[orig_sym] = df
                 out[orig_sym] = df
     except Exception:
         pass
 
-    with _CACHE_LOCK:
-        _CHART_CACHE[cache_key] = (time.monotonic(), {k: v.copy() for k, v in out.items()})
+    if fetched_frames:
+        ts_store = time.monotonic()
+        with _CACHE_LOCK:
+            for orig_sym, df_ok in fetched_frames.items():
+                _CHART_CACHE[(orig_sym, period, interval)] = (ts_store, df_ok.copy())
     return out
 
 
@@ -2144,6 +2159,7 @@ class AutoPortfolioManager:
         ohlcv_daily_map: Optional[Dict[str, pd.DataFrame]] = None,
         cfg: Optional[AutoPilotConfig] = None,
         persist_state: bool = True,
+        now_et: Optional[datetime.datetime] = None,
     ) -> List[Dict[str, Any]]:
         """
         Concurrently screen long and short alpha candidates using one batched 6mo daily download,
@@ -2225,7 +2241,14 @@ class AutoPortfolioManager:
                 sig = summarize_chart_signal(ind_df, sym)
                 orb_status = "waiting"
                 if dts_bridge and dts_bridge.is_available():
-                    orb_res = dts_bridge.evaluate_intraday_entry_from_df(sym, df_5m, setup="orb", or_minutes=15, interval="5m")
+                    orb_res = dts_bridge.evaluate_intraday_entry_from_df(
+                        sym,
+                        df_5m,
+                        setup="orb",
+                        or_minutes=15,
+                        interval="5m",
+                        now_utc=now_et,
+                    )
                     orb_status = str(orb_res.get("status") or "waiting")
             else:
                 ind_df = ind_1d
@@ -3427,6 +3450,7 @@ class AutoPortfolioManager:
                 open_equity_symbols=open_eq_syms,
                 ohlcv_daily_map=daily_ohlcv_override,
                 cfg=cfg,
+                now_et=now_et,
             )
 
             # Evaluate deterministic quant agents (<10ms) and trigger non-blocking AI Committee cache refresh
