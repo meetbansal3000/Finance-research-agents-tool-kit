@@ -4,19 +4,22 @@ Tracks every financial data extraction and calculation with an immutable ledger 
 source URL, input parameters, timestamp, raw output, and SHA-256 integrity signature.
 """
 
-import re
+import datetime
+import hashlib
+import hmac
 import json
 import logging
 import os
-import hmac
-import hashlib
-import datetime
-import warnings
+import re
 import secrets
+import threading
+import time
+import warnings
 from typing import Dict, Any, Optional
 
 logger = logging.getLogger(__name__)
 
+_HMAC_KEY_LOCK = threading.Lock()
 _SESSION_HMAC_KEY: Optional[bytes] = None
 KEY_FILE_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".provenance_key.sec")
 DEFAULT_HMAC_KEY = b"antigravity-finance-hmac-key-v1"
@@ -43,37 +46,60 @@ def get_hmac_key() -> bytes:
         return DEFAULT_HMAC_KEY
 
     # Persistent workspace key ensures cross-process verifier consistency
-    if os.path.exists(KEY_FILE_PATH):
-        try:
-            with open(KEY_FILE_PATH, "rb") as f:
-                content = f.read()
-            if len(content) < 32:
-                raise ValueError(f"Workspace HMAC key at '{KEY_FILE_PATH}' is undersized ({len(content)} bytes < 32 bytes required).")
-            return content
-        except Exception as e:
-            raise RuntimeError(f"Institutional Key Security Violation: Existing key file at '{KEY_FILE_PATH}' is corrupted or unreadable: {e}. Cannot silently rotate signing key.")
+    with _HMAC_KEY_LOCK:
+        if os.path.exists(KEY_FILE_PATH):
+            try:
+                with open(KEY_FILE_PATH, "rb") as f:
+                    content = f.read()
+                if len(content) < 32:
+                    raise ValueError(f"Workspace HMAC key at '{KEY_FILE_PATH}' is undersized ({len(content)} bytes < 32 bytes required).")
+                return content
+            except Exception as e:
+                raise RuntimeError(f"Institutional Key Security Violation: Existing key file at '{KEY_FILE_PATH}' is corrupted or unreadable: {e}. Cannot silently rotate signing key.")
 
-    # Generate and persist a cryptographic 256-bit key for this workspace
-    if _SESSION_HMAC_KEY is None:
-        new_key = secrets.token_bytes(32)
-        temp_key_file = f"{KEY_FILE_PATH}.tmp.{os.getpid()}"
-        try:
-            with open(temp_key_file, "wb") as f:
-                f.write(new_key)
-                f.flush()
-                os.fsync(f.fileno())
-            if os.name != "nt" and hasattr(os, "chmod"):
-                os.chmod(temp_key_file, 0o600)
-            os.replace(temp_key_file, KEY_FILE_PATH)
-            _SESSION_HMAC_KEY = new_key
-        except Exception as e:
-            if os.path.exists(temp_key_file):
-                try:
-                    os.remove(temp_key_file)
-                except OSError:
-                    pass
-            raise RuntimeError(f"Institutional Key Persistence Failure: Failed to securely write workspace HMAC key: {e}")
-    return _SESSION_HMAC_KEY
+        # Generate and persist a cryptographic 256-bit key for this workspace
+        if _SESSION_HMAC_KEY is None:
+            new_key = secrets.token_bytes(32)
+            temp_key_file = f"{KEY_FILE_PATH}.tmp.{os.getpid()}.{threading.get_ident()}"
+            try:
+                os.makedirs(os.path.dirname(os.path.abspath(KEY_FILE_PATH)), exist_ok=True)
+                with open(temp_key_file, "wb") as f:
+                    f.write(new_key)
+                    f.flush()
+                    os.fsync(f.fileno())
+                if os.name != "nt" and hasattr(os, "chmod"):
+                    os.chmod(temp_key_file, 0o600)
+                last_err: Optional[Exception] = None
+                for attempt in range(8):
+                    try:
+                        os.replace(temp_key_file, KEY_FILE_PATH)
+                        last_err = None
+                        break
+                    except (PermissionError, OSError) as exc:
+                        last_err = exc
+                        if os.path.exists(KEY_FILE_PATH):
+                            try:
+                                with open(KEY_FILE_PATH, "rb") as f:
+                                    existing = f.read()
+                                if len(existing) >= 32:
+                                    _SESSION_HMAC_KEY = existing
+                                    last_err = None
+                                    break
+                            except OSError:
+                                pass
+                        time.sleep(min(0.15, 0.02 * (attempt + 1)))
+                if last_err is not None:
+                    raise last_err
+                if _SESSION_HMAC_KEY is None:
+                    _SESSION_HMAC_KEY = new_key
+            except Exception as e:
+                if os.path.exists(temp_key_file):
+                    try:
+                        os.remove(temp_key_file)
+                    except OSError:
+                        pass
+                raise RuntimeError(f"Institutional Key Persistence Failure: Failed to securely write workspace HMAC key: {e}")
+        return _SESSION_HMAC_KEY
 
 def compute_entry_hash(
     ledger_id: str,
