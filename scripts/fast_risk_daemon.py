@@ -17,6 +17,7 @@ import signal
 import sys
 import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, Dict, Optional
 
 PROJECT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -50,6 +51,67 @@ _SLOW_SCAN_GUARD_LOCK = threading.Lock()
 _SLOW_SCAN_LOCK = _SLOW_SCAN_GUARD_LOCK
 
 
+def _execute_slow_scan_and_chart(
+    mgr: AutoPortfolioManager,
+    *,
+    now_et_override: Optional[datetime.datetime] = None,
+) -> Dict[str, Any]:
+    """Run periodic slow scan + chart strategy cycle cleanly for sync or background execution."""
+    cfg = mgr.get_config()
+    desk_cfg = mgr.get_desk_v2_config() if hasattr(mgr, "get_desk_v2_config") else None
+    cutoff_hhmm = desk_cfg.eod_entry_cutoff_et if desk_cfg is not None else "15:25"
+    slow_kw: Dict[str, Any] = {
+        "execute_trades": bool(cfg.enabled),
+        "force_after_hours": bool(cfg.allow_after_hours_paper),
+    }
+    if now_et_override is not None:
+        slow_kw["now_et_override"] = now_et_override
+    res = mgr.run_slow_scan(**slow_kw)
+    finished_ts = time.monotonic()
+    killed, kill_reason = is_kill_switch_active()
+    eod_blocked, eod_reason = is_eod_entry_cutoff_active(
+        now_et=now_et_override,
+        cutoff_hhmm=cutoff_hhmm,
+        allow_after_hours=bool(cfg.allow_after_hours_paper),
+    )
+    if killed:
+        chart_cycle_res: Dict[str, Any] = {
+            "ok": False,
+            "status": "BLOCKED_BY_KILL_SWITCH",
+            "reason": kill_reason,
+            "results": [],
+        }
+    elif eod_blocked:
+        chart_cycle_res = {
+            "ok": True,
+            "status": "BLOCKED_EOD_CUTOFF",
+            "reason": eod_reason,
+            "results": [],
+        }
+    else:
+        try:
+            chart_cycle_res = run_chart_strategy_cycle(
+                paper_engine=mgr.engine,
+                strict_cloud=True,
+                enable_vision=False,
+                now_utc=now_et_override,
+                allow_after_hours=bool(cfg.allow_after_hours_paper),
+            )
+        except Exception as exc:
+            logger.warning("Chart strategy cycle failed: %s", exc)
+            chart_cycle_res = {
+                "ok": False,
+                "status": "ERROR",
+                "reason": str(exc),
+                "results": [],
+            }
+    return {
+        "result": res,
+        "chart_cycle_res": chart_cycle_res,
+        "new_slow_ts": finished_ts,
+    }
+
+
 def run_daemon_iteration(
     mgr: AutoPortfolioManager,
     last_slow_ts: float,
@@ -59,13 +121,16 @@ def run_daemon_iteration(
     force_slow: bool = False,
     slow_scan_lock: Optional[threading.Lock] = None,
     now_et_override: Optional[datetime.datetime] = None,
+    skip_slow: bool = False,
+    last_chart_status: Optional[str] = None,
+    last_chart_count: int = 0,
 ) -> Dict[str, Any]:
     """Execute one fast-tick (and periodic slow-scan) iteration and update heartbeat status."""
     cfg = mgr.get_config()
-    desk_cfg = mgr.get_desk_v2_config() if hasattr(mgr, "get_desk_v2_config") else None
-    cutoff_hhmm = desk_cfg.eod_entry_cutoff_et if desk_cfg is not None else "15:25"
     now_mono = time.monotonic()
-    slow_due = force_slow or (now_mono - last_slow_ts) >= max(15.0, float(cfg.slow_scan_seconds))
+    slow_due = (not skip_slow) and (
+        force_slow or (now_mono - last_slow_ts) >= max(15.0, float(cfg.slow_scan_seconds))
+    )
     scan_lock = slow_scan_lock or _SLOW_SCAN_GUARD_LOCK
 
     if slow_due:
@@ -95,52 +160,11 @@ def run_daemon_iteration(
             }
         else:
             try:
-                slow_kw: Dict[str, Any] = {
-                    "execute_trades": bool(cfg.enabled),
-                    "force_after_hours": bool(cfg.allow_after_hours_paper),
-                }
-                if now_et_override is not None:
-                    slow_kw["now_et_override"] = now_et_override
-                res = mgr.run_slow_scan(**slow_kw)
-                new_slow_ts = time.monotonic()
+                slow_out = _execute_slow_scan_and_chart(mgr, now_et_override=now_et_override)
+                res = slow_out["result"]
+                new_slow_ts = slow_out["new_slow_ts"]
                 mode = "SLOW_SCAN"
-                killed, kill_reason = is_kill_switch_active()
-                eod_blocked, eod_reason = is_eod_entry_cutoff_active(
-                    now_et=now_et_override,
-                    cutoff_hhmm=cutoff_hhmm,
-                    allow_after_hours=bool(cfg.allow_after_hours_paper),
-                )
-                if killed:
-                    chart_cycle_res = {
-                        "ok": False,
-                        "status": "BLOCKED_BY_KILL_SWITCH",
-                        "reason": kill_reason,
-                        "results": [],
-                    }
-                elif eod_blocked:
-                    chart_cycle_res = {
-                        "ok": True,
-                        "status": "BLOCKED_EOD_CUTOFF",
-                        "reason": eod_reason,
-                        "results": [],
-                    }
-                else:
-                    try:
-                        chart_cycle_res = run_chart_strategy_cycle(
-                            paper_engine=mgr.engine,
-                            strict_cloud=True,
-                            enable_vision=False,
-                            now_utc=now_et_override,
-                            allow_after_hours=bool(cfg.allow_after_hours_paper),
-                        )
-                    except Exception as exc:
-                        logger.warning("Chart strategy cycle failed: %s", exc)
-                        chart_cycle_res = {
-                            "ok": False,
-                            "status": "ERROR",
-                            "reason": str(exc),
-                            "results": [],
-                        }
+                chart_cycle_res = slow_out["chart_cycle_res"]
             finally:
                 scan_lock.release()
     else:
@@ -153,7 +177,11 @@ def run_daemon_iteration(
         res = mgr.run_fast_tick(**fast_kw)
         new_slow_ts = last_slow_ts
         mode = "FAST_TICK"
-        chart_cycle_res = {"ok": True, "status": "SKIPPED_FAST_TICK", "results": []}
+        chart_cycle_res = {
+            "ok": True,
+            "status": last_chart_status or "SKIPPED_FAST_TICK",
+            "results": [None] * max(0, int(last_chart_count or 0)),
+        }
 
     ticks_count += 1
     stream = get_alpaca_stream()
@@ -247,6 +275,7 @@ def main() -> None:
         currency="USD",
         max_position_size_pct=0.20,
         enforce_journal_gate=True,
+        real_brokerage_mode=True,
     )
     mgr = AutoPortfolioManager(engine=pe)
     stream = get_alpaca_stream()
@@ -258,6 +287,23 @@ def main() -> None:
     ticks = 0
     consecutive_errors = 0
     stop_requested = False
+    fatal_crash = False
+    slow_executor = (
+        ThreadPoolExecutor(max_workers=1, thread_name_prefix="meridian-slow-scan")
+        if (not args.once and not args.telegram_only)
+        else None
+    )
+    slow_future: Optional[Future] = None
+    last_chart_status: Optional[str] = None
+    last_chart_count = 0
+
+    def _run_slow_bg() -> Dict[str, Any]:
+        if not _SLOW_SCAN_GUARD_LOCK.acquire(blocking=False):
+            return {"skipped": True, "new_slow_ts": last_slow_ts}
+        try:
+            return _execute_slow_scan_and_chart(mgr)
+        finally:
+            _SLOW_SCAN_GUARD_LOCK.release()
 
     def _handle_sig(_signum, _frame):
         nonlocal stop_requested
@@ -296,13 +342,42 @@ def main() -> None:
                     logger.warning("Failed to remove stop flag %s: %s", STOP_FLAG_PATH, exc)
                 break
 
+            if slow_future is not None and slow_future.done():
+                try:
+                    slow_out = slow_future.result()
+                    if not slow_out.get("skipped"):
+                        last_slow_ts = float(slow_out.get("new_slow_ts") or time.monotonic())
+                        cc_res = slow_out.get("chart_cycle_res") or {}
+                        last_chart_status = cc_res.get("status")
+                        last_chart_count = len(cc_res.get("results") or [])
+                except Exception as exc:
+                    logger.exception("Async slow scan worker failed: %s", exc)
+                    from tools.alert_dispatcher import dispatch_system_issue_alert
+                    dispatch_system_issue_alert(
+                        alert_type="DAEMON_SLOW_SCAN_ERROR",
+                        severity="WARNING",
+                        message=f"Async slow scan failed: {type(exc).__name__}: {exc}",
+                        symbol="DAEMON",
+                    )
+                finally:
+                    slow_future = None
+
+            cfg_now = mgr.get_config()
+            slow_interval = max(15.0, float(cfg_now.slow_scan_seconds))
+            if slow_executor is not None and slow_future is None:
+                if ticks == 0 or (time.monotonic() - last_slow_ts) >= slow_interval:
+                    slow_future = slow_executor.submit(_run_slow_bg)
+
             try:
                 step = run_daemon_iteration(
                     mgr=mgr,
                     last_slow_ts=last_slow_ts,
                     ticks_count=ticks,
                     started_at=started_at,
-                    force_slow=(ticks == 0),
+                    force_slow=bool(args.once),
+                    skip_slow=bool(slow_executor is not None),
+                    last_chart_status=last_chart_status,
+                    last_chart_count=last_chart_count,
                 )
                 last_slow_ts = step["last_slow_ts"]
                 ticks = step["ticks"]
@@ -345,6 +420,7 @@ def main() -> None:
                         "Fast risk daemon circuit breaker tripped after %d consecutive errors; exiting.",
                         consecutive_errors,
                     )
+                    fatal_crash = True
                     break
                 if args.once:
                     break
@@ -362,6 +438,8 @@ def main() -> None:
                     break
                 time.sleep(0.2)
     finally:
+        if slow_executor is not None:
+            slow_executor.shutdown(wait=False, cancel_futures=True)
         if tg_bot is not None:
             try:
                 tg_bot.stop()
@@ -384,6 +462,8 @@ def main() -> None:
                 singleton_lock.release()
             except Exception as exc:
                 logger.warning("Failed to release daemon singleton lock cleanly: %s", exc)
+    if fatal_crash:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

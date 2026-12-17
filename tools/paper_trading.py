@@ -1640,6 +1640,8 @@ class PaperTradingEngine:
         provided_quotes: Dict[str, float],
         allow_network_corp_actions: bool,
         current_date: Optional[datetime.date] = None,
+        prefetched_corp_actions: Optional[Dict[str, Tuple[Any, Any]]] = None,
+        prefetched_option_spots: Optional[Dict[str, float]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Reconcile idempotent real-world events:
@@ -1670,7 +1672,9 @@ class PaperTradingEngine:
             if exp_dt <= today:
                 underlying = str(opt_meta.get("underlying") or pos.get("symbol") or "").strip().upper()
                 spot_u = float(provided_quotes.get(underlying) or 0.0)
-                if spot_u <= 0 and allow_network_corp_actions:
+                if spot_u <= 0 and prefetched_option_spots is not None:
+                    spot_u = float(prefetched_option_spots.get(underlying) or 0.0)
+                if spot_u <= 0 and allow_network_corp_actions and prefetched_option_spots is None:
                     try:
                         fi_u = getattr(yf.Ticker(underlying), "fast_info", None)
                         spot_u = float(getattr(fi_u, "last_price", None) or getattr(fi_u, "previous_close", None) or 0.0)
@@ -1703,12 +1707,15 @@ class PaperTradingEngine:
                 corp_changed = False
                 cash = float(data.get("cash_balance", INITIAL_PORTFOLIO_CASH))
                 for sym in eq_syms:
-                    try:
-                        tkr = yf.Ticker(sym)
-                        divs = getattr(tkr, "dividends", None)
-                        splits = getattr(tkr, "splits", None)
-                    except Exception:
-                        divs, splits = None, None
+                    if prefetched_corp_actions is not None:
+                        divs, splits = prefetched_corp_actions.get(sym, (None, None))
+                    else:
+                        try:
+                            tkr = yf.Ticker(sym)
+                            divs = getattr(tkr, "dividends", None)
+                            splits = getattr(tkr, "splits", None)
+                        except Exception:
+                            divs, splits = None, None
 
                     for pos in data.get("positions", []):
                         if str(pos.get("symbol") or "").upper() != sym:
@@ -1961,14 +1968,61 @@ class PaperTradingEngine:
         and reconcile dividends, splits, short borrow carry, margin calls, and option expirations.
         """
         with self._portfolio_lock():
+            snap_data = self.load_portfolio()
+            snap_positions = list(snap_data.get("positions", []))
+            snap_open_orders = list(snap_data.get("open_orders", []))
+
+        allow_network = quotes is None
+        if quotes is None and (snap_positions or snap_open_orders):
+            provided_quotes = self._batch_fetch_live_quotes(snap_positions, open_orders=snap_open_orders)
+        else:
+            provided_quotes = quotes or {}
+
+        eff_lifecycle = self.real_brokerage_mode if run_lifecycle is None else bool(run_lifecycle)
+        cur_day = current_time.date() if isinstance(current_time, datetime.datetime) else None
+        prefetched_corp_actions: Optional[Dict[str, Tuple[Any, Any]]] = None
+        prefetched_option_spots: Optional[Dict[str, float]] = None
+        if eff_lifecycle and allow_network and snap_positions:
+            prefetched_corp_actions = {}
+            prefetched_option_spots = {}
+            today_ref = cur_day or datetime.date.today()
+            opt_underlyings = set()
+            eq_syms = set()
+            for pos in snap_positions:
+                ac = str(pos.get("asset_class") or "Equities")
+                sym = str(pos.get("symbol") or "").strip().upper()
+                if ac == "Options":
+                    opt_meta = pos.get("option_meta") or {}
+                    exp_str = str(opt_meta.get("expiration") or "").strip()
+                    u_sym = str(opt_meta.get("underlying") or sym).strip().upper()
+                    try:
+                        if exp_str and u_sym and datetime.date.fromisoformat(exp_str) <= today_ref:
+                            opt_underlyings.add(u_sym)
+                    except Exception:
+                        pass
+                elif ac in ("Equities", "Etfs") and sym:
+                    eq_syms.add(sym)
+            for u_sym in sorted(opt_underlyings):
+                if float(provided_quotes.get(u_sym) or 0.0) > 0:
+                    continue
+                try:
+                    fi_u = getattr(yf.Ticker(u_sym), "fast_info", None)
+                    prefetched_option_spots[u_sym] = float(
+                        getattr(fi_u, "last_price", None) or getattr(fi_u, "previous_close", None) or 0.0
+                    )
+                except Exception:
+                    prefetched_option_spots[u_sym] = 0.0
+            for sym in sorted(eq_syms):
+                try:
+                    tkr = yf.Ticker(sym)
+                    prefetched_corp_actions[sym] = (getattr(tkr, "dividends", None), getattr(tkr, "splits", None))
+                except Exception:
+                    prefetched_corp_actions[sym] = (None, None)
+
+        with self._portfolio_lock():
             data = self.load_portfolio()
             positions = data.get("positions", [])
             open_orders = data.get("open_orders", [])
-            allow_network = quotes is None
-            if quotes is None and (positions or open_orders):
-                provided_quotes = self._batch_fetch_live_quotes(positions, open_orders=open_orders)
-            else:
-                provided_quotes = quotes or {}
 
             eff_sanity = (
                 bool(enforce_tick_sanity)
@@ -1989,7 +2043,6 @@ class PaperTradingEngine:
                     data["brokerage_events"] = hist_ev[-100:]
                 self.save_portfolio(data)
 
-            eff_lifecycle = self.real_brokerage_mode if run_lifecycle is None else bool(run_lifecycle)
             new_events: List[Dict[str, Any]] = []
             prev_tls_allow = getattr(_MTM_ALLOW_NETWORK_TLS, "allow_network", None)
             _MTM_ALLOW_NETWORK_TLS.allow_network = allow_network
@@ -2002,12 +2055,13 @@ class PaperTradingEngine:
                                 current_time=current_time,
                             )
                         )
-                    cur_day = current_time.date() if isinstance(current_time, datetime.datetime) else None
                     new_events.extend(
                         self._reconcile_real_world_lifecycle(
                             sane_quotes,
                             allow_network_corp_actions=allow_network,
                             current_date=cur_day,
+                            prefetched_corp_actions=prefetched_corp_actions,
+                            prefetched_option_spots=prefetched_option_spots,
                         )
                     )
                     data = self.load_portfolio()

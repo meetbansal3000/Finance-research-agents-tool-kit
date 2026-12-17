@@ -1013,6 +1013,161 @@ def test_open_market_now_et_override_passes_session_clock_to_day_trader_skill(tm
     assert len(opens) >= 1, res["actions_taken"]
 
 
+def test_fast_tick_not_blocked_by_slow_network_mtm_and_preserves_state(tmp_path, monkeypatch):
+    """Task 1.1: Slow mark_to_market network I/O + scan must not stall concurrent fast stop-loss exits or clobber state."""
+    import threading
+    import time
+    from zoneinfo import ZoneInfo
+    from tools.desk_config import DeskV2Config
+
+    pf_path = tmp_path / "pf.json"
+    pe = PaperTradingEngine(
+        portfolio_file=str(pf_path),
+        initial_capital=500_000.0,
+        enforce_journal_gate=False,
+        real_brokerage_mode=True,
+    )
+    open_et = datetime.datetime(2026, 12, 17, 10, 15, tzinfo=ZoneInfo("America/New_York"))
+    ok, _, pos = pe.execute_trade(
+        "NVDA", "Equities", "BUY", 100.0, 150.0,
+        current_time=open_et, stop_loss_price=110.0,
+    )
+    assert ok is True
+
+    mgr = AutoPortfolioManager(
+        engine=pe,
+        config_path=str(tmp_path / "cfg.json"),
+        state_path=str(tmp_path / "state.json"),
+        log_path=str(tmp_path / "log.jsonl"),
+        desk_v2_config=DeskV2Config(enable_macro_regime_gate=False),
+        blocked_trades_log_path=str(tmp_path / "blocked.jsonl"),
+        shadow_trades_log_path=str(tmp_path / "shadow.jsonl"),
+    )
+    mgr.update_config(AutoPilotConfig(
+        enabled=True,
+        allow_after_hours_paper=True,
+        auto_deploy_cash=False,
+        enable_ai_committee_gate=False,
+        enable_news_due_diligence=False,
+        enable_news_discovery=False,
+        enable_dynamic_watchlist=False,
+        equity_stop_loss_pct=8.0,
+    ))
+
+    # Pre-seed a fast-tick close & HWM for a 2nd position before slow scan merges state
+    slow_started = threading.Event()
+    slow_release = threading.Event()
+
+    def _slow_fetch(positions, open_orders=None):
+        slow_started.set()
+        slow_release.wait(timeout=3.0)
+        return {"NVDA": 150.0}
+
+    monkeypatch.setattr(pe, "_batch_fetch_live_quotes", _slow_fetch)
+    monkeypatch.setattr(AutoPortfolioManager, "analyze_invested_charts", lambda self, **_kw: {"evaluations": [], "chart_frames": {}, "chart_signals": {}, "high_water_marks": {}})
+    monkeypatch.setattr(AutoPortfolioManager, "scan_opportunities", lambda self, **_kw: [])
+    monkeypatch.setattr(mgr.ai_committee, "evaluate_quant_agents", lambda *_a, **_kw: {})
+    monkeypatch.setattr(mgr.ai_committee, "trigger_async_review_if_stale", lambda *_a, **_kw: {"candidate_verdicts": {}})
+
+    slow_done = threading.Event()
+    def _run_slow():
+        try:
+            mgr.run_slow_scan(execute_trades=True, force_after_hours=True, now_et_override=open_et)
+        finally:
+            slow_done.set()
+
+    t = threading.Thread(target=_run_slow, daemon=True)
+    t.start()
+    assert slow_started.wait(timeout=2.0)
+
+    t0 = time.perf_counter()
+    fast_res = mgr.run_fast_tick(
+        execute_trades=True,
+        force_after_hours=True,
+        quotes_override={"NVDA": 130.0},
+        now_et_override=open_et + datetime.timedelta(seconds=5),
+    )
+    fast_elapsed = time.perf_counter() - t0
+    slow_release.set()
+    assert slow_done.wait(timeout=4.0)
+
+    # Fast tick must execute protective exit promptly (< 0.8s) without waiting on the 3s slow network call
+    assert fast_elapsed < 0.8, f"Fast tick blocked on slow scan/network lock ({fast_elapsed:.2f}s)"
+    closes = [a for a in fast_res["actions_taken"] if a.get("action") == "CLOSE" and a.get("ok")]
+    assert len(closes) == 1 and closes[0]["symbol"] == "NVDA"
+    # Slow scan finishing later must NOT erase symbol_exit_timestamps recorded by fast_tick
+    from tools.auto_portfolio_manager import load_auto_pilot_state
+    final_state = load_auto_pilot_state(str(tmp_path / "state.json"))
+    assert "NVDA" in (final_state.get("symbol_exit_timestamps") or {})
+
+
+def test_signal_cache_populated_for_candidates_and_not_poisoned_by_empty_df(tmp_path):
+    """Task 1.1: scan_opportunities populates _LAST_SIGNAL_CACHE; empty OHLCV never overwrites valid cache."""
+    import tools.auto_portfolio_manager as apm_mod
+
+    pf = tmp_path / "pf.json"
+    pe = PaperTradingEngine(portfolio_file=str(pf), initial_capital=200_000.0, enforce_journal_gate=False)
+    pe.execute_trade("NVDA", "Equities", "BUY", 10.0, 150.0, queue_if_closed=False)
+    mgr = AutoPortfolioManager(
+        engine=pe,
+        config_path=str(tmp_path / "cfg.json"),
+        state_path=str(tmp_path / "state.json"),
+        log_path=str(tmp_path / "log.jsonl"),
+    )
+    bull_df = _make_ohlcv(90, start=100.0, drift=0.004, vol=0.008, seed=17)
+    mgr.scan_opportunities(
+        open_equity_symbols={"NVDA"},
+        ohlcv_daily_map={"NVDA": bull_df, "MSFT": bull_df},
+        cfg=AutoPilotConfig(enabled=False, enable_news_due_diligence=False, enable_dynamic_watchlist=False),
+    )
+    with apm_mod._CACHE_LOCK:
+        msft_sig = dict(apm_mod._LAST_SIGNAL_CACHE.get("MSFT") or {})
+        nvda_sig = dict(apm_mod._LAST_SIGNAL_CACHE.get("NVDA") or {})
+    assert msft_sig.get("available") is True
+    assert nvda_sig.get("available") is True
+
+    # Empty analyze_invested_charts fetch must NOT overwrite valid cached NVDA signal with available=False
+    mgr.analyze_invested_charts(
+        portfolio_state=pe.load_portfolio(),
+        ohlcv_map={"NVDA": pd.DataFrame()},
+        persist_state=False,
+    )
+    with apm_mod._CACHE_LOCK:
+        nvda_after = dict(apm_mod._LAST_SIGNAL_CACHE.get("NVDA") or {})
+    assert nvda_after.get("available") is True
+
+
+def test_fast_risk_daemon_uses_real_brokerage_mode_and_exits_nonzero_on_fatal_error(monkeypatch):
+    """Task 1.1: daemon main() enables real_brokerage_mode=True and exits non-zero when MAX_CONSECUTIVE_ERRORS trips."""
+    import scripts.fast_risk_daemon as daemon_mod
+
+    captured_pe_kw = {}
+    class _FakePE:
+        def __init__(self, **kw):
+            captured_pe_kw.update(kw)
+        def load_portfolio(self):
+            return {"positions": []}
+
+    monkeypatch.setenv("TELEGRAM_BOT_POLLING_ENABLED", "false")
+    monkeypatch.delenv("TRADING_KILL_SWITCH", raising=False)
+    monkeypatch.setattr("sys.argv", ["fast_risk_daemon.py"])
+    monkeypatch.setattr(daemon_mod, "PaperTradingEngine", _FakePE)
+    monkeypatch.setattr(daemon_mod, "AutoPortfolioManager", lambda **_kw: type("M", (), {"get_config": lambda s: AutoPilotConfig(enabled=False)})())
+    monkeypatch.setattr(daemon_mod, "get_alpaca_stream", lambda: type("S", (), {"is_configured": False, "stop": lambda s: None})())
+    monkeypatch.setattr(daemon_mod, "save_fast_daemon_status", lambda *_a, **_kw: None)
+    monkeypatch.setattr(daemon_mod, "is_kill_switch_active", lambda: (False, ""))
+    monkeypatch.setattr(daemon_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr("tools.alert_dispatcher.dispatch_system_issue_alert", lambda *_a, **_kw: None)
+    monkeypatch.setattr("tools.antigravity_autofix.dispatch_issue_to_antigravity", lambda *_a, **_kw: None)
+    monkeypatch.setattr(daemon_mod, "run_daemon_iteration", lambda **_kw: (_ for _ in ()).throw(RuntimeError("boom")))
+
+    with pytest.raises(SystemExit) as exc_info:
+        daemon_mod.main()
+    assert exc_info.value.code == 1
+    assert captured_pe_kw.get("real_brokerage_mode") is True
+
+
+
 
 
 

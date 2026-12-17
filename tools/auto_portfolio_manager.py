@@ -92,7 +92,10 @@ _CHART_CACHE: Dict[Tuple[Tuple[str, ...], str, str], Tuple[float, Dict[str, pd.D
 _TICKER_POOL: Dict[str, yf.Ticker] = {}
 _OPTION_MARK_CACHE: Dict[str, Tuple[float, float]] = {}  # position_id -> (ts, mid_price)
 _LAST_SIGNAL_CACHE: Dict[str, Dict[str, Any]] = {}  # symbol -> latest summarize_chart_signal
-_CYCLE_LOCK = threading.Lock()
+_SLOW_SCAN_LOCK = threading.Lock()
+_CYCLE_LOCK = _SLOW_SCAN_LOCK  # Backwards-compatible alias for slow scans
+_STATE_LOCK = threading.Lock()
+_DEPLOY_LOCK = threading.Lock()
 _MC_NOISE_BANK: Dict[Tuple[int, int], np.ndarray] = {}
 
 
@@ -1049,6 +1052,30 @@ def migrate_auto_pilot_state(
     return cleaned
 
 
+def _merge_cb_records(latest_state: Dict[str, Any], cur_state: Dict[str, Any]) -> None:
+    """Merge flat daily_circuit_breakers dict without dropping same-day triggers or alert_dispatched."""
+    cur_cb_rec = dict(cur_state.get("daily_circuit_breakers") or {})
+    if not cur_cb_rec:
+        return
+    prev_cb_rec = dict(latest_state.get("daily_circuit_breakers") or {})
+    if prev_cb_rec.get("date") != cur_cb_rec.get("date"):
+        latest_state["daily_circuit_breakers"] = cur_cb_rec
+        return
+    merged_trigs = list(prev_cb_rec.get("triggers") or [])
+    for tr_msg in cur_cb_rec.get("triggers") or []:
+        if tr_msg not in merged_trigs:
+            merged_trigs.append(tr_msg)
+    prev_cb_rec.update(cur_cb_rec)
+    prev_cb_rec["triggers"] = merged_trigs
+    prev_cb_rec["tripped"] = bool(cur_cb_rec.get("tripped")) or bool(
+        (latest_state.get("daily_circuit_breakers") or {}).get("tripped")
+    )
+    prev_cb_rec["alert_dispatched"] = bool(cur_cb_rec.get("alert_dispatched")) or bool(
+        (latest_state.get("daily_circuit_breakers") or {}).get("alert_dispatched")
+    )
+    latest_state["daily_circuit_breakers"] = prev_cb_rec
+
+
 def load_auto_pilot_state(state_path: str = DEFAULT_STATE_PATH) -> Dict[str, Any]:
     data = _read_json_dict(state_path)
     if data is not None:
@@ -1741,6 +1768,35 @@ class AutoPortfolioManager:
             except Exception as exc:
                 logger.debug("AutoPilot state migration skipped on init: %s", exc)
 
+    def _mutate_state_atomic(
+        self,
+        mutator: Any,
+        *,
+        open_positions: Optional[Sequence[Dict[str, Any]]] = None,
+        save_if_changed_only: bool = False,
+    ) -> Dict[str, Any]:
+        """Atomically reload, merge, prune HWM against fresh positions, and persist state."""
+        target_path = os.path.normpath(os.path.abspath(str(self.state_path)))
+        parent = os.path.normpath(os.path.abspath(os.path.dirname(target_path)))
+        lock_path = os.path.normpath(os.path.abspath(f"{target_path}.state.lock"))
+        os.makedirs(parent, exist_ok=True)
+        with _STATE_LOCK:
+            with FileLock(lock_path, timeout=10.0):
+                state_exists = os.path.isfile(target_path)
+                raw = load_auto_pilot_state(target_path)
+                before_json = json.dumps(raw, sort_keys=True, default=str) if state_exists else ""
+                fresh_positions = (
+                    list(open_positions)
+                    if open_positions is not None
+                    else list(self.engine.load_portfolio().get("positions", []))
+                )
+                cur = migrate_auto_pilot_state(raw, open_positions=fresh_positions)
+                mutator(cur)
+                merged = migrate_auto_pilot_state(cur, open_positions=fresh_positions)
+                if not save_if_changed_only or not state_exists or json.dumps(merged, sort_keys=True, default=str) != before_json:
+                    save_auto_pilot_state(merged, target_path)
+                return merged
+
     def _exclude_issue(
         self,
         *,
@@ -2015,8 +2071,9 @@ class AutoPortfolioManager:
             chart_frames[sym] = ind_df
             sig = summarize_chart_signal(ind_df, sym)
             chart_signals[sym] = sig
-            with _CACHE_LOCK:
-                _LAST_SIGNAL_CACHE[sym] = sig
+            if sig.get("available"):
+                with _CACHE_LOCK:
+                    _LAST_SIGNAL_CACHE[sym] = sig
             if not raw_df.empty and len(raw_df) >= 10:
                 c_list = [float(x) for x in raw_df["Close"].dropna().tolist()][-60:]
                 cal = calibrate_mc_params_from_closes(c_list, bias="LONG", momentum_score=sig["momentum_score"], rsi14=sig["rsi14"])
@@ -2064,17 +2121,13 @@ class AutoPortfolioManager:
                 )
 
         if persist_state:
-            # Reload latest state after network OHLCV fetch so concurrent daemon updates are not clobbered.
-            latest_raw = load_auto_pilot_state(self.state_path)
-            state_exists = os.path.isfile(self.state_path)
-            before_json = json.dumps(latest_raw, sort_keys=True, default=str) if state_exists else ""
-            latest_state = migrate_auto_pilot_state(latest_raw, open_positions=positions)
-            merged_hwm = dict(latest_state.get("high_water_marks", {}))
-            for k, v in hwm.items():
-                merged_hwm[k] = max(float(merged_hwm[k]), float(v)) if k in merged_hwm else float(v)
-            latest_state["high_water_marks"] = merged_hwm
-            if not state_exists or json.dumps(latest_state, sort_keys=True, default=str) != before_json:
-                save_auto_pilot_state(latest_state, self.state_path)
+            def _merge_invested_hwm(latest_state: Dict[str, Any]) -> None:
+                merged_hwm = dict(latest_state.get("high_water_marks", {}))
+                for k, v in hwm.items():
+                    merged_hwm[k] = max(float(merged_hwm[k]), float(v)) if k in merged_hwm else float(v)
+                latest_state["high_water_marks"] = merged_hwm
+
+            self._mutate_state_atomic(_merge_invested_hwm, save_if_changed_only=True)
 
         return {
             "evaluations": evaluations,
@@ -2179,6 +2232,10 @@ class AutoPortfolioManager:
                 sig = sig_1d
                 orb_status = "n/a"
 
+            if sig.get("available"):
+                with _CACHE_LOCK:
+                    _LAST_SIGNAL_CACHE[sym] = sig
+
             bias = "SHORT" if (sym in shorts and sym not in longs) else "LONG"
             avg_vol = float(df["Volume"].dropna().tail(20).mean()) if "Volume" in df.columns and not df["Volume"].dropna().empty else 1_000_000.0
             cal = calibrate_mc_params_from_closes(
@@ -2259,11 +2316,12 @@ class AutoPortfolioManager:
             op["mc_compute_ms"] = m.get("mc_compute_ms", 0.0)
 
         if mc_stats_update and persist_state:
-            ap_state = load_auto_pilot_state(self.state_path)
-            cache = dict(ap_state.get("mc_stats_cache") or {})
-            cache.update(mc_stats_update)
-            ap_state["mc_stats_cache"] = cache
-            save_auto_pilot_state(ap_state, self.state_path)
+            def _merge_mc_cache(st: Dict[str, Any]) -> None:
+                cache = dict(st.get("mc_stats_cache") or {})
+                cache.update(mc_stats_update)
+                st["mc_stats_cache"] = cache
+
+            self._mutate_state_atomic(_merge_mc_cache)
 
         opportunities.sort(
             key=lambda x: (
@@ -3279,7 +3337,7 @@ class AutoPortfolioManager:
         Run a full mark-to-market -> chart risk evaluation -> exit -> deploy cycle.
         Protected by a thread lock and optional cooldown to avoid duplicate executions.
         """
-        with _CYCLE_LOCK:
+        with _SLOW_SCAN_LOCK:
             cfg = self.get_config()
             desk_cfg = self.get_desk_v2_config()
             self._sync_engine_leverage(cfg)
@@ -3307,6 +3365,7 @@ class AutoPortfolioManager:
             )
 
             actions: List[Dict[str, Any]] = []
+            cycle_exit_timestamps: Dict[str, str] = {}
             if allow_exec:
                 for ev in chart_analysis["evaluations"]:
                     if ev["should_close"]:
@@ -3328,7 +3387,7 @@ class AutoPortfolioManager:
                                 "msg": msg,
                             }
                             if ok:
-                                ap_state.setdefault("symbol_exit_timestamps", {})[str(ev["symbol"]).upper()] = now_et.isoformat()
+                                cycle_exit_timestamps[str(ev["symbol"]).upper()] = now_et.isoformat()
                             if ok and ev.get("asset_class") in ("Equities", "Options") and quotes_override is None and cfg.mirror_to_alpaca and self._is_live_portfolio_engine():
                                 mirror_sym = ev.get("display_symbol") if ev.get("asset_class") == "Options" else ev["symbol"]
                                 ap_ok, ap_msg = self._mirror_close_to_alpaca(mirror_sym)
@@ -3388,56 +3447,125 @@ class AutoPortfolioManager:
                 ai_committee_verdicts = load_ai_committee_cache(self.ai_committee.cache_path)
 
             cand_ai_map = ai_committee_verdicts.get("candidate_verdicts") or {}
-            eligible_pairs, reasoning_audits = self._audit_opportunities(
-                opportunities=opportunities,
-                cfg=cfg,
-                ai_committee=ai_committee_verdicts,
-                cand_ai_map=cand_ai_map,
-            )
-            try:
-                deploy_acts, pf_state = self._execute_mc_auto_deploy_batch(
-                    pf_state=pf_state,
+            today_key = now_et.date().isoformat()
+            pre_deploy_cb = dict(ap_state.get("daily_circuit_breakers") or {})
+            cycle_entry_deltas: Dict[str, int] = {}
+            with _DEPLOY_LOCK:
+                # Reload latest portfolio + state right before entry commitment so concurrent fast_tick exits/entries are respected.
+                pf_state = self.engine.load_portfolio()
+                ap_state = migrate_auto_pilot_state(
+                    load_auto_pilot_state(self.state_path),
+                    open_positions=pf_state.get("positions", []),
+                )
+                for sym_ex, ts_ex in cycle_exit_timestamps.items():
+                    prev_ex = str((ap_state.get("symbol_exit_timestamps") or {}).get(sym_ex) or "")
+                    if ts_ex > prev_ex:
+                        ap_state.setdefault("symbol_exit_timestamps", {})[sym_ex] = ts_ex
+                reloaded_cb = dict(ap_state.get("daily_circuit_breakers") or {})
+                if pre_deploy_cb.get("date") == today_key:
+                    if reloaded_cb.get("date") != today_key:
+                        ap_state["daily_circuit_breakers"] = dict(pre_deploy_cb)
+                    else:
+                        merged_trigs = list(reloaded_cb.get("triggers") or [])
+                        for tr_msg in pre_deploy_cb.get("triggers") or []:
+                            if tr_msg not in merged_trigs:
+                                merged_trigs.append(tr_msg)
+                        reloaded_cb["triggers"] = merged_trigs
+                        reloaded_cb["tripped"] = bool(reloaded_cb.get("tripped")) or bool(pre_deploy_cb.get("tripped"))
+                        reloaded_cb["alert_dispatched"] = bool(reloaded_cb.get("alert_dispatched")) or bool(
+                            pre_deploy_cb.get("alert_dispatched")
+                        )
+                        ap_state["daily_circuit_breakers"] = reloaded_cb
+                cb_state = evaluate_daily_circuit_breakers(
+                    pf_state,
+                    ap_state=ap_state,
+                    desk_v2_cfg=desk_cfg,
+                    now_et=now_et,
+                    alert_dispatcher=self.alert_dispatcher,
+                )
+                fresh_open_eq = {
+                    str(p.get("symbol") or "").upper()
+                    for p in pf_state.get("positions", [])
+                    if p.get("asset_class") == "Equities"
+                }
+                for op in opportunities:
+                    op["already_open"] = str(op.get("ticker") or "").upper() in fresh_open_eq
+                if quotes_override is None and allow_exec and opportunities:
+                    top_syms = [
+                        str(op.get("ticker") or "").upper()
+                        for op in opportunities[:15]
+                        if op.get("ticker") and not op.get("already_open")
+                    ]
+                    if top_syms:
+                        fresh_spots = self.fetch_fast_spots(top_syms)
+                        for op in opportunities:
+                            t_sym = str(op.get("ticker") or "").upper()
+                            if float(fresh_spots.get(t_sym) or 0.0) > 0:
+                                op["spot_price"] = float(fresh_spots[t_sym])
+
+                eligible_pairs, reasoning_audits = self._audit_opportunities(
                     opportunities=opportunities,
                     cfg=cfg,
-                    allow_exec=allow_exec,
-                    eff_after_hours=eff_after_hours,
-                    cand_ai_map=cand_ai_map,
-                    quotes_override=quotes_override,
                     ai_committee=ai_committee_verdicts,
-                    precomputed_audits=eligible_pairs,
-                    ap_state=ap_state,
-                    circuit_breaker_state=cb_state,
-                    now_et=now_et,
-                    regime_override=regime_override,
-                    macro_signals=macro_signals_override,
+                    cand_ai_map=cand_ai_map,
                 )
-                if deploy_acts:
-                    actions.extend(deploy_acts)
-            except Exception as exc:
-                actions.append(self._exclude_issue(
-                    alert_type="AUTO_DEPLOY_EXCLUDED",
-                    step_name="slow-scan MC auto-deploy",
-                    exc=exc,
-                ))
-
-            if not cb_state.get("tripped") and not eod_blocked:
+                entries_before = {
+                    k: int(v or 0)
+                    for k, v in ((ap_state.get("symbol_daily_entries") or {}).get(today_key) or {}).items()
+                }
                 try:
-                    deriv_acts, pf_state = self._deploy_derivatives_setups(
+                    deploy_acts, pf_state = self._execute_mc_auto_deploy_batch(
                         pf_state=pf_state,
                         opportunities=opportunities,
                         cfg=cfg,
                         allow_exec=allow_exec,
                         eff_after_hours=eff_after_hours,
+                        cand_ai_map=cand_ai_map,
                         quotes_override=quotes_override,
+                        ai_committee=ai_committee_verdicts,
+                        precomputed_audits=eligible_pairs,
+                        ap_state=ap_state,
+                        circuit_breaker_state=cb_state,
+                        now_et=now_et,
+                        regime_override=regime_override,
+                        macro_signals=macro_signals_override,
                     )
-                    if deriv_acts:
-                        actions.extend(deriv_acts)
+                    if deploy_acts:
+                        actions.extend(deploy_acts)
                 except Exception as exc:
                     actions.append(self._exclude_issue(
-                        alert_type="DERIVATIVES_DEPLOY_EXCLUDED",
-                        step_name="derivatives auto-deploy",
+                        alert_type="AUTO_DEPLOY_EXCLUDED",
+                        step_name="slow-scan MC auto-deploy",
                         exc=exc,
                     ))
+
+                if not cb_state.get("tripped") and not eod_blocked:
+                    try:
+                        deriv_acts, pf_state = self._deploy_derivatives_setups(
+                            pf_state=pf_state,
+                            opportunities=opportunities,
+                            cfg=cfg,
+                            allow_exec=allow_exec,
+                            eff_after_hours=eff_after_hours,
+                            quotes_override=quotes_override,
+                        )
+                        if deriv_acts:
+                            actions.extend(deriv_acts)
+                    except Exception as exc:
+                        actions.append(self._exclude_issue(
+                            alert_type="DERIVATIVES_DEPLOY_EXCLUDED",
+                            step_name="derivatives auto-deploy",
+                            exc=exc,
+                        ))
+
+                entries_after = {
+                    k: int(v or 0)
+                    for k, v in ((ap_state.get("symbol_daily_entries") or {}).get(today_key) or {}).items()
+                }
+                for sym_e, cnt_a in entries_after.items():
+                    delta_e = cnt_a - entries_before.get(sym_e, 0)
+                    if delta_e > 0:
+                        cycle_entry_deltas[sym_e] = delta_e
 
             watchlist_summary: Dict[str, Any] = {"enabled": bool(getattr(cfg, "enable_dynamic_watchlist", True)), "revised": False}
             if quotes_override is None and getattr(cfg, "enable_dynamic_watchlist", True):
@@ -3472,18 +3600,28 @@ class AutoPortfolioManager:
                 "top_opportunities": opportunities[:10],
             }
 
-            latest_state = load_auto_pilot_state(self.state_path)
-            ap_state["mc_stats_cache"] = latest_state.get("mc_stats_cache", ap_state.get("mc_stats_cache", {}))
-            ap_state = migrate_auto_pilot_state(ap_state, open_positions=pf_state.get("positions", []))
-            ap_state["last_cycle_ts"] = now_epoch
-            ap_state["last_summary"] = {
-                k: v for k, v in summary.items() if k not in ("evaluations", "top_opportunities")
-            }
-            save_auto_pilot_state(ap_state, self.state_path)
-            _append_log_record(
-                {k: v for k, v in summary.items() if k not in ("evaluations", "top_opportunities")},
-                log_path=self.log_path,
-            )
+            compact_summary = {k: v for k, v in summary.items() if k not in ("evaluations", "top_opportunities")}
+
+            def _merge_cycle_state(latest_state: Dict[str, Any]) -> None:
+                exits_map = dict(latest_state.get("symbol_exit_timestamps") or {})
+                for sym_ex, ts_ex in cycle_exit_timestamps.items():
+                    if ts_ex > str(exits_map.get(sym_ex) or ""):
+                        exits_map[sym_ex] = ts_ex
+                latest_state["symbol_exit_timestamps"] = exits_map
+
+                day_map = dict(latest_state.get("symbol_daily_entries") or {})
+                today_cur = dict(day_map.get(today_key) or {})
+                for sym_e, delta_e in cycle_entry_deltas.items():
+                    today_cur[sym_e] = int(today_cur.get(sym_e, 0) or 0) + int(delta_e)
+                day_map[today_key] = today_cur
+                latest_state["symbol_daily_entries"] = day_map
+
+                _merge_cb_records(latest_state, ap_state)
+                latest_state["last_cycle_ts"] = now_epoch
+                latest_state["last_summary"] = compact_summary
+
+            self._mutate_state_atomic(_merge_cycle_state)
+            _append_log_record(compact_summary, log_path=self.log_path)
 
             return {
                 **summary,
@@ -3655,124 +3793,142 @@ class AutoPortfolioManager:
         4. Execute immediate protective closes if triggered.
         Does NOT run slow 25-ticker opportunity scans or 5-day OHLCV chart downloads.
         """
-        with _CYCLE_LOCK:
-            t0 = time.perf_counter()
-            cfg = self.get_config()
-            desk_cfg = self.get_desk_v2_config()
-            self._sync_engine_leverage(cfg)
-            now_et = (now_et_override or datetime.datetime.now(ZoneInfo("America/New_York"))).astimezone(
-                ZoneInfo("America/New_York")
-            )
-            market_open = is_us_market_open(now_et)
-            eff_after_hours = bool(force_after_hours if force_after_hours is not None else cfg.allow_after_hours_paper)
-            allow_exec = execute_trades and (market_open or eff_after_hours)
+        t0 = time.perf_counter()
+        cfg = self.get_config()
+        desk_cfg = self.get_desk_v2_config()
+        self._sync_engine_leverage(cfg)
+        now_et = (now_et_override or datetime.datetime.now(ZoneInfo("America/New_York"))).astimezone(
+            ZoneInfo("America/New_York")
+        )
+        market_open = is_us_market_open(now_et)
+        eff_after_hours = bool(force_after_hours if force_after_hours is not None else cfg.allow_after_hours_paper)
+        allow_exec = execute_trades and (market_open or eff_after_hours)
+        today_key = now_et.date().isoformat()
 
-            pre_state = self.engine.load_portfolio()
-            positions = list(pre_state.get("positions", []))
-            raw_ap_state = load_auto_pilot_state(self.state_path)
-            state_exists = os.path.isfile(self.state_path)
-            state_before_json = (
-                json.dumps(raw_ap_state, sort_keys=True, default=str) if state_exists else ""
-            )
-            ap_state = migrate_auto_pilot_state(
-                raw_ap_state,
-                open_positions=positions,
-            )
+        pre_state = self.engine.load_portfolio()
+        positions = list(pre_state.get("positions", []))
+        ap_state = migrate_auto_pilot_state(
+            load_auto_pilot_state(self.state_path),
+            open_positions=positions,
+        )
 
-            if quotes_override is not None:
-                fast_quotes = dict(quotes_override)
-                live_spots = {str(k).upper(): float(v) for k, v in quotes_override.items() if float(v or 0.0) > 0}
-            else:
-                spot_syms: List[str] = []
-                for pos in positions:
-                    ac = str(pos.get("asset_class") or "Equities")
-                    sym = str(pos.get("symbol") or "").strip().upper()
-                    if not sym:
-                        continue
-                    if ac == "Options":
-                        u = str((pos.get("option_meta") or {}).get("underlying") or sym).strip().upper()
-                        spot_syms.append(u)
-                    elif ac == "Futures" and "=" not in sym:
-                        spot_syms.append(f"{sym}=F")
-                    else:
-                        spot_syms.append(sym)
-                if allow_exec and cfg.auto_deploy_cash and cfg.enable_mc_decision_engine and cfg.mc_fast_tick_invest:
-                    for c_sym in list((ap_state.get("mc_stats_cache") or {}).keys())[:10]:
-                        spot_syms.append(str(c_sym).upper())
-                live_spots = self.fetch_fast_spots(spot_syms)
-                fast_quotes = self._build_fast_mtm_quotes(positions, live_spots)
-
-            pf_state = self.engine.mark_to_market(quotes=fast_quotes, current_time=now_et)
-            hwm = dict(ap_state.get("high_water_marks", {}))
-
-            evaluations: List[Dict[str, Any]] = []
-            actions: List[Dict[str, Any]] = []
-            for pos in pf_state.get("positions", []):
+        if quotes_override is not None:
+            fast_quotes = dict(quotes_override)
+            live_spots = {str(k).upper(): float(v) for k, v in quotes_override.items() if float(v or 0.0) > 0}
+        else:
+            spot_syms: List[str] = []
+            for pos in positions:
+                ac = str(pos.get("asset_class") or "Equities")
                 sym = str(pos.get("symbol") or "").strip().upper()
-                try:
-                    with _CACHE_LOCK:
-                        cached_sig = dict(_LAST_SIGNAL_CACHE.get(sym, {"ticker": sym, "available": False}))
-                    ev = evaluate_position_risk_and_chart(pos, cached_sig, cfg, hwm)
-                    evaluations.append(ev)
-                except Exception as exc:
-                    actions.append(self._exclude_issue(
-                        alert_type="POSITION_EVAL_EXCLUDED",
-                        step_name="fast-tick position evaluation",
-                        exc=exc,
-                        symbol=sym or "PORTFOLIO",
-                        position_id=str(pos.get("position_id") or ""),
-                    ))
+                if not sym:
+                    continue
+                if ac == "Options":
+                    u = str((pos.get("option_meta") or {}).get("underlying") or sym).strip().upper()
+                    spot_syms.append(u)
+                elif ac == "Futures" and "=" not in sym:
+                    spot_syms.append(f"{sym}=F")
+                else:
+                    spot_syms.append(sym)
+            if allow_exec and cfg.auto_deploy_cash and cfg.enable_mc_decision_engine and cfg.mc_fast_tick_invest:
+                for c_sym in list((ap_state.get("mc_stats_cache") or {}).keys())[:10]:
+                    spot_syms.append(str(c_sym).upper())
+            live_spots = self.fetch_fast_spots(spot_syms)
+            fast_quotes = self._build_fast_mtm_quotes(positions, live_spots)
 
-            if allow_exec:
-                for ev in evaluations:
-                    if ev["should_close"]:
-                        try:
-                            exit_px = float(ev.get("current_price") or 0.0) or None
-                            ok, msg, _ = self.engine.close_position(
-                                ev["position_id"],
-                                exit_price=exit_px,
-                                reason=ev["close_reason"],
-                                **({"current_time": now_et} if now_et_override is not None else {}),
-                            )
-                            act_close = {
-                                "action": "CLOSE",
-                                "trigger_type": ev["trigger_type"],
-                                "position_id": ev["position_id"],
-                                "symbol": ev["symbol"],
-                                "ok": ok,
-                                "reason": ev["close_reason"],
-                                "msg": msg,
-                            }
-                            if ok:
-                                ap_state.setdefault("symbol_exit_timestamps", {})[str(ev["symbol"]).upper()] = now_et.isoformat()
-                            if ok and ev.get("asset_class") in ("Equities", "Options") and quotes_override is None and cfg.mirror_to_alpaca and self._is_live_portfolio_engine():
-                                mirror_sym = ev.get("display_symbol") if ev.get("asset_class") == "Options" else ev["symbol"]
-                                ap_ok, ap_msg = self._mirror_close_to_alpaca(mirror_sym)
-                                act_close["alpaca_mirror"] = {"ok": ap_ok, "msg": ap_msg}
-                            actions.append(act_close)
-                        except Exception as exc:
-                            actions.append(self._exclude_issue(
-                                alert_type="POSITION_CLOSE_EXCLUDED",
-                                step_name="fast-tick position close",
-                                exc=exc,
-                                symbol=str(ev.get("symbol") or "PORTFOLIO"),
-                                position_id=str(ev.get("position_id") or ""),
-                            ))
-                if any(a.get("action") == "CLOSE" and a.get("ok") for a in actions):
+        pf_state = self.engine.mark_to_market(quotes=fast_quotes, current_time=now_et)
+        hwm = dict(ap_state.get("high_water_marks", {}))
+
+        evaluations: List[Dict[str, Any]] = []
+        actions: List[Dict[str, Any]] = []
+        fast_exit_timestamps: Dict[str, str] = {}
+        fast_entry_deltas: Dict[str, int] = {}
+        for pos in pf_state.get("positions", []):
+            sym = str(pos.get("symbol") or "").strip().upper()
+            try:
+                with _CACHE_LOCK:
+                    cached_sig = dict(_LAST_SIGNAL_CACHE.get(sym, {"ticker": sym, "available": False}))
+                ev = evaluate_position_risk_and_chart(pos, cached_sig, cfg, hwm)
+                evaluations.append(ev)
+            except Exception as exc:
+                actions.append(self._exclude_issue(
+                    alert_type="POSITION_EVAL_EXCLUDED",
+                    step_name="fast-tick position evaluation",
+                    exc=exc,
+                    symbol=sym or "PORTFOLIO",
+                    position_id=str(pos.get("position_id") or ""),
+                ))
+
+        if allow_exec:
+            for ev in evaluations:
+                if ev["should_close"]:
+                    try:
+                        exit_px = float(ev.get("current_price") or 0.0) or None
+                        ok, msg, _ = self.engine.close_position(
+                            ev["position_id"],
+                            exit_price=exit_px,
+                            reason=ev["close_reason"],
+                            **({"current_time": now_et} if now_et_override is not None else {}),
+                        )
+                        act_close = {
+                            "action": "CLOSE",
+                            "trigger_type": ev["trigger_type"],
+                            "position_id": ev["position_id"],
+                            "symbol": ev["symbol"],
+                            "ok": ok,
+                            "reason": ev["close_reason"],
+                            "msg": msg,
+                        }
+                        if ok:
+                            sym_ex = str(ev["symbol"]).upper()
+                            fast_exit_timestamps[sym_ex] = now_et.isoformat()
+                            ap_state.setdefault("symbol_exit_timestamps", {})[sym_ex] = now_et.isoformat()
+                        if ok and ev.get("asset_class") in ("Equities", "Options") and quotes_override is None and cfg.mirror_to_alpaca and self._is_live_portfolio_engine():
+                            mirror_sym = ev.get("display_symbol") if ev.get("asset_class") == "Options" else ev["symbol"]
+                            ap_ok, ap_msg = self._mirror_close_to_alpaca(mirror_sym)
+                            act_close["alpaca_mirror"] = {"ok": ap_ok, "msg": ap_msg}
+                        actions.append(act_close)
+                    except Exception as exc:
+                        actions.append(self._exclude_issue(
+                            alert_type="POSITION_CLOSE_EXCLUDED",
+                            step_name="fast-tick position close",
+                            exc=exc,
+                            symbol=str(ev.get("symbol") or "PORTFOLIO"),
+                            position_id=str(ev.get("position_id") or ""),
+                        ))
+            if any(a.get("action") == "CLOSE" and a.get("ok") for a in actions):
+                pf_state = self.engine.mark_to_market(quotes=fast_quotes, current_time=now_et)
+
+        cb_state = evaluate_daily_circuit_breakers(
+            pf_state,
+            ap_state=ap_state,
+            desk_v2_cfg=desk_cfg,
+            now_et=now_et,
+            alert_dispatcher=self.alert_dispatcher,
+        )
+
+        mc_opps: List[Dict[str, Any]] = []
+        mc_compute_ms = 0.0
+        if cfg.enable_mc_decision_engine and cfg.mc_fast_tick_invest and live_spots:
+            pre_fast_cb = dict(ap_state.get("daily_circuit_breakers") or {})
+            try:
+                with _DEPLOY_LOCK:
                     pf_state = self.engine.mark_to_market(quotes=fast_quotes, current_time=now_et)
-
-            cb_state = evaluate_daily_circuit_breakers(
-                pf_state,
-                ap_state=ap_state,
-                desk_v2_cfg=desk_cfg,
-                now_et=now_et,
-                alert_dispatcher=self.alert_dispatcher,
-            )
-
-            mc_opps: List[Dict[str, Any]] = []
-            mc_compute_ms = 0.0
-            if cfg.enable_mc_decision_engine and cfg.mc_fast_tick_invest and live_spots:
-                try:
+                    latest_ap = migrate_auto_pilot_state(
+                        load_auto_pilot_state(self.state_path),
+                        open_positions=pf_state.get("positions", []),
+                    )
+                    ap_state["mc_stats_cache"] = latest_ap.get("mc_stats_cache", ap_state.get("mc_stats_cache", {}))
+                    for sym_ex, ts_ex in fast_exit_timestamps.items():
+                        ap_state.setdefault("symbol_exit_timestamps", {})[sym_ex] = ts_ex
+                    if pre_fast_cb.get("date") == today_key:
+                        ap_state["daily_circuit_breakers"] = pre_fast_cb
+                    cb_state = evaluate_daily_circuit_breakers(
+                        pf_state,
+                        ap_state=ap_state,
+                        desk_v2_cfg=desk_cfg,
+                        now_et=now_et,
+                        alert_dispatcher=self.alert_dispatcher,
+                    )
                     open_eq_syms = {
                         str(p.get("symbol") or "").upper()
                         for p in pf_state.get("positions", [])
@@ -3786,6 +3942,10 @@ class AutoPortfolioManager:
                     )
                     from tools.ai_portfolio_committee import load_ai_committee_cache
                     ai_cache = load_ai_committee_cache(self.ai_committee.cache_path)
+                    entries_before = {
+                        k: int(v or 0)
+                        for k, v in ((ap_state.get("symbol_daily_entries") or {}).get(today_key) or {}).items()
+                    }
                     deploy_act, pf_state = self._execute_mc_auto_deploy(
                         pf_state=pf_state,
                         opportunities=mc_opps,
@@ -3803,44 +3963,75 @@ class AutoPortfolioManager:
                     )
                     if deploy_act:
                         actions.append(deploy_act)
-                except Exception as exc:
-                    actions.append(self._exclude_issue(
-                        alert_type="FAST_TICK_DEPLOY_EXCLUDED",
-                        step_name="fast-tick MC auto-deploy",
-                        exc=exc,
-                    ))
+                    entries_after = {
+                        k: int(v or 0)
+                        for k, v in ((ap_state.get("symbol_daily_entries") or {}).get(today_key) or {}).items()
+                    }
+                    for sym_e, cnt_a in entries_after.items():
+                        delta_e = cnt_a - entries_before.get(sym_e, 0)
+                        if delta_e > 0:
+                            fast_entry_deltas[sym_e] = delta_e
+            except Exception as exc:
+                actions.append(self._exclude_issue(
+                    alert_type="FAST_TICK_DEPLOY_EXCLUDED",
+                    step_name="fast-tick MC auto-deploy",
+                    exc=exc,
+                ))
 
-            ap_state["high_water_marks"] = hwm
-            ap_state = migrate_auto_pilot_state(ap_state, open_positions=pf_state.get("positions", []))
-            if not state_exists or json.dumps(ap_state, sort_keys=True, default=str) != state_before_json:
-                save_auto_pilot_state(ap_state, self.state_path)
+        def _merge_fast_state(latest_state: Dict[str, Any]) -> None:
+            merged_hwm = dict(latest_state.get("high_water_marks") or {})
+            for k, v in hwm.items():
+                merged_hwm[k] = max(float(merged_hwm[k]), float(v)) if k in merged_hwm else float(v)
+            latest_state["high_water_marks"] = merged_hwm
 
-            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-            result = {
-                "mode": "FAST_TICK",
-                "timestamp_et": now_et.isoformat(),
-                "market_open": market_open,
-                "execution_enabled": allow_exec,
-                "circuit_breaker_tripped": bool(cb_state.get("tripped")),
-                "latency_ms": elapsed_ms,
-                "mc_compute_ms": mc_compute_ms,
-                "mc_top_candidates": mc_opps[:5],
-                "total_equity": pf_state["total_equity"],
-                "cash_balance": pf_state["cash_balance"],
-                "total_invested": pf_state["total_invested"],
-                "unrealized_pnl": pf_state["total_unrealized_pnl"],
-                "realized_pnl": pf_state["total_realized_pnl"],
-                "portfolio_return_pct": pf_state["portfolio_return_pct"],
-                "open_positions": len(pf_state.get("positions", [])),
-                "actions_taken": actions,
-                "evaluations": evaluations,
-            }
-            if actions:
-                _append_log_record(
-                    {k: v for k, v in result.items() if k != "evaluations"},
-                    log_path=self.log_path,
-                )
-            return result
+            exits_map = dict(latest_state.get("symbol_exit_timestamps") or {})
+            for sym_ex, ts_ex in fast_exit_timestamps.items():
+                if ts_ex > str(exits_map.get(sym_ex) or ""):
+                    exits_map[sym_ex] = ts_ex
+            latest_state["symbol_exit_timestamps"] = exits_map
+
+            if fast_entry_deltas:
+                day_map = dict(latest_state.get("symbol_daily_entries") or {})
+                today_cur = dict(day_map.get(today_key) or {})
+                for sym_e, delta_e in fast_entry_deltas.items():
+                    today_cur[sym_e] = int(today_cur.get(sym_e, 0) or 0) + int(delta_e)
+                day_map[today_key] = today_cur
+                latest_state["symbol_daily_entries"] = day_map
+
+            _merge_cb_records(latest_state, ap_state)
+
+        self._mutate_state_atomic(
+            _merge_fast_state,
+            open_positions=pf_state.get("positions", []),
+            save_if_changed_only=True,
+        )
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        result = {
+            "mode": "FAST_TICK",
+            "timestamp_et": now_et.isoformat(),
+            "market_open": market_open,
+            "execution_enabled": allow_exec,
+            "circuit_breaker_tripped": bool(cb_state.get("tripped")),
+            "latency_ms": elapsed_ms,
+            "mc_compute_ms": mc_compute_ms,
+            "mc_top_candidates": mc_opps[:5],
+            "total_equity": pf_state["total_equity"],
+            "cash_balance": pf_state["cash_balance"],
+            "total_invested": pf_state["total_invested"],
+            "unrealized_pnl": pf_state["total_unrealized_pnl"],
+            "realized_pnl": pf_state["total_realized_pnl"],
+            "portfolio_return_pct": pf_state["portfolio_return_pct"],
+            "open_positions": len(pf_state.get("positions", [])),
+            "actions_taken": actions,
+            "evaluations": evaluations,
+        }
+        if actions:
+            _append_log_record(
+                {k: v for k, v in result.items() if k != "evaluations"},
+                log_path=self.log_path,
+            )
+        return result
 
     def run_slow_scan(
         self,
