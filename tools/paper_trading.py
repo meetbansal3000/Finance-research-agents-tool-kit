@@ -85,6 +85,7 @@ logger = logging.getLogger(__name__)
 _PORTFOLIO_LOCKS_GUARD = threading.Lock()
 _PORTFOLIO_THREAD_LOCKS: Dict[str, threading.RLock] = {}
 _PORTFOLIO_LOCK_DEPTH = threading.local()
+_MTM_ALLOW_NETWORK_TLS = threading.local()
 
 
 def _get_portfolio_thread_lock(portfolio_file: str) -> threading.RLock:
@@ -313,24 +314,79 @@ class PaperTradingEngine:
         return data
 
     def load_portfolio(self) -> Dict[str, Any]:
-        """Load portfolio state from disk under portfolio lock."""
+        """Load portfolio state from disk under portfolio lock without ever auto-resetting."""
         with self._portfolio_lock():
             self._ensure_portfolio_file()
+            abs_pf = os.path.normpath(os.path.abspath(self.portfolio_file))
+            base_dir = os.path.normpath(os.path.abspath(os.path.dirname(abs_pf)))
+            if not abs_pf.startswith(base_dir + os.sep):
+                raise ValueError(f"Unsafe portfolio_file path: {abs_pf!r}")
+
+            last_exc: Optional[Exception] = None
+            for attempt in range(4):
+                try:
+                    with open(abs_pf, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    if not isinstance(data, dict):
+                        raise ValueError(f"Portfolio JSON root must be an object, got {type(data).__name__}")
+                    if "currency" not in data:
+                        data["currency"] = self.currency
+                    if "currency_symbol" not in data:
+                        data["currency_symbol"] = get_currency_symbol(data["currency"])
+                    return self._sync_portfolio_totals(data)
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt < 3:
+                        time.sleep(0.03 * (attempt + 1))
+
+            # Never reset automatically: preserve the file on disk, snapshot a forensic copy, and ping Telegram.
+            backup_path = self._backup_portfolio_snapshot(abs_pf, tag="corrupt")
+            err_msg = (
+                f"Portfolio load failed for {os.path.basename(abs_pf)} ({type(last_exc).__name__}: {last_exc}). "
+                "Automatic reset is disabled; existing portfolio file was preserved untouched."
+            )
+            logger.error("%s Backup: %s", err_msg, backup_path or "none")
+            from tools.alert_dispatcher import dispatch_system_issue_alert
+            dispatch_system_issue_alert(
+                alert_type="PORTFOLIO_LOAD_ERROR",
+                severity="CRITICAL",
+                message=err_msg,
+                symbol="PORTFOLIO",
+                metrics={"backup_path": backup_path or "N/A"},
+            )
             try:
-                abs_pf = os.path.normpath(os.path.abspath(self.portfolio_file))
-                base_dir = os.path.normpath(os.path.abspath(os.path.dirname(abs_pf)))
-                if not abs_pf.startswith(base_dir + os.sep):
-                    raise ValueError(f"Unsafe portfolio_file path: {abs_pf!r}")
-                with open(abs_pf, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                if "currency" not in data:
-                    data["currency"] = self.currency
-                if "currency_symbol" not in data:
-                    data["currency_symbol"] = get_currency_symbol(data["currency"])
-                return self._sync_portfolio_totals(data)
-            except Exception:
-                # Fallback reinitialization if file is corrupted
-                return self.reset_portfolio()
+                from tools.antigravity_autofix import dispatch_issue_to_antigravity
+                import traceback
+                dispatch_issue_to_antigravity(
+                    alert_type="PORTFOLIO_LOAD_ERROR",
+                    step_name="PaperTradingEngine.load_portfolio",
+                    message=err_msg,
+                    symbol="PORTFOLIO",
+                    traceback_text="".join(traceback.format_exception(type(last_exc), last_exc, last_exc.__traceback__)) if last_exc else "",
+                    metrics={"backup_path": backup_path or "N/A"},
+                )
+            except Exception as agy_exc:
+                logger.warning("Antigravity escalation skipped: %s", agy_exc)
+            raise RuntimeError(err_msg) from last_exc
+
+    @staticmethod
+    def _backup_portfolio_snapshot(abs_pf: str, tag: str = "backup") -> Optional[str]:
+        """Save a timestamped copy of an existing portfolio file without altering the original."""
+        try:
+            if not os.path.isfile(abs_pf) or os.path.getsize(abs_pf) <= 0:
+                return None
+            target_dir = os.path.normpath(os.path.abspath(os.path.dirname(abs_pf)))
+            ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            bak_name = f"{os.path.basename(abs_pf)}.{tag}.{ts}.bak"
+            bak_path = os.path.normpath(os.path.abspath(os.path.join(target_dir, bak_name)))
+            if not bak_path.startswith(target_dir + os.sep):
+                return None
+            with open(abs_pf, "rb") as src, open(bak_path, "wb") as dst:
+                dst.write(src.read())
+            return bak_path
+        except Exception as exc:
+            logger.warning("Failed to write portfolio snapshot (%s): %s", tag, exc)
+            return None
 
     def save_portfolio(self, data: Dict[str, Any]) -> None:
         """Persist portfolio state to disk atomically with Windows-safe retry backoff."""
@@ -343,29 +399,34 @@ class PaperTradingEngine:
             os.makedirs(target_dir, exist_ok=True)
             pf_name = os.path.basename(abs_pf)
             tmp_path = os.path.normpath(
-                os.path.abspath(os.path.join(target_dir, f"{pf_name}.tmp.{os.getpid()}.{threading.get_ident()}"))
+                os.path.abspath(
+                    os.path.join(target_dir, f"{pf_name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}")
+                )
             )
             if not tmp_path.startswith(target_dir + os.sep):
                 raise ValueError(f"Unsafe temp portfolio path: {tmp_path!r}")
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2)
-                f.flush()
-                os.fsync(f.fileno())
-            last_err: Optional[Exception] = None
-            for attempt in range(6):
-                try:
-                    os.replace(tmp_path, abs_pf)
-                    return
-                except (PermissionError, OSError) as exc:
-                    last_err = exc
-                    time.sleep(0.02 * (attempt + 1))
-            if os.path.exists(tmp_path):
-                try:
-                    os.remove(tmp_path)
-                except Exception:
-                    pass
-            if last_err is not None:
-                raise last_err
+            try:
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(data, f, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                last_err: Optional[Exception] = None
+                for attempt in range(8):
+                    try:
+                        os.replace(tmp_path, abs_pf)
+                        return
+                    except (PermissionError, OSError) as exc:
+                        last_err = exc
+                        if attempt < 7:
+                            time.sleep(min(0.12, 0.02 * (attempt + 1)))
+                if last_err is not None:
+                    raise last_err
+            finally:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
 
     @staticmethod
     def _build_dedup_key(asset_class: str, symbol: str, contract_symbol: Optional[str] = None) -> Tuple[str, ...]:
@@ -789,7 +850,12 @@ class PaperTradingEngine:
             # Create unique position & order identifiers (preserving POS_/ORD_ while attaching UUID4)
             pos_id = f"POS_{seq_num:04d}"
             ord_id = f"ORD_{seq_num:04d}"
-            timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            close_dt = current_time or datetime.datetime.now(datetime.timezone.utc)
+            if close_dt.tzinfo is None:
+                close_dt = close_dt.replace(tzinfo=datetime.timezone.utc)
+            else:
+                close_dt = close_dt.astimezone(datetime.timezone.utc)
+            timestamp = close_dt.isoformat()
 
             # Sign order in Provenance Ledger
             ledger_id = self.ledger.record(
@@ -900,7 +966,7 @@ class PaperTradingEngine:
 
             # Update valuation cleanly at fill price without triggering remote yfinance lifecycle delays mid-fill
             pos_q_key = pos_id if clean_asset == "Options" else sym
-            self.mark_to_market(quotes={pos_q_key: px}, run_lifecycle=False)
+            self.mark_to_market(quotes={pos_q_key: px}, current_time=current_time, run_lifecycle=False)
 
             status_tag = "ORDER PARTIALLY FILLED" if is_partial else "ORDER FILLED"
             msg = (
@@ -910,21 +976,33 @@ class PaperTradingEngine:
             if is_partial:
                 msg += f" | {unfilled_qty:,.2f} remaining unfilled"
 
-            # Dispatch Order Fill Webhook notification
-            try:
-                from tools.alert_dispatcher import get_alert_dispatcher
-                get_alert_dispatcher().dispatch_order_fill(order_record=position, tca=tca)
-            except Exception:
-                pass
+            # Dispatch Order Fill Webhook notification only for live production portfolio outside pytest
+            is_prod_portfolio = os.path.normpath(os.path.abspath(self.portfolio_file)) == os.path.normpath(
+                os.path.abspath(PORTFOLIO_FILE)
+            )
+            if is_prod_portfolio and not os.getenv("PYTEST_CURRENT_TEST"):
+                try:
+                    from tools.alert_dispatcher import get_alert_dispatcher
+                    get_alert_dispatcher().dispatch_order_fill(order_record=position, tca=tca)
+                except Exception:
+                    pass
 
             return True, msg, position
 
-    def _resolve_position_live_price(self, pos: Dict[str, Any], provided_quotes: Optional[Dict[str, float]] = None) -> float:
+    def _resolve_position_live_price(
+        self,
+        pos: Dict[str, Any],
+        provided_quotes: Optional[Dict[str, float]] = None,
+    ) -> float:
         """
         Resolve live mark-to-market price for a single position without contaminating
         option premiums with underlying equity spot prices.
+        When explicit quotes are provided to mark_to_market, `_MTM_ALLOW_NETWORK_TLS`
+        suppresses live yfinance fallbacks for omitted symbols.
         """
         quotes_map = provided_quotes or {}
+        tls_allow = getattr(_MTM_ALLOW_NETWORK_TLS, "allow_network", None)
+        eff_network = (provided_quotes is None) if tls_allow is None else bool(tls_allow)
         pos_id = pos.get("position_id", "")
         contract_sym = str(pos.get("contract_symbol") or "").strip()
         sym = str(pos.get("symbol") or "").strip().upper()
@@ -938,6 +1016,8 @@ class PaperTradingEngine:
             return float(quotes_map[contract_sym])
 
         if asset_class == "Options":
+            if not eff_network:
+                return fallback_px
             opt_meta = pos.get("option_meta") or {}
             underlying = str(opt_meta.get("underlying") or sym).strip().upper()
             expiry = str(opt_meta.get("expiration") or "").strip()
@@ -992,6 +1072,8 @@ class PaperTradingEngine:
 
         if sym in quotes_map:
             return float(quotes_map[sym])
+        if not eff_network:
+            return fallback_px
 
         lookup_sym = sym
         if asset_class == "Futures" and "=" not in lookup_sym:
@@ -1026,6 +1108,7 @@ class PaperTradingEngine:
         recent_1m_volume: Optional[float] = None,
         live_bid: Optional[float] = None,
         live_ask: Optional[float] = None,
+        current_time: Optional[datetime.datetime] = None,
     ) -> Tuple[bool, str, Dict[str, Any]]:
         """
         Close an open position at the specified or live market price:
@@ -1164,7 +1247,12 @@ class PaperTradingEngine:
             cash = float(data.get("cash_balance", INITIAL_PORTFOLIO_CASH))
             new_cash = round(cash + returned_capital, 2)
 
-            timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            close_dt = current_time or datetime.datetime.now(datetime.timezone.utc)
+            if close_dt.tzinfo is None:
+                close_dt = close_dt.replace(tzinfo=datetime.timezone.utc)
+            else:
+                close_dt = close_dt.astimezone(datetime.timezone.utc)
+            timestamp = close_dt.isoformat()
 
             # Sign closing receipt in Provenance Ledger
             ledger_id = self.ledger.record(
@@ -1530,7 +1618,13 @@ class PaperTradingEngine:
                 if (side == "BUY" and curr_px >= float(tp)) or (side == "SELL" and curr_px <= float(tp)):
                     hit_reason = f"TAKE_PROFIT_TRIGGERED (${float(tp):,.2f})"
             if hit_reason:
-                c_ok, c_msg, _ = self.close_position(pid, exit_price=curr_px, reason=hit_reason, _from_lifecycle=True)
+                c_ok, c_msg, _ = self.close_position(
+                    pid,
+                    exit_price=curr_px,
+                    reason=hit_reason,
+                    _from_lifecycle=True,
+                    current_time=current_time,
+                )
                 if c_ok:
                     events.append({
                         "event": "BRACKET_EXIT",
@@ -1897,65 +1991,75 @@ class PaperTradingEngine:
 
             eff_lifecycle = self.real_brokerage_mode if run_lifecycle is None else bool(run_lifecycle)
             new_events: List[Dict[str, Any]] = []
-            if eff_lifecycle:
-                if open_orders or positions:
-                    new_events.extend(self._process_working_orders_and_brackets(sane_quotes, current_time=current_time))
-                cur_day = current_time.date() if isinstance(current_time, datetime.datetime) else None
-                new_events.extend(
-                    self._reconcile_real_world_lifecycle(
-                        sane_quotes,
-                        allow_network_corp_actions=allow_network,
-                        current_date=cur_day,
+            prev_tls_allow = getattr(_MTM_ALLOW_NETWORK_TLS, "allow_network", None)
+            _MTM_ALLOW_NETWORK_TLS.allow_network = allow_network
+            try:
+                if eff_lifecycle:
+                    if open_orders or positions:
+                        new_events.extend(
+                            self._process_working_orders_and_brackets(
+                                sane_quotes,
+                                current_time=current_time,
+                            )
+                        )
+                    cur_day = current_time.date() if isinstance(current_time, datetime.datetime) else None
+                    new_events.extend(
+                        self._reconcile_real_world_lifecycle(
+                            sane_quotes,
+                            allow_network_corp_actions=allow_network,
+                            current_date=cur_day,
+                        )
                     )
-                )
-                data = self.load_portfolio()
-                positions = data.get("positions", [])
+                    data = self.load_portfolio()
+                    positions = data.get("positions", [])
 
-            total_unrealized = 0.0
-            total_open_value = 0.0
+                total_unrealized = 0.0
+                total_open_value = 0.0
 
-            for pos in positions:
-                qty = pos["quantity"]
-                entry_px = pos["entry_price"]
-                mult = pos["multiplier"]
-                cost_basis = pos["cost_basis"]
-                side = pos["side"]
-                asset_class = pos["asset_class"]
+                for pos in positions:
+                    qty = pos["quantity"]
+                    entry_px = pos["entry_price"]
+                    mult = pos["multiplier"]
+                    cost_basis = pos["cost_basis"]
+                    side = pos["side"]
+                    asset_class = pos["asset_class"]
 
-                curr_px = round(self._resolve_position_live_price(pos, sane_quotes), 2)
-                pos["current_price"] = curr_px
+                    curr_px = round(self._resolve_position_live_price(pos, sane_quotes), 2)
+                    pos["current_price"] = curr_px
 
-                # Value & Unrealized PnL calculation
-                if asset_class == "Futures":
-                    if side == "BUY":
-                        unrealized = (curr_px - entry_px) * qty * mult
+                    # Value & Unrealized PnL calculation
+                    if asset_class == "Futures":
+                        if side == "BUY":
+                            unrealized = (curr_px - entry_px) * qty * mult
+                        else:
+                            unrealized = (entry_px - curr_px) * qty * mult
+                        mkt_val = pos.get("margin_committed", 0.0) + unrealized
+                    elif asset_class == "Options":
+                        mkt_val = curr_px * qty * mult
+                        if side == "BUY":
+                            unrealized = mkt_val - cost_basis
+                        else:
+                            unrealized = cost_basis - mkt_val
                     else:
-                        unrealized = (entry_px - curr_px) * qty * mult
-                    mkt_val = pos.get("margin_committed", 0.0) + unrealized
-                elif asset_class == "Options":
-                    mkt_val = curr_px * qty * mult
-                    if side == "BUY":
-                        unrealized = mkt_val - cost_basis
-                    else:
-                        unrealized = cost_basis - mkt_val
-                else:
-                    # Equities / Crypto / Bonds
-                    mkt_val = curr_px * qty * mult
-                    if side == "BUY":
-                        unrealized = mkt_val - cost_basis
-                    else:
-                        unrealized = cost_basis - mkt_val
+                        # Equities / Crypto / Bonds
+                        mkt_val = curr_px * qty * mult
+                        if side == "BUY":
+                            unrealized = mkt_val - cost_basis
+                        else:
+                            unrealized = cost_basis - mkt_val
 
-                unrealized = round(unrealized, 2)
-                mkt_val = round(max(0.0, mkt_val), 2)
-                pnl_pct = round((unrealized / cost_basis) * 100.0, 2) if cost_basis > 0 else 0.0
+                    unrealized = round(unrealized, 2)
+                    mkt_val = round(max(0.0, mkt_val), 2)
+                    pnl_pct = round((unrealized / cost_basis) * 100.0, 2) if cost_basis > 0 else 0.0
 
-                pos["market_value"] = mkt_val
-                pos["unrealized_pnl"] = unrealized
-                pos["unrealized_pnl_pct"] = pnl_pct
+                    pos["market_value"] = mkt_val
+                    pos["unrealized_pnl"] = unrealized
+                    pos["unrealized_pnl_pct"] = pnl_pct
 
-                total_unrealized += unrealized
-                total_open_value += mkt_val
+                    total_unrealized += unrealized
+                    total_open_value += mkt_val
+            finally:
+                _MTM_ALLOW_NETWORK_TLS.allow_network = prev_tls_allow
 
             data["positions"] = positions
             if new_events:
@@ -2186,9 +2290,11 @@ class PaperTradingEngine:
         initial_cash: Optional[float] = None,
         currency: Optional[str] = None
     ) -> Dict[str, Any]:
-        """Reset paper portfolio back to initial cash balance and currency."""
+        """Explicitly reset paper portfolio back to initial cash balance and currency (with backup)."""
         with self._portfolio_lock():
-            os.makedirs(os.path.dirname(os.path.abspath(self.portfolio_file)), exist_ok=True)
+            abs_pf = os.path.normpath(os.path.abspath(self.portfolio_file))
+            os.makedirs(os.path.dirname(abs_pf), exist_ok=True)
+            self._backup_portfolio_snapshot(abs_pf, tag="pre_reset")
             init_c = float(initial_cash) if initial_cash is not None else self.initial_capital
             curr = (currency or self.currency).strip().upper()
             sym = get_currency_symbol(curr)

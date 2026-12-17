@@ -480,10 +480,7 @@ def estimate_rolling_beta(
     """
     sym = normalize_root_symbol(symbol)
     if beta_overrides and sym in beta_overrides and beta_overrides[sym] is not None:
-        beta_val = float(beta_overrides[sym])
-        with _BETA_CACHE_LOCK:
-            _ROLLING_BETA_CACHE[sym] = beta_val
-        return beta_val
+        return float(beta_overrides[sym])
 
     if asset_returns is not None and benchmark_returns is not None:
         n = min(len(asset_returns), len(benchmark_returns))

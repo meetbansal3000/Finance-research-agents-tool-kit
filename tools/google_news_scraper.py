@@ -24,6 +24,7 @@ import os
 import re
 import threading
 import time
+import uuid
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote_plus, urljoin
 
@@ -569,24 +570,49 @@ class GoogleNewsScraper:
 
 def _load_news_cache(cache_path: str = DEFAULT_NEWS_CACHE_PATH) -> Dict[str, Any]:
     if os.path.isfile(cache_path):
-        try:
-            with open(cache_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, dict):
-                    return data
-        except Exception:
-            pass
+        for attempt in range(4):
+            try:
+                with open(cache_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    if isinstance(data, dict):
+                        return data
+                break
+            except (PermissionError, OSError):
+                if attempt < 3:
+                    time.sleep(0.02 * (attempt + 1))
+            except Exception:
+                break
     return {"updated_ts": 0.0, "articles": [], "ticker_signals": {}}
 
 
 def _save_news_cache(payload: Dict[str, Any], cache_path: str = DEFAULT_NEWS_CACHE_PATH) -> None:
-    parent = os.path.dirname(cache_path)
+    target_path = os.path.normpath(os.path.abspath(str(cache_path)))
+    parent = os.path.dirname(target_path)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    tmp_path = f"{cache_path}.tmp.{os.getpid()}.{threading.get_ident()}"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2, default=str)
-    os.replace(tmp_path, cache_path)
+    tmp_path = f"{target_path}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, default=str)
+            f.flush()
+            os.fsync(f.fileno())
+        last_err: Optional[Exception] = None
+        for attempt in range(8):
+            try:
+                os.replace(tmp_path, target_path)
+                return
+            except (PermissionError, OSError) as exc:
+                last_err = exc
+                if attempt < 7:
+                    time.sleep(min(0.12, 0.02 * (attempt + 1)))
+        if last_err is not None:
+            raise last_err
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 def aggregate_ticker_news_signals(articles: List[Article]) -> Dict[str, Dict[str, Any]]:

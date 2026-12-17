@@ -801,4 +801,220 @@ def test_per_ticker_risk_adjusted_limits():
     assert lim_low["equity_limit_pct"] <= 0.22
 
 
+def test_atomic_state_save_retries_windows_permission_error_and_cleans_tmp(tmp_path, monkeypatch):
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    import tools.auto_portfolio_manager as apm
+
+    state_path = tmp_path / "auto_pilot_state.json"
+    apm.save_auto_pilot_state({"high_water_marks": {"uuid-1": 12.5}}, str(state_path))
+
+    # 1. Transient PermissionError on os.replace (e.g., Windows WinError 5 reader/AV lock) recovers cleanly
+    real_replace = os.replace
+    attempts = {"n": 0}
+
+    def _flaky_replace(src, dst):
+        attempts["n"] += 1
+        if attempts["n"] <= 3:
+            raise PermissionError(5, "Access is denied", src, None, dst)
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(apm.os, "replace", _flaky_replace)
+    monkeypatch.setattr(apm.time, "sleep", lambda _s: None)
+
+    apm.save_auto_pilot_state({"high_water_marks": {"uuid-1": 15.0}}, str(state_path))
+    assert attempts["n"] == 4
+    assert apm.load_auto_pilot_state(str(state_path))["high_water_marks"] == {"uuid-1": 15.0}
+    assert list(tmp_path.glob("*.tmp.*")) == []
+
+    # 2. Persistent PermissionError raises after retries AND cleans up temporary file
+    def _always_fail_replace(src, dst):
+        raise PermissionError(5, "Access is denied", src, None, dst)
+
+    monkeypatch.setattr(apm.os, "replace", _always_fail_replace)
+    with pytest.raises(PermissionError):
+        apm.save_auto_pilot_state({"high_water_marks": {"uuid-1": 18.0}}, str(state_path))
+    assert list(tmp_path.glob("*.tmp.*")) == []
+    monkeypatch.setattr(apm.os, "replace", real_replace)
+
+    # 3. Transient PermissionError during load_auto_pilot_state retries instead of wiping state
+    real_open = open
+    read_attempts = {"n": 0}
+
+    def _flaky_open(file, mode="r", *args, **kwargs):
+        if os.path.abspath(str(file)) == os.path.abspath(str(state_path)) and "r" in mode:
+            read_attempts["n"] += 1
+            if read_attempts["n"] <= 2:
+                raise PermissionError(5, "Access is denied", str(file))
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", _flaky_open)
+    loaded = apm.load_auto_pilot_state(str(state_path))
+    assert read_attempts["n"] == 3
+    assert loaded["high_water_marks"] == {"uuid-1": 15.0}
+    monkeypatch.undo()
+
+    # 4. Concurrent writers + readers stay consistent with zero temp leftovers
+    def _worker(idx: int):
+        apm.save_auto_pilot_state({"high_water_marks": {"uuid-1": float(idx)}, "tick": idx}, str(state_path))
+        return apm.load_auto_pilot_state(str(state_path))["high_water_marks"].get("uuid-1")
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        vals = list(pool.map(_worker, range(24)))
+
+    assert len(vals) == 24
+    assert all(v is not None for v in vals)
+    assert list(tmp_path.glob("*.tmp.*")) == []
+
+
+def test_fast_tick_skips_unchanged_state_writes_and_ui_readonly_preserves_state(tmp_path, monkeypatch):
+    import os
+    from zoneinfo import ZoneInfo
+    import tools.auto_portfolio_manager as apm
+    from tools.desk_data_loader import _safe_read_json
+
+    pf_path = tmp_path / "pf.json"
+    cfg_path = tmp_path / "cfg.json"
+    state_path = tmp_path / "auto_pilot_state.json"
+    log_path = tmp_path / "log.jsonl"
+
+    pe = PaperTradingEngine(portfolio_file=str(pf_path), initial_capital=100_000.0, enforce_journal_gate=False)
+    ok, _, pos = pe.execute_trade("NVDA", "Equities", "BUY", quantity=10.0, price=100.0, queue_if_closed=False)
+    assert ok is True
+
+    mgr = AutoPortfolioManager(
+        engine=pe,
+        config_path=str(cfg_path),
+        state_path=str(state_path),
+        log_path=str(log_path),
+    )
+    mgr.update_config(AutoPilotConfig(enabled=True, allow_after_hours_paper=True, auto_deploy_cash=False))
+
+    save_calls = []
+    real_save = apm.save_auto_pilot_state
+
+    def _counting_save(state, path=apm.DEFAULT_STATE_PATH):
+        save_calls.append(path)
+        return real_save(state, path)
+
+    monkeypatch.setattr(apm, "save_auto_pilot_state", _counting_save)
+    now_et = datetime.datetime(2026, 12, 16, 10, 0, tzinfo=ZoneInfo("America/New_York"))
+
+    # First fast tick materializes normalized state; second identical idle tick must NOT rewrite disk
+    mgr.run_fast_tick(execute_trades=True, force_after_hours=True, quotes_override={"NVDA": 100.0}, now_et_override=now_et)
+    assert len(save_calls) == 1
+    mgr.run_fast_tick(execute_trades=True, force_after_hours=True, quotes_override={"NVDA": 100.0}, now_et_override=now_et)
+    assert len(save_calls) == 1
+
+    # Rising price updates HWM -> persists immediately
+    mgr.run_fast_tick(execute_trades=True, force_after_hours=True, quotes_override={"NVDA": 105.0}, now_et_override=now_et)
+    assert len(save_calls) == 2
+
+    # UI read-only mode (persist_state=False) must NOT write state_path
+    bull_df = _make_ohlcv(70, start=100.0, drift=0.008, vol=0.009, seed=101)
+    mgr.analyze_invested_charts(
+        portfolio_state=pe.load_portfolio(),
+        ohlcv_map={"NVDA": bull_df},
+        persist_state=False,
+    )
+    mgr.scan_opportunities(
+        long_candidates=["NVDA"],
+        short_candidates=[],
+        ohlcv_daily_map={"NVDA": bull_df},
+        persist_state=False,
+    )
+    assert len(save_calls) == 2
+
+    # When persist_state=True after OHLCV fetch, concurrent daemon updates must not be clobbered
+    def _concurrent_fetch(*_args, **_kwargs):
+        cur = apm.load_auto_pilot_state(str(state_path))
+        cur["symbol_exit_timestamps"] = {"MSFT": "2026-12-16T10:01:00-05:00"}
+        real_save(cur, str(state_path))
+        return {"NVDA": bull_df}
+
+    monkeypatch.setattr(apm, "batch_fetch_ohlcv", _concurrent_fetch)
+    mgr.analyze_invested_charts(portfolio_state=pe.load_portfolio(), persist_state=True)
+    final_state = apm.load_auto_pilot_state(str(state_path))
+    assert final_state["symbol_exit_timestamps"] == {"MSFT": "2026-12-16T10:01:00-05:00"}
+    assert final_state["high_water_marks"][pos["trade_uuid"]] >= 4.9
+
+    # desk_data_loader._safe_read_json also recovers from transient Windows PermissionError
+    real_open = open
+    attempts = {"n": 0}
+
+    def _flaky_read_open(file, mode="r", *args, **kwargs):
+        if os.path.abspath(str(file)) == os.path.abspath(str(state_path)) and "r" in mode:
+            attempts["n"] += 1
+            if attempts["n"] <= 2:
+                raise PermissionError(5, "Access is denied", str(file))
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", _flaky_read_open)
+    monkeypatch.setattr("tools.desk_data_loader.time.sleep", lambda _s: None)
+    loaded = _safe_read_json(state_path)
+    assert attempts["n"] == 3
+    assert isinstance(loaded, dict)
+    assert loaded["symbol_exit_timestamps"] == {"MSFT": "2026-12-16T10:01:00-05:00"}
+
+    # Tail-read helpers handle large logs cleanly without reading full file unnecessarily
+    import json as _json
+    large_log = tmp_path / "large_auto_pilot.jsonl"
+    padding_line = _json.dumps({"tick": -1, "pad": "x" * 2048}) + "\n"
+    with open(large_log, "w", encoding="utf-8") as fh:
+        for _ in range(300):  # ~620KB > 512KB tail window
+            fh.write(padding_line)
+        for idx in range(5):
+            fh.write(_json.dumps({"tick": idx}) + "\n")
+    recent = apm.read_recent_auto_logs(limit=3, log_path=str(large_log))
+    assert [r["tick"] for r in recent] == [4, 3, 2]
+
+
+def test_open_market_now_et_override_passes_session_clock_to_day_trader_skill(tmp_path):
+    from zoneinfo import ZoneInfo
+    from tools.desk_config import DeskV2Config
+
+    pf_path = tmp_path / "pf.json"
+    pe = PaperTradingEngine(portfolio_file=str(pf_path), initial_capital=500_000.0, enforce_journal_gate=False)
+    mgr = AutoPortfolioManager(
+        engine=pe,
+        config_path=str(tmp_path / "cfg.json"),
+        state_path=str(tmp_path / "state.json"),
+        log_path=str(tmp_path / "log.jsonl"),
+        desk_v2_config=DeskV2Config(enable_macro_regime_gate=False),
+        blocked_trades_log_path=str(tmp_path / "blocked.jsonl"),
+        shadow_trades_log_path=str(tmp_path / "shadow.jsonl"),
+    )
+    mgr.update_config(AutoPilotConfig(
+        enabled=True,
+        allow_after_hours_paper=False,
+        auto_deploy_cash=True,
+        enforce_day_trader_skill=True,
+        enable_ai_committee_gate=False,
+        enable_news_due_diligence=False,
+        enable_news_discovery=False,
+        enable_dynamic_watchlist=False,
+        cash_reserve_usd=50_000.0,
+        min_deploy_buffer_usd=10_000.0,
+    ))
+
+    bull_df = _make_ohlcv(90, start=100.0, drift=0.004, vol=0.007, seed=101)
+    open_et = datetime.datetime(2026, 12, 17, 10, 15, tzinfo=ZoneInfo("America/New_York"))
+    res = mgr.run_cycle(
+        execute_trades=True,
+        force_after_hours=False,
+        quotes_override={"NVDA": float(bull_df["Close"].iloc[-1])},
+        intraday_ohlcv_override={"NVDA": bull_df},
+        daily_ohlcv_override={"NVDA": bull_df},
+        now_et_override=open_et,
+    )
+    assert res["market_open"] is True
+    assert res["execution_enabled"] is True
+    opens = [a for a in res["actions_taken"] if a.get("ok") and str(a.get("action", "")).startswith("OPEN_")]
+    assert len(opens) >= 1, res["actions_taken"]
+
+
+
+
+
+
 

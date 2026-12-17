@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
@@ -73,12 +74,20 @@ def _safe_read_json(path: Path) -> Optional[Any]:
         return None
     if not os.path.isfile(norm_p):
         return None
-    try:
-        with open(norm_p, "r", encoding="utf-8") as fh:
-            return json.load(fh)
-    except Exception as exc:
-        logger.warning("Failed to parse JSON at %s: %s", norm_p, exc)
-        return None
+    for attempt in range(4):
+        try:
+            with open(norm_p, "r", encoding="utf-8") as fh:
+                return json.load(fh)
+        except (PermissionError, OSError) as exc:
+            if attempt < 3:
+                time.sleep(0.02 * (attempt + 1))
+                continue
+            logger.warning("Failed to parse JSON at %s: %s", norm_p, exc)
+            return None
+        except Exception as exc:
+            logger.warning("Failed to parse JSON at %s: %s", norm_p, exc)
+            return None
+    return None
 
 
 def _safe_read_jsonl(path: Path, limit: int = 100) -> List[Dict[str, Any]]:
@@ -92,20 +101,37 @@ def _safe_read_jsonl(path: Path, limit: int = 100) -> List[Dict[str, Any]]:
     if not os.path.isfile(norm_p):
         return []
     records: List[Dict[str, Any]] = []
-    try:
-        with open(norm_p, "r", encoding="utf-8", errors="ignore") as fh:
-            lines = [ln.strip() for ln in fh.read().splitlines() if ln.strip()]
-        for ln in lines[-int(limit):]:
-            try:
-                parsed = json.loads(ln)
-                if isinstance(parsed, dict):
-                    records.append(parsed)
-            except Exception:
+    max_bytes = max(512 * 1024, int(limit) * 8192)
+    for attempt in range(4):
+        try:
+            with open(norm_p, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                start = max(0, size - max_bytes)
+                fh.seek(start)
+                raw = fh.read().decode("utf-8", errors="ignore")
+            if start > 0:
+                nl = raw.find("\n")
+                raw = raw[nl + 1:] if nl >= 0 else ""
+            lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+            for ln in lines[-int(limit):]:
+                try:
+                    parsed = json.loads(ln)
+                    if isinstance(parsed, dict):
+                        records.append(parsed)
+                except Exception:
+                    continue
+            records.reverse()
+            return records
+        except (PermissionError, OSError) as exc:
+            if attempt < 3:
+                time.sleep(0.02 * (attempt + 1))
                 continue
-        records.reverse()
-    except Exception as exc:
-        logger.warning("Failed to read JSONL at %s: %s", norm_p, exc)
-        return []
+            logger.warning("Failed to read JSONL at %s: %s", norm_p, exc)
+            return []
+        except Exception as exc:
+            logger.warning("Failed to read JSONL at %s: %s", norm_p, exc)
+            return []
     return records
 
 

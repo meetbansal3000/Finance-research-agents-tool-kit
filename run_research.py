@@ -63,6 +63,8 @@ def run_pipeline(
     enable_nvidia: bool = False,
     enable_rag: bool = True,
     enable_ai: Optional[bool] = None,
+    enable_reach_youtube: bool = False,
+    agent_reach_client: Optional[Any] = None,
     progress_callback: Optional[Any] = None,
     **kwargs
 ) -> Dict[str, Any]:
@@ -136,6 +138,17 @@ def run_pipeline(
     use_ai = enable_nvidia if enable_ai is None else bool(enable_ai)
     _notify(f"[Stage 1/4] 👨‍💼 Analyst Agent: Executing Workflow {workflow_number} (AI={use_ai}, RAG={enable_rag})...")
     analyst_ledger = ProvenanceLedger(run_id=f"{ticker}_analyst_{date_str}")
+    youtube_digest: Dict[str, Any] = {}
+    if enable_reach_youtube:
+        try:
+            from tools.agent_reach_client import AgentReachClient
+
+            rc = agent_reach_client or AgentReachClient()
+            if rc.is_available():
+                youtube_digest = rc.fetch_youtube_research_digest(ticker, max_videos=2, ledger=analyst_ledger)
+                _notify(f"  ✓ Agent Reach YouTube leads: {youtube_digest.get('video_count', 0)} video(s) (sentiment={youtube_digest.get('sentiment', 0.0):+.2f})")
+        except Exception:
+            youtube_digest = {}
     analyst = AnalystAgent(ledger=analyst_ledger)
     analyst_res = analyst.run_workflow(
         ticker=ticker,
@@ -258,7 +271,8 @@ def run_pipeline(
         correction_performed=correction_performed,
         analyst_markdown=analyst_res["markdown_report"],
         skeptic_res=skeptic_res,
-        sk_audit=sk_audit
+        sk_audit=sk_audit,
+        youtube_digest=youtube_digest,
     )
 
     with open(final_report_path, "w", encoding="utf-8") as f:
@@ -289,6 +303,7 @@ def run_pipeline(
         "rag_sources": analyst_res.get("rag_sources", []),
         "ai_model": analyst_res.get("ai_model", "deterministic-template"),
         "ai_generated": analyst_res.get("ai_generated", False),
+        "youtube_videos_found": int(youtube_digest.get("video_count", 0) or 0),
     }
 
 def _build_final_synthesized_report(
@@ -299,7 +314,8 @@ def _build_final_synthesized_report(
     correction_performed: bool,
     analyst_markdown: str,
     skeptic_res: Dict[str, Any],
-    sk_audit: Dict[str, Any]
+    sk_audit: Dict[str, Any],
+    youtube_digest: Optional[Dict[str, Any]] = None,
 ) -> str:
     """
     Construct the final unified report containing:
@@ -378,7 +394,23 @@ def _build_final_synthesized_report(
 > **Skeptic Verifier Status:** **{sk_audit['summary']['status']}** ({sk_audit['summary']['total_confirmed']} Confirmed Claims)
 
 {skeptic_res['markdown_report']}
+"""
+    if youtube_digest and youtube_digest.get("videos"):
+        yt_lines = [
+            "\n---\n",
+            "## 🎥 IV. Qualitative Video & Transcript Leads (Agent Reach — Non-Statutory)\n",
+            f"> **Sentiment:** `{youtube_digest.get('sentiment', 0.0):+.2f}` | **Catalysts:** {', '.join(youtube_digest.get('catalysts') or ['None'])}\n",
+            "> *Note: Qualitative interview/commentary leads only; all statutory financial figures remain anchored to SEC filings.*\n",
+        ]
+        for v in youtube_digest["videos"]:
+            excerpt = str(v.get("excerpt") or "").replace("\n", " ").strip()[:240]
+            yt_lines.append(
+                f"- **{v.get('title', 'Video')}** ({v.get('author', 'YouTube')}, `{v.get('transcript_source', 'snippet')}`): "
+                f"{v.get('url', '')}\n  - *Excerpt:* {excerpt}...\n"
+            )
+        final_md += "".join(yt_lines)
 
+    final_md += """
 ---
 *Autonomous research pipeline completed. All assertions and stress models anchored in Provenance Ledger records.*
 """
@@ -392,6 +424,7 @@ def main():
     parser.add_argument("--output-dir", type=str, default=None, help="Custom output directory")
     parser.add_argument("--enable-nvidia", action="store_true", help="Enable NVIDIA NIM AI synthesis & adversarial stress-testing")
     parser.add_argument("--no-rag", action="store_true", help="Disable ChromaDB RAG excerpt retrieval")
+    parser.add_argument("--youtube", action="store_true", help="Enrich final dossier with non-statutory Agent Reach YouTube research leads")
     parser.add_argument("--strict", action="store_true", help="Enforce strict provenance audit hard-stop")
 
     args = parser.parse_args()
@@ -412,6 +445,7 @@ def main():
         strict_audit=args.strict,
         enable_nvidia=args.enable_nvidia,
         enable_rag=not args.no_rag,
+        enable_reach_youtube=args.youtube,
     )
 
 if __name__ == "__main__":

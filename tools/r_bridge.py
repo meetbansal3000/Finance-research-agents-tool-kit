@@ -52,7 +52,8 @@ class RStudioBridge:
                 [self.rscript_path, "--version"],
                 capture_output=True,
                 text=True,
-                timeout=5
+                timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
             )
             return res.returncode == 0
         except Exception:
@@ -72,7 +73,8 @@ class RStudioBridge:
                 errors="replace",
                 timeout=timeout,
                 cwd=PROJECT_DIR,
-                env=env
+                env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
             )
             return {
                 "success": (res.returncode == 0),

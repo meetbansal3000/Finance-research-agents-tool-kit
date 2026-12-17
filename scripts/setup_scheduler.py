@@ -102,7 +102,12 @@ def main():
 
         if args.install:
             print("\nExecuting registration via PowerShell...")
-            res = subprocess.run(["powershell.exe", "-ExecutionPolicy", "Bypass", "-File", ps1_file], capture_output=True, text=True)
+            res = subprocess.run(
+                ["powershell.exe", "-ExecutionPolicy", "Bypass", "-File", ps1_file],
+                capture_output=True,
+                text=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
+            )
             print(res.stdout)
             if res.returncode != 0:
                 print(f"Warning: {res.stderr}")

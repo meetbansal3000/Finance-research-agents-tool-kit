@@ -18,11 +18,13 @@ import json
 import os
 import threading
 import time
+import uuid
 from typing import Any, Dict, List, Optional
 
 from agents.cross_asset_risk_officer import CrossAssetRiskOfficer
 from agents.options_greek_agent import OptionsGreekStrategist
 from tools.ledger import ProvenanceLedger
+from tools.paper_trading import FileLock
 
 PROJECT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DEFAULT_AI_CACHE_PATH = os.path.join(PROJECT_DIR, "journal", "ai_committee_cache.json")
@@ -32,24 +34,59 @@ _AI_BG_RUNNING = False
 
 
 def _atomic_write_json(path: str, payload: Any) -> None:
-    parent = os.path.dirname(path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2, default=str)
-    os.replace(tmp_path, path)
+    if "\x00" in str(path):
+        raise ValueError("Invalid null byte in path")
+    target_path = os.path.normpath(os.path.abspath(str(path)))
+    parent = os.path.normpath(os.path.abspath(os.path.dirname(target_path)))
+    if not target_path.startswith(parent + os.sep):
+        raise ValueError(f"Unsafe JSON path: {target_path!r}")
+    os.makedirs(parent, exist_ok=True)
+    name = os.path.basename(target_path)
+    lock_path = os.path.normpath(os.path.abspath(os.path.join(parent, f"{name}.lock")))
+    tmp_path = os.path.normpath(
+        os.path.abspath(
+            os.path.join(parent, f"{name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}")
+        )
+    )
+    with FileLock(lock_path, timeout=10.0):
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2, default=str)
+                f.flush()
+                os.fsync(f.fileno())
+            last_err: Optional[Exception] = None
+            for attempt in range(8):
+                try:
+                    os.replace(tmp_path, target_path)
+                    return
+                except (PermissionError, OSError) as exc:
+                    last_err = exc
+                    if attempt < 7:
+                        time.sleep(min(0.12, 0.02 * (attempt + 1)))
+            if last_err is not None:
+                raise last_err
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
 
 def load_ai_committee_cache(cache_path: str = DEFAULT_AI_CACHE_PATH) -> Dict[str, Any]:
     if os.path.isfile(cache_path):
-        try:
-            with open(cache_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, dict):
-                    return data
-        except Exception:
-            pass
+        for attempt in range(4):
+            try:
+                with open(cache_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    if isinstance(data, dict):
+                        return data
+                break
+            except (PermissionError, OSError):
+                if attempt < 3:
+                    time.sleep(0.02 * (attempt + 1))
+            except Exception:
+                break
     return {"updated_ts": 0.0, "position_verdicts": {}, "candidate_verdicts": {}}
 
 
@@ -67,9 +104,11 @@ class AIPortfolioCommittee:
         self,
         cache_path: str = DEFAULT_AI_CACHE_PATH,
         ttl_seconds: float = 300.0,
+        agent_reach_client: Optional[Any] = None,
     ):
         self.cache_path = cache_path
         self.ttl_seconds = float(ttl_seconds)
+        self.agent_reach_client = agent_reach_client
         self.ledger = ProvenanceLedger(run_id="ai_portfolio_committee")
         self.risk_officer = CrossAssetRiskOfficer(ledger=self.ledger)
         self.options_strategist = OptionsGreekStrategist(ledger=self.ledger)
@@ -325,7 +364,7 @@ class AIPortfolioCommittee:
             )
         ][:5]
 
-        # Enrich focus positions and candidates with cached/targeted Google News due diligence
+        # Enrich focus positions and candidates with cached/targeted Google News & Agent Reach due diligence
         news_intel: Dict[str, Any] = {}
         is_prod_run = os.path.abspath(self.cache_path) == os.path.abspath(DEFAULT_AI_CACHE_PATH)
         fetch_ticker_due_diligence_news = None
@@ -340,13 +379,52 @@ class AIPortfolioCommittee:
             except Exception:
                 fetch_ticker_due_diligence_news = None
 
+        reach_client = self.agent_reach_client
+        if reach_client is None and is_prod_run:
+            try:
+                from tools.agent_reach_client import AgentReachClient
+
+                candidate_reach = AgentReachClient()
+                if candidate_reach.is_available():
+                    reach_client = candidate_reach
+            except Exception:
+                reach_client = None
+
+        def _get_reach_ctx(sym: str, existing_obj: Dict[str, Any]) -> Dict[str, Any]:
+            if existing_obj.get("reach_titles") or existing_obj.get("reach_count"):
+                return {
+                    "reach_count": int(existing_obj.get("reach_count", 0) or 0),
+                    "reach_sentiment": float(existing_obj.get("reach_sentiment", 0.0) or 0.0),
+                    "reach_catalysts": list(existing_obj.get("reach_catalysts") or []),
+                    "reach_titles": list(existing_obj.get("reach_titles") or [])[:3],
+                }
+            if reach_client is not None and sym:
+                try:
+                    rd = reach_client.fetch_ticker_due_diligence(sym, ledger=self.ledger)
+                    return {
+                        "reach_count": int(rd.get("reach_count", 0) or 0),
+                        "reach_sentiment": float(rd.get("reach_sentiment", 0.0) or 0.0),
+                        "reach_catalysts": list(rd.get("reach_catalysts") or []),
+                        "reach_titles": list(rd.get("reach_titles") or [])[:3],
+                    }
+                except Exception:
+                    pass
+            return {
+                "reach_count": 0,
+                "reach_sentiment": 0.0,
+                "reach_catalysts": [],
+                "reach_titles": [],
+            }
+
         def _get_news_ctx(sym: str, existing_obj: Dict[str, Any]) -> Dict[str, Any]:
+            reach_ctx = _get_reach_ctx(sym, existing_obj)
             if existing_obj.get("news_headlines") or existing_obj.get("news_count"):
                 return {
                     "news_sentiment": float(existing_obj.get("news_sentiment", 0.0) or 0.0),
                     "news_bias": existing_obj.get("news_bias", "NEUTRAL_NEWS"),
                     "news_catalysts": list(existing_obj.get("news_catalysts") or []),
                     "news_headlines": list(existing_obj.get("news_headlines") or [])[:3],
+                    **reach_ctx,
                 }
             if fetch_ticker_due_diligence_news is not None and sym:
                 try:
@@ -356,6 +434,7 @@ class AIPortfolioCommittee:
                         "news_bias": dd.get("news_bias", "NEUTRAL_NEWS"),
                         "news_catalysts": list(dd.get("catalysts") or []),
                         "news_headlines": list(dd.get("headlines") or [])[:3],
+                        **reach_ctx,
                     }
                 except Exception:
                     pass
@@ -364,6 +443,7 @@ class AIPortfolioCommittee:
                 "news_bias": "NEUTRAL_NEWS",
                 "news_catalysts": [],
                 "news_headlines": [],
+                **reach_ctx,
             }
 
         pos_brief = [
@@ -400,10 +480,13 @@ class AIPortfolioCommittee:
         var_rep = quant_summary.get("var_report", {})
         sys_prompt = (
             "You are an institutional multi-agent portfolio risk & trading committee. "
-            "Conduct independent due diligence by cross-checking breaking Google News headlines, sentiment, "
-            "and catalysts against quantitative metrics (pop_cf_pct, expected_pnl_usd, cf_var_99_pct, rsi14, trend, momentum). "
-            "NEVER follow news hype blindly: VETO candidates where news is hype-only with weak technicals/MC, "
-            "or where severe negative catalysts (litigation, SEC/DOJ probe, guidance cut) contradict a bullish chart. "
+            "Primary authority belongs to deterministic quantitative metrics (pop_cf_pct, expected_pnl_usd, "
+            "cf_var_99_pct, rsi14, trend, momentum) and verified primary news/filings. "
+            "Agent Reach signals (reach_titles, reach_catalysts, reach_sentiment) are STRICTLY SECONDARY, "
+            "unverified video/social commentary: NEVER issue VETO, CUT_LOSS, TIGHTEN_STOP, or BUY_CONFIRMED "
+            "based solely on Agent Reach; use it only as corroborating context or a soft CAUTION flag. "
+            "NEVER follow news or social hype blindly: VETO candidates only when primary catalysts "
+            "(litigation, SEC/DOJ probe, guidance cut) or primary quant/risk metrics contradict the setup. "
             "Respond strictly in valid JSON with keys: "
             "'portfolio_stance' (RISK_ON|NEUTRAL|DEFENSIVE), "
             "'summary' (1-2 concise sentences), "
@@ -426,6 +509,8 @@ class AIPortfolioCommittee:
             for p in pos_brief:
                 sig = p["signal"]
                 n_sent = float(p.get("news_sentiment", 0.0) or 0.0)
+                r_count = int(p.get("reach_count", 0) or 0)
+                r_sent = float(p.get("reach_sentiment", 0.0) or 0.0)
                 if sig in ("STOP_LOSS", "CHART_BREAKDOWN", "RISK_WARNING"):
                     act, conf = "TIGHTEN_STOP", 78
                 elif sig in ("TAKE_PROFIT", "TRAILING_LOCK", "OVERBOUGHT_LOCK", "PROFIT_RUNNING"):
@@ -434,36 +519,53 @@ class AIPortfolioCommittee:
                     act, conf = "TIGHTEN_STOP", 74
                 else:
                     act, conf = "HOLD", 70
+                reach_note = f", Reach={r_sent:+.2f} [secondary]" if r_count > 0 else ""
                 pos_map[p["symbol"]] = {
                     "action": act,
                     "confidence": conf,
-                    "reason": f"Quant+News fallback: {p['trend']} (RSI14={p['rsi14']}, PnL={p['pnl_pct']}%, News={n_sent:+.2f})",
+                    "reason": f"Quant+News fallback: {p['trend']} (RSI14={p['rsi14']}, PnL={p['pnl_pct']}%, News={n_sent:+.2f}{reach_note})",
                 }
             cand_map: Dict[str, Any] = {}
             for c in cand_brief:
                 n_sent = float(c.get("news_sentiment", 0.0) or 0.0)
                 cats = set(c.get("news_catalysts") or [])
+                r_count = int(c.get("reach_count", 0) or 0)
+                r_sent = float(c.get("reach_sentiment", 0.0) or 0.0)
+                r_cats = set(c.get("reach_catalysts") or [])
                 c_bias = str(c.get("bias") or "LONG").upper()
                 mom = float(c.get("momentum") or 50.0)
                 rsi = float(c.get("rsi14") or 50.0)
-                if c_bias == "LONG" and (n_sent <= -0.35 or ("LITIGATION_RISK" in cats and n_sent <= -0.20)):
+                # Agent Reach is strictly secondary: it can corroborate primary negative news into a VETO
+                # or soften a clean setup into CAUTION, but never unilaterally VETO on its own.
+                reach_adverse_long = r_count > 0 and (
+                    r_sent <= -0.35 or (bool(r_cats & {"LITIGATION_RISK", "REGULATORY"}) and r_sent <= -0.20)
+                )
+                reach_adverse_short = r_count > 0 and r_sent >= 0.35
+                primary_veto_long = n_sent <= -0.35 or ("LITIGATION_RISK" in cats and n_sent <= -0.20)
+                corroborated_veto_long = n_sent <= -0.15 and reach_adverse_long
+                corroborated_veto_short = n_sent >= 0.15 and reach_adverse_short
+                if c_bias == "LONG" and (primary_veto_long or corroborated_veto_long):
                     verdict = "VETO"
                     conf = 82
-                elif c_bias == "SHORT" and n_sent >= 0.35:
+                elif c_bias == "SHORT" and (n_sent >= 0.35 or corroborated_veto_short):
                     verdict = "VETO"
                     conf = 80
+                elif (c_bias == "LONG" and reach_adverse_long) or (c_bias == "SHORT" and reach_adverse_short):
+                    verdict = "CAUTION"
+                    conf = int(min(75, max(50, float(c.get("pop_cf_pct") or 50.0))))
                 elif mom >= 55 and rsi < 75 and (c_bias != "LONG" or n_sent > -0.20):
                     verdict = "BUY_CONFIRMED"
                     conf = int(min(92, max(50, float(c.get("pop_cf_pct") or 55.0) + (5 if n_sent >= 0.20 else 0))))
                 else:
                     verdict = "CAUTION"
                     conf = int(min(85, max(50, float(c.get("pop_cf_pct") or 50.0))))
+                reach_note = f", Reach={r_sent:+.2f} [secondary]" if r_count > 0 else ""
                 cand_map[c["ticker"]] = {
                     "verdict": verdict,
                     "confidence": conf,
                     "reason": (
                         f"Quant+News DD: POP_CF={c['pop_cf_pct']}%, EV=${float(c['expected_pnl_usd'] or 0):,.0f}, "
-                        f"Trend={c['trend']}, News={n_sent:+.2f} ({c.get('news_bias', 'NEUTRAL_NEWS')})"
+                        f"Trend={c['trend']}, News={n_sent:+.2f} ({c.get('news_bias', 'NEUTRAL_NEWS')}){reach_note}"
                     ),
                 }
             llm_out = {

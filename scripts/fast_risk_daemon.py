@@ -31,8 +31,9 @@ from tools.auto_portfolio_manager import (
 )
 from tools.broker_client import is_kill_switch_active
 from tools.chart_strategy_engine import run_chart_strategy_cycle
-from tools.paper_trading import PaperTradingEngine
+from tools.paper_trading import FileLock, PaperTradingEngine
 from tools.risk_budget import is_eod_entry_cutoff_active
+from tools.telegram_bot import TelegramCommandBot
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +44,7 @@ except Exception as exc:
     logger.debug("python-dotenv not loaded: %s", exc)
 
 STOP_FLAG_PATH = os.path.join(PROJECT_DIR, "journal", "fast_daemon.stop")
+PID_LOCK_PATH = os.path.join(PROJECT_DIR, "journal", "fast_daemon.pid.lock")
 MAX_CONSECUTIVE_ERRORS = 5
 _SLOW_SCAN_GUARD_LOCK = threading.Lock()
 _SLOW_SCAN_LOCK = _SLOW_SCAN_GUARD_LOCK
@@ -142,10 +144,13 @@ def run_daemon_iteration(
             finally:
                 scan_lock.release()
     else:
-        res = mgr.run_fast_tick(
-            execute_trades=bool(cfg.enabled),
-            force_after_hours=bool(cfg.allow_after_hours_paper),
-        )
+        fast_kw: Dict[str, Any] = {
+            "execute_trades": bool(cfg.enabled),
+            "force_after_hours": bool(cfg.allow_after_hours_paper),
+        }
+        if now_et_override is not None:
+            fast_kw["now_et_override"] = now_et_override
+        res = mgr.run_fast_tick(**fast_kw)
         new_slow_ts = last_slow_ts
         mode = "FAST_TICK"
         chart_cycle_res = {"ok": True, "status": "SKIPPED_FAST_TICK", "results": []}
@@ -196,11 +201,39 @@ def run_daemon_iteration(
     }
 
 
+def _is_telegram_polling_enabled(cli_disabled: bool = False) -> bool:
+    """Return True when inbound Telegram command polling should run in fast_risk_daemon."""
+    if cli_disabled:
+        return False
+    raw = os.getenv("TELEGRAM_BOT_POLLING_ENABLED", "").strip().lower()
+    if raw:
+        return raw not in ("0", "false", "no", "off")
+    # Avoid live Telegram network polling during unrelated pytest runs unless explicitly opted in.
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return False
+    return True
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Meridian Fast Risk Daemon")
     parser.add_argument("--once", action="store_true", help="Run one slow+fast pass and exit")
     parser.add_argument("--tick-seconds", type=int, default=0, help="Override fast tick interval seconds")
+    parser.add_argument("--no-telegram-bot", action="store_true", help="Disable inbound Telegram command polling")
+    parser.add_argument(
+        "--telegram-only",
+        action="store_true",
+        help="Run only the inbound Telegram command bot without executing trading ticks",
+    )
     args = parser.parse_args()
+
+    singleton_lock: Optional[FileLock] = None
+    if not args.once and not args.telegram_only and not os.getenv("PYTEST_CURRENT_TEST"):
+        singleton_lock = FileLock(PID_LOCK_PATH, timeout=0.1)
+        try:
+            singleton_lock.acquire()
+        except (TimeoutError, OSError):
+            logger.warning("Another fast_risk_daemon instance already holds %s; exiting.", PID_LOCK_PATH)
+            return
 
     # Clear stale stop flag on startup
     if os.path.isfile(STOP_FLAG_PATH):
@@ -217,6 +250,9 @@ def main() -> None:
     )
     mgr = AutoPortfolioManager(engine=pe)
     stream = get_alpaca_stream()
+    tg_bot: Optional[TelegramCommandBot] = None
+    if args.telegram_only or (not args.once and _is_telegram_polling_enabled(args.no_telegram_bot)):
+        tg_bot = TelegramCommandBot(engine=pe, mgr=mgr)
     started_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
     last_slow_ts = 0.0
     ticks = 0
@@ -231,6 +267,14 @@ def main() -> None:
     signal.signal(signal.SIGTERM, _handle_sig)
 
     try:
+        if tg_bot is not None:
+            tg_bot.start()
+
+        if args.telegram_only:
+            while not stop_requested and not os.path.isfile(STOP_FLAG_PATH):
+                time.sleep(0.5)
+            return
+
         if stream.is_configured and not args.once:
             init_syms = [
                 str(p.get("symbol") or "").strip().upper()
@@ -271,7 +315,32 @@ def main() -> None:
                     MAX_CONSECUTIVE_ERRORS,
                     exc,
                 )
-                if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
+                from tools.alert_dispatcher import dispatch_system_issue_alert
+                is_fatal = consecutive_errors >= MAX_CONSECUTIVE_ERRORS
+                dispatch_system_issue_alert(
+                    alert_type="DAEMON_CIRCUIT_BREAKER_HALT" if is_fatal else "DAEMON_ITERATION_ERROR",
+                    severity="CRITICAL" if is_fatal else "WARNING",
+                    message=(
+                        f"Fast risk daemon iteration failed ({consecutive_errors}/{MAX_CONSECUTIVE_ERRORS}): "
+                        f"{type(exc).__name__}: {exc}. Portfolio file preserved untouched."
+                    ),
+                    symbol="DAEMON",
+                    metrics={"consecutive_errors": consecutive_errors, "max_errors": MAX_CONSECUTIVE_ERRORS},
+                )
+                try:
+                    from tools.antigravity_autofix import dispatch_issue_to_antigravity
+                    import traceback
+                    dispatch_issue_to_antigravity(
+                        alert_type="DAEMON_CIRCUIT_BREAKER_HALT" if is_fatal else "DAEMON_ITERATION_ERROR",
+                        step_name="fast_risk_daemon.run_daemon_iteration",
+                        message=f"{type(exc).__name__}: {exc}",
+                        symbol="DAEMON",
+                        traceback_text=traceback.format_exc(),
+                        metrics={"consecutive_errors": consecutive_errors},
+                    )
+                except Exception as agy_exc:
+                    logger.warning("Antigravity escalation skipped: %s", agy_exc)
+                if is_fatal:
                     logger.critical(
                         "Fast risk daemon circuit breaker tripped after %d consecutive errors; exiting.",
                         consecutive_errors,
@@ -293,17 +362,28 @@ def main() -> None:
                     break
                 time.sleep(0.2)
     finally:
+        if tg_bot is not None:
+            try:
+                tg_bot.stop()
+            except Exception as exc:
+                logger.warning("Failed to stop Telegram command bot cleanly: %s", exc)
         try:
             stream.stop()
         except Exception as exc:
             logger.warning("Failed to stop Alpaca stream cleanly: %s", exc)
-        save_fast_daemon_status({
-            "running": False,
-            "pid": None,
-            "started_at": started_at,
-            "stopped_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "ticks": ticks,
-        })
+        if not args.telegram_only:
+            save_fast_daemon_status({
+                "running": False,
+                "pid": None,
+                "started_at": started_at,
+                "stopped_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "ticks": ticks,
+            })
+        if singleton_lock is not None:
+            try:
+                singleton_lock.release()
+            except Exception as exc:
+                logger.warning("Failed to release daemon singleton lock cleanly: %s", exc)
 
 
 if __name__ == "__main__":

@@ -40,10 +40,15 @@ def fetch_rag_grounding(ticker: str, query: str, top_k: int = 4) -> Dict[str, An
         if total_indexed <= 0:
             return {"hits": [], "context_block": "", "sources": [], "total_indexed": 0}
 
-        hits = kb.search(query=query, ticker=clean_sym, top_k=top_k)
+        hits = kb.search(query=query, ticker=clean_sym, top_k=top_k * 2)
         # Try without dot suffix for international tickers (e.g. TCS.NS -> TCS)
         if not hits and "." in clean_sym:
-            hits = kb.search(query=query, ticker=clean_sym.split(".")[0], top_k=top_k)
+            hits = kb.search(query=query, ticker=clean_sym.split(".")[0], top_k=top_k * 2)
+        # Prioritize statutory filings/notes over secondary video_transcripts so primary SEC docs are never crowded out
+        hits = sorted(
+            hits,
+            key=lambda h: 1 if str((h.get("metadata") or {}).get("document_type") or "").lower() == "video_transcript" else 0,
+        )[:top_k]
 
         sources: List[str] = []
         snippets: List[str] = []
@@ -337,9 +342,11 @@ def synthesize_qualitative_analysis(
                 excerpt = _strip_untracked_numbers(str(hit.get("text") or "")[:220])
                 sec_name = _strip_untracked_numbers(str(meta.get("page_or_section") or "Primary Filing"))
                 fname = _strip_untracked_numbers(str(meta.get("filename") or "Document"))
+                doc_type = str(meta.get("document_type") or "").lower()
+                prefix = "Secondary video commentary (non-statutory)" if doc_type == "video_transcript" else "Primary disclosure excerpt"
                 if excerpt:
                     bullets.append(
-                        f"- [UNVERIFIED: model memory] Primary disclosure excerpt ({fname}; {sec_name}): {_to_single_clause(excerpt)}."
+                        f"- [UNVERIFIED: model memory] {prefix} ({fname}; {sec_name}): {_to_single_clause(excerpt)}."
                     )
         if note_summary:
             bullets.append(f"- [UNVERIFIED: model memory] {_to_single_clause(note_summary)}.")

@@ -63,6 +63,21 @@ def _is_process_alive(pid: int) -> bool:
         except OSError:
             return False
 
+def _replace_with_retry(src: str, dst: str, attempts: int = 6) -> None:
+    """Atomically replace `dst` with Windows transient PermissionError retry backoff."""
+    last_err: Optional[Exception] = None
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except (PermissionError, OSError) as exc:
+            last_err = exc
+            if attempt < attempts - 1:
+                time.sleep(min(0.12, 0.02 * (attempt + 1)))
+    if last_err is not None:
+        raise last_err
+
+
 # Process & Thread Safety: FileLock
 # -----------------------------------------------------------------------------
 class FileLock:
@@ -184,7 +199,7 @@ class DiskCache:
             }
             with open(temp_path, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
-            os.replace(temp_path, path)
+            _replace_with_retry(temp_path, path)
             self.last_error = None
         except Exception as e:
             self.last_error = f"DiskCache.set error: {e}"
@@ -276,7 +291,7 @@ class TokenBucketRateLimiter:
                     try:
                         with open(temp_f, "w", encoding="utf-8") as f:
                             json.dump(data, f)
-                        os.replace(temp_f, state_file)
+                        _replace_with_retry(temp_f, state_file)
                     except Exception as e:
                         if os.path.exists(temp_f):
                             os.remove(temp_f)
@@ -316,7 +331,7 @@ class TokenBucketRateLimiter:
                             json.dump(data, f, indent=2)
                             f.flush()
                             os.fsync(f.fileno())
-                        os.replace(temp_file, state_file)
+                        _replace_with_retry(temp_file, state_file)
                     except Exception as e:
                         if os.path.exists(temp_file):
                             try:

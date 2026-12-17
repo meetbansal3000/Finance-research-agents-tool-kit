@@ -69,15 +69,25 @@ def _start_fast_daemon() -> Tuple[bool, str]:
             os.remove(_DAEMON_STOP_FLAG)
         except Exception:
             pass
-    venv_py = os.path.join(PROJECT_DIR, ".venv", "Scripts", "python.exe")
-    py_exe = venv_py if os.path.isfile(venv_py) else sys.executable
+    if os.name == "nt":
+        venv_pyw = os.path.join(PROJECT_DIR, ".venv", "Scripts", "pythonw.exe")
+        venv_py = os.path.join(PROJECT_DIR, ".venv", "Scripts", "python.exe")
+        py_exe = venv_pyw if os.path.isfile(venv_pyw) else (venv_py if os.path.isfile(venv_py) else sys.executable)
+    else:
+        venv_py = os.path.join(PROJECT_DIR, ".venv", "Scripts", "python.exe")
+        py_exe = venv_py if os.path.isfile(venv_py) else sys.executable
     kwargs: Dict[str, Any] = {"cwd": PROJECT_DIR}
     if os.name == "nt":
-        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        kwargs["startupinfo"] = si
     else:
         kwargs["start_new_session"] = True
     proc = subprocess.Popen(
         [py_exe, _DAEMON_SCRIPT],
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         **kwargs,
@@ -331,13 +341,21 @@ def _render_live_monitor_body(
     # If cooldown or fast-tick returned lightweight summary without chart_frames, ensure chart frames & quant committee are ready
     if "chart_frames" not in res or "opportunities" not in res:
         pf_state = res.get("portfolio_state") or pe.load_portfolio()
-        chart_res = mgr.analyze_invested_charts(portfolio_state=pf_state, cfg=cfg)
+        persist_ui_state = not daemon_alive
+        chart_res = mgr.analyze_invested_charts(
+            portfolio_state=pf_state,
+            cfg=cfg,
+            persist_state=persist_ui_state,
+        )
         open_eq_syms = {
             str(p.get("symbol") or "").upper()
             for p in pf_state.get("positions", [])
             if p.get("asset_class") == "Equities"
         }
-        opps = mgr.scan_opportunities(open_equity_symbols=open_eq_syms)
+        opps = mgr.scan_opportunities(
+            open_equity_symbols=open_eq_syms,
+            persist_state=persist_ui_state,
+        )
         spot_map = {
             str(p.get("symbol") or "").upper(): float(p.get("current_price") or 0.0)
             for p in pf_state.get("positions", [])

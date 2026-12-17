@@ -76,7 +76,8 @@ class CodexBridge:
                 errors="replace",
                 stdin=subprocess.DEVNULL,
                 timeout=timeout,
-                shell=False
+                shell=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
             )
             elapsed = (datetime.datetime.now() - start_time).total_seconds()
 
@@ -142,7 +143,8 @@ class CodexBridge:
                 errors="replace",
                 stdin=subprocess.DEVNULL,
                 timeout=timeout,
-                shell=False
+                shell=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
             )
             return {
                 "success": (res.returncode == 0),

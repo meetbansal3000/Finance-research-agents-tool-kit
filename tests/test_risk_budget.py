@@ -572,3 +572,12 @@ def test_blocked_trades_jsonl_readable_via_data_loader_and_hwm_hygiene(tmp_path)
     assert res_macro["allowed"] is False
     assert res_macro["rule"] == "MACRO_REGIME_COUNTERTREND"
     assert isinstance(SimpleNamespace(**res_macro), SimpleNamespace)
+
+
+def test_beta_overrides_do_not_pollute_global_rolling_beta_cache():
+    from tools.risk_budget import estimate_rolling_beta
+
+    baseline_jpm = estimate_rolling_beta("JPM")
+    assert estimate_rolling_beta("JPM", beta_overrides={"JPM": -2.5}) == pytest.approx(-2.5)
+    assert estimate_rolling_beta("JPM") == pytest.approx(baseline_jpm)
+

@@ -16,8 +16,10 @@ import sys
 import json
 import time
 import datetime
+import threading
 import urllib.request
 import urllib.error
+import html
 import hmac
 import hashlib
 from typing import Dict, Any, List, Optional
@@ -61,6 +63,7 @@ class WebhookAlertDispatcher:
         self.generic_url = generic_url or os.getenv("GENERIC_WEBHOOK_URL", "")
         self.ledger = ledger or DEFAULT_LEDGER
         self.cooldown_seconds = cooldown_seconds
+        self._lock = threading.Lock()
         self._last_alert_times: Dict[str, float] = {}
 
         os.makedirs(ALERTS_DIR, exist_ok=True)
@@ -108,11 +111,12 @@ class WebhookAlertDispatcher:
             thresh = self.cooldown_seconds
 
         now = time.time()
-        last_time = self._last_alert_times.get(alert_key, 0.0)
-        if (now - last_time) < thresh:
-            return True
-        self._last_alert_times[alert_key] = now
-        return False
+        with self._lock:
+            last_time = self._last_alert_times.get(alert_key, 0.0)
+            if (now - last_time) < thresh:
+                return True
+            self._last_alert_times[alert_key] = now
+            return False
 
     def dispatch_risk_alert(
         self,
@@ -379,11 +383,11 @@ class WebhookAlertDispatcher:
 
     def _build_telegram_message(self, data: Dict[str, Any]) -> str:
         """Construct Telegram HTML formatted message."""
-        sev = data.get("severity", "INFO")
-        sym = data.get("symbol", "PORTFOLIO")
-        event = data.get("event_type", "ALERT").replace("_", " ")
-        msg = data.get("message", "")
-        prov = data.get("provenance_ledger_id", "N/A")
+        sev = html.escape(str(data.get("severity", "INFO")))
+        sym = html.escape(str(data.get("symbol", "PORTFOLIO")))
+        event = html.escape(str(data.get("event_type", "ALERT")).replace("_", " "))
+        msg = html.escape(str(data.get("message", "")))
+        prov = html.escape(str(data.get("provenance_ledger_id", "N/A")))
 
         text = (
             f"<b>🚨 MERIDIAN RISK SENTRY ALERT</b>\n\n"
@@ -428,8 +432,9 @@ class WebhookAlertDispatcher:
             "payload_summary": payload.get("message", "")[:120]
         }
         try:
-            with open(DISPATCHED_WEBHOOKS_LOG, "a", encoding="utf-8") as f:
-                f.write(json.dumps(entry) + "\n")
+            with self._lock:
+                with open(DISPATCHED_WEBHOOKS_LOG, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(entry) + "\n")
         except Exception:
             pass
 
@@ -450,11 +455,38 @@ class WebhookAlertDispatcher:
 
 
 _DISPATCHER_INSTANCE: Optional[WebhookAlertDispatcher] = None
+_DISPATCHER_LOCK = threading.Lock()
 
 
 def get_alert_dispatcher() -> WebhookAlertDispatcher:
     """Singleton getter for WebhookAlertDispatcher."""
     global _DISPATCHER_INSTANCE
     if _DISPATCHER_INSTANCE is None:
-        _DISPATCHER_INSTANCE = WebhookAlertDispatcher()
+        with _DISPATCHER_LOCK:
+            if _DISPATCHER_INSTANCE is None:
+                _DISPATCHER_INSTANCE = WebhookAlertDispatcher()
     return _DISPATCHER_INSTANCE
+
+
+def dispatch_system_issue_alert(
+    alert_type: str,
+    message: str,
+    symbol: Optional[str] = None,
+    severity: str = "CRITICAL",
+    metrics: Optional[Dict[str, Any]] = None,
+    dispatcher: Optional[WebhookAlertDispatcher] = None,
+    force: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Best-effort Telegram/webhook alert for portfolio/daemon bugs; never raises."""
+    try:
+        disp = dispatcher or get_alert_dispatcher()
+        return disp.dispatch_risk_alert(
+            alert_type=alert_type,
+            severity=severity,
+            message=message,
+            symbol=symbol,
+            metrics=metrics,
+            force=force,
+        )
+    except Exception:
+        return None

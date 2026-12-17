@@ -245,7 +245,7 @@ def test_quote_staleness_and_abnormal_tick_sanity_guard(tmp_path):
     assert any(ev.get("event") == "STALE_QUOTE_IGNORED" for ev in st_stale["brokerage_events"])
 
     # Single unconfirmed sub-minute -25% tick ($75) must be held without triggering stop
-    t_spike1 = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=5)
+    t_spike1 = OPEN_TUE_ET + datetime.timedelta(seconds=15)
     st_spike1 = engine.mark_to_market(
         quotes={"NVDA": 75.0},
         current_time=t_spike1,
@@ -437,3 +437,44 @@ def test_iex_wide_spread_and_trade_deviation_filter_and_brk_normalization(monkey
     assert snaps["BRK.B"] == pytest.approx(450.25, abs=0.01)
     # VIRT wide-spread quote (17.1%) rejected -> falls back cleanly to dailyBar close 50.10
     assert snaps["VIRT"] == pytest.approx(50.10, abs=0.01)
+
+
+def test_execute_trade_preserves_simulated_current_time_on_last_quote_at(tmp_path, monkeypatch):
+    """Simulated open-market trades preserve last_quote_at and never leak yfinance lookups for omitted positions."""
+    pe = PaperTradingEngine(
+        portfolio_file=str(tmp_path / "pf_sim_time.json"),
+        initial_capital=100_000.0,
+        enforce_journal_gate=False,
+    )
+    sim_t0 = datetime.datetime(2026, 12, 17, 10, 15, 0, tzinfo=ET_TZ)
+    ok, msg, pos = pe.execute_trade(
+        "MSFT",
+        "Equities",
+        "BUY",
+        10.0,
+        400.0,
+        quote_timestamp=sim_t0,
+        current_time=sim_t0,
+        enforce_quote_staleness=True,
+    )
+    assert ok is True, msg
+    loaded = pe.load_portfolio()["positions"][0]
+    assert loaded["last_quote_at"].startswith("2026-12-17T15:15:00")
+    assert pos["last_quote_at"].startswith("2026-12-17T15:15:00")
+
+    def _boom(*_a, **_kw):
+        raise AssertionError("Unexpected yfinance lookup when explicit quotes were supplied")
+
+    monkeypatch.setattr("tools.paper_trading.yf.Ticker", _boom)
+    ok2, msg2, _ = pe.execute_trade(
+        "AAPL",
+        "Equities",
+        "BUY",
+        5.0,
+        200.0,
+        quote_timestamp=sim_t0,
+        current_time=sim_t0,
+        enforce_quote_staleness=True,
+    )
+    assert ok2 is True, msg2
+
