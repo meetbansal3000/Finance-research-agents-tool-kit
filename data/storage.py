@@ -718,7 +718,7 @@ class SQLiteStorage(StorageBackend):
                 else None
             )
             with self._connection() as conn:
-                cur = conn.execute(
+                conn.execute(
                     """
                     INSERT INTO chart_analyses (
                         tenant_id, ticker, timeframe, lookback, regime,
@@ -727,6 +727,17 @@ class SQLiteStorage(StorageBackend):
                         realized_price_horizon, direction_hit
                     )
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(tenant_id, ticker, timeframe, created_at) DO UPDATE SET
+                        lookback = excluded.lookback,
+                        regime = excluded.regime,
+                        patterns_json = excluded.patterns_json,
+                        sr_zones_json = excluded.sr_zones_json,
+                        forecast_json = excluded.forecast_json,
+                        vision_review_json = excluded.vision_review_json,
+                        provider_used = excluded.provider_used,
+                        strategy_selected = excluded.strategy_selected,
+                        realized_price_horizon = COALESCE(excluded.realized_price_horizon, chart_analyses.realized_price_horizon),
+                        direction_hit = COALESCE(excluded.direction_hit, chart_analyses.direction_hit)
                     """,
                     (
                         self.tenant_id,
@@ -745,7 +756,11 @@ class SQLiteStorage(StorageBackend):
                         dir_hit_int,
                     ),
                 )
-                return int(cur.lastrowid) if cur.lastrowid is not None else None
+                row = conn.execute(
+                    "SELECT id FROM chart_analyses WHERE tenant_id = ? AND ticker = ? AND timeframe = ? AND created_at = ?",
+                    (self.tenant_id, str(analysis["ticker"]).strip().upper(), str(analysis["timeframe"]).strip(), created_at),
+                ).fetchone()
+                return int(row[0]) if row is not None else None
         except Exception as exc:
             raise StorageWriteError(f"SQLite record_chart_analysis failed: {exc}") from exc
 
@@ -827,7 +842,10 @@ class SQLiteStorage(StorageBackend):
             )
             status = str(setup.get("status") or "PENDING_APPROVAL").strip().upper()
             with self._connection() as conn:
-                cur = conn.execute(
+                sym_u = str(setup["symbol"]).strip().upper()
+                tf_s = str(setup["timeframe"]).strip()
+                strat_s = str(setup["strategy_id"]).strip()
+                conn.execute(
                     """
                     INSERT INTO pending_trade_setups (
                         tenant_id, symbol, timeframe, strategy_id, side,
@@ -835,12 +853,21 @@ class SQLiteStorage(StorageBackend):
                         client_order_id, created_at, decided_at
                     )
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(tenant_id, symbol, timeframe, strategy_id, created_at) DO UPDATE SET
+                        side = excluded.side,
+                        entry = excluded.entry,
+                        stop_loss = excluded.stop_loss,
+                        take_profit = excluded.take_profit,
+                        qty = excluded.qty,
+                        status = excluded.status,
+                        client_order_id = COALESCE(excluded.client_order_id, pending_trade_setups.client_order_id),
+                        decided_at = COALESCE(excluded.decided_at, pending_trade_setups.decided_at)
                     """,
                     (
                         self.tenant_id,
-                        str(setup["symbol"]).strip().upper(),
-                        str(setup["timeframe"]).strip(),
-                        str(setup["strategy_id"]).strip(),
+                        sym_u,
+                        tf_s,
+                        strat_s,
                         str(setup["side"]).strip().upper(),
                         float(setup["entry"]),
                         float(setup["stop_loss"]),
@@ -852,7 +879,11 @@ class SQLiteStorage(StorageBackend):
                         setup.get("decided_at"),
                     ),
                 )
-                return int(cur.lastrowid) if cur.lastrowid is not None else None
+                row = conn.execute(
+                    "SELECT id FROM pending_trade_setups WHERE tenant_id = ? AND symbol = ? AND timeframe = ? AND strategy_id = ? AND created_at = ?",
+                    (self.tenant_id, sym_u, tf_s, strat_s, created_at),
+                ).fetchone()
+                return int(row[0]) if row is not None else None
         except Exception as exc:
             raise StorageWriteError(f"SQLite record_pending_setup failed: {exc}") from exc
 
