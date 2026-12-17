@@ -71,11 +71,20 @@ def test_render_schedule_ps1_parses_cleanly_in_powershell(tmp_path):
 
 
 def test_dry_run_does_not_modify_repo_schedule_file(tmp_path, monkeypatch, capsys):
-    ps1_orig = (tmp_path / "schedule_tasks.ps1")
+    ps1_orig = tmp_path / "schedule_tasks.ps1"
     ps1_orig.write_text("# original", encoding="utf-8")
     monkeypatch.setattr(setup_scheduler, "PROJECT_DIR", str(tmp_path))
     monkeypatch.setattr(sys, "argv", ["setup_scheduler.py", "--dry-run"])
+
+    monkeypatch.setattr(setup_scheduler.platform, "system", lambda: "Windows")
     setup_scheduler.main()
-    out = capsys.readouterr().out
-    assert "FastRiskDaemon" in out
+    win_out = capsys.readouterr().out
+    assert "FastRiskDaemon" in win_out
     assert ps1_orig.read_text(encoding="utf-8") == "# original"
+
+    monkeypatch.setattr(setup_scheduler.platform, "system", lambda: "Linux")
+    setup_scheduler.main()
+    linux_out = capsys.readouterr().out
+    assert "fast_risk_daemon.py" in linux_out
+    assert "tools.eod_report" in linux_out
+    assert not (tmp_path / "crontab.txt").exists()
