@@ -85,7 +85,7 @@ DEFAULT_STATE_PATH = os.path.join(PROJECT_DIR, "journal", "auto_pilot_state.json
 DEFAULT_LOG_PATH = os.path.join(PROJECT_DIR, "journal", "auto_pilot_log.jsonl")
 DEFAULT_DAEMON_STATUS_PATH = os.path.join(PROJECT_DIR, "journal", "fast_daemon_status.json")
 DEFAULT_DYNAMIC_WATCHLIST_PATH = os.path.join(PROJECT_DIR, "journal", "dynamic_watchlist.json")
-SIDECAR_LOG_PATH = r"C:\Users\HP\.gemini\config\sidecars\us-market-portfolio-manager\management_log.jsonl"
+SIDECAR_LOG_PATH = os.getenv("MERIDIAN_SIDECAR_LOG_PATH", "")
 
 CORE_BENCHMARK_SYMBOLS = {"SPY", "QQQ", "IWM", "GLD", "TLT"}
 
@@ -800,7 +800,7 @@ def save_fast_daemon_status(status: Dict[str, Any], status_path: str = DEFAULT_D
 
 def _append_log_record(record: Dict[str, Any], log_path: str = DEFAULT_LOG_PATH) -> None:
     targets = [log_path]
-    if os.path.normpath(os.path.abspath(log_path)) == os.path.normpath(os.path.abspath(DEFAULT_LOG_PATH)):
+    if SIDECAR_LOG_PATH and os.path.normpath(os.path.abspath(log_path)) == os.path.normpath(os.path.abspath(DEFAULT_LOG_PATH)):
         targets.append(SIDECAR_LOG_PATH)
     for path in targets:
         try:
@@ -811,7 +811,7 @@ def _append_log_record(record: Dict[str, Any], log_path: str = DEFAULT_LOG_PATH)
 
 def read_recent_auto_logs(limit: int = 20, log_path: str = DEFAULT_LOG_PATH) -> List[Dict[str, Any]]:
     target = log_path if os.path.isfile(log_path) else SIDECAR_LOG_PATH
-    if not os.path.isfile(target) or limit <= 0:
+    if not target or not os.path.isfile(target) or limit <= 0:
         return []
     try:
         # Tail-read up to max(512KB, limit * 8KB) so multi-MB logs never bloat UI refreshes.

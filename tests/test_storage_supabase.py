@@ -322,3 +322,73 @@ def test_storage_cooldown_recovers_after_transient_outage(monkeypatch):
     assert eng3 is supa_instance
     assert calls["count"] == 2
     storage_mod._reset_storage_cache()
+
+
+def test_supabase_storage_positions_and_upsert_conflicts():
+    mock_client = MagicMock()
+    mock_tbl = MagicMock()
+    mock_client.table.return_value = mock_tbl
+    for method in ("select", "eq", "order", "limit", "upsert"):
+        getattr(mock_tbl, method).return_value = mock_tbl
+    mock_tbl.execute.return_value = MagicMock(
+        data=[
+            {
+                "id": 1,
+                "tenant_id": "default",
+                "snapshot_at": "2026-12-17T16:00:00+00:00",
+                "mode": "paper",
+                "equity": 100_000.0,
+                "cash": 90_000.0,
+                "buying_power": 90_000.0,
+                "positions": [{"symbol": "NVDA", "qty": 10}],
+            }
+        ]
+    )
+
+    supa = SupabaseStorage(url="https://demo.supabase.co", key="service_role_key", client=mock_client)
+
+    supa.record_portfolio_snapshot(
+        {
+            "snapshot_at": "2026-12-17T16:00:00+00:00",
+            "mode": "paper",
+            "equity": 100_000.0,
+            "cash": 90_000.0,
+            "positions": [{"symbol": "NVDA", "qty": 10}],
+        }
+    )
+    snap_payload = mock_tbl.upsert.call_args.args[0]
+    assert "positions" in snap_payload
+    assert "positions_json" not in snap_payload
+    assert snap_payload["positions"] == [{"symbol": "NVDA", "qty": 10}]
+    assert mock_tbl.upsert.call_args.kwargs["on_conflict"] == "tenant_id,mode,snapshot_at"
+
+    fetched_snaps = supa.fetch_portfolio_snapshots(mode="paper")
+    assert len(fetched_snaps) == 1
+    assert fetched_snaps[0]["positions"] == [{"symbol": "NVDA", "qty": 10}]
+
+    supa.record_chart_analysis(
+        {
+            "ticker": "NVDA",
+            "timeframe": "15m",
+            "regime": "UPTREND",
+            "created_at": "2026-12-17T15:05:00+00:00",
+        }
+    )
+    mock_tbl.insert.assert_not_called()
+    assert mock_tbl.upsert.call_args.kwargs["on_conflict"] == "tenant_id,ticker,timeframe,created_at"
+
+    supa.record_pending_setup(
+        {
+            "symbol": "NVDA",
+            "timeframe": "15m",
+            "strategy_id": "orb",
+            "side": "BUY",
+            "entry": 135.0,
+            "stop_loss": 130.0,
+            "take_profit": 145.0,
+            "qty": 10.0,
+            "created_at": "2026-12-17T15:06:00+00:00",
+        }
+    )
+    mock_tbl.insert.assert_not_called()
+    assert mock_tbl.upsert.call_args.kwargs["on_conflict"] == "tenant_id,symbol,timeframe,strategy_id,created_at"

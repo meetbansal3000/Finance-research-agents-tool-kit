@@ -98,7 +98,8 @@ CREATE TABLE IF NOT EXISTS portfolio_snapshots (
     equity DOUBLE PRECISION NOT NULL,
     cash DOUBLE PRECISION NOT NULL,
     buying_power DOUBLE PRECISION,
-    positions JSONB NOT NULL DEFAULT '[]'::jsonb
+    positions JSONB NOT NULL DEFAULT '[]'::jsonb,
+    UNIQUE (tenant_id, mode, snapshot_at)
 );
 
 CREATE INDEX IF NOT EXISTS idx_portfolio_snapshots_tenant_at
@@ -121,7 +122,8 @@ CREATE TABLE IF NOT EXISTS chart_analyses (
     strategy_selected TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     realized_price_horizon DOUBLE PRECISION,
-    direction_hit BOOLEAN
+    direction_hit BOOLEAN,
+    UNIQUE (tenant_id, ticker, timeframe, created_at)
 );
 
 CREATE INDEX IF NOT EXISTS idx_chart_analyses_tenant_ticker_created
@@ -145,7 +147,8 @@ CREATE TABLE IF NOT EXISTS pending_trade_setups (
     ),
     client_order_id TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    decided_at TIMESTAMPTZ
+    decided_at TIMESTAMPTZ,
+    UNIQUE (tenant_id, symbol, timeframe, strategy_id, created_at)
 );
 
 CREATE INDEX IF NOT EXISTS idx_pending_trade_setups_tenant_status

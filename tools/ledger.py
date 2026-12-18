@@ -31,6 +31,9 @@ def get_hmac_key() -> bytes:
     if key_str:
         return key_str.encode("utf-8")
 
+    if os.getenv("ENV", "").strip().lower() == "production":
+        raise ValueError("LEDGER_HMAC_KEY environment variable is required when ENV=production.")
+
     strict = os.getenv("LEDGER_HMAC_STRICT", "").lower() in ("1", "true", "yes")
     if strict:
         raise ValueError("LEDGER_HMAC_KEY environment variable is required in strict mode.")

@@ -226,3 +226,18 @@ def test_sqlite_pragmas_snapshots_and_7_table_migration(tmp_path):
         "chart_analyses": 1,
         "pending_trade_setups": 1,
     }
+
+
+def test_ledger_production_env_requires_hmac_key(tmp_path, monkeypatch):
+    import tools.ledger as ledger_mod
+
+    monkeypatch.setenv("ENV", "production")
+    monkeypatch.delenv("LEDGER_HMAC_KEY", raising=False)
+    monkeypatch.delenv("LEDGER_HMAC_STRICT", raising=False)
+    key_path = tmp_path / "prod_key.sec"
+    monkeypatch.setattr(ledger_mod, "KEY_FILE_PATH", str(key_path))
+
+    with pytest.raises(ValueError, match="LEDGER_HMAC_KEY"):
+        ledger_mod.get_hmac_key()
+
+    assert not key_path.exists()

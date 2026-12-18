@@ -1341,7 +1341,9 @@ class SupabaseStorage(StorageBackend):
         if analysis.get("direction_hit") is not None:
             payload["direction_hit"] = bool(analysis["direction_hit"])
         resp = self._run_with_retry(
-            lambda: self.client.table("chart_analyses").insert(payload).execute(),
+            lambda: self.client.table("chart_analyses")
+            .upsert(payload, on_conflict="tenant_id,ticker,timeframe,created_at")
+            .execute(),
             "record_chart_analysis",
             raise_on_error=True,
         )
@@ -1429,7 +1431,9 @@ class SupabaseStorage(StorageBackend):
         if setup.get("decided_at") is not None:
             payload["decided_at"] = str(setup["decided_at"])
         resp = self._run_with_retry(
-            lambda: self.client.table("pending_trade_setups").insert(payload).execute(),
+            lambda: self.client.table("pending_trade_setups")
+            .upsert(payload, on_conflict="tenant_id,symbol,timeframe,strategy_id,created_at")
+            .execute(),
             "record_pending_setup",
             raise_on_error=True,
         )
@@ -1545,7 +1549,7 @@ class SupabaseStorage(StorageBackend):
             "mode": str(snapshot.get("mode") or "paper").strip().lower(),
             "equity": float(snapshot["equity"]),
             "cash": float(snapshot["cash"]),
-            "positions_json": positions,
+            "positions": positions,
         }
         if snapshot.get("buying_power") is not None:
             payload["buying_power"] = float(snapshot["buying_power"])
@@ -1579,7 +1583,7 @@ class SupabaseStorage(StorageBackend):
                 "equity": float(r["equity"]),
                 "cash": float(r["cash"]),
                 "buying_power": float(r["buying_power"]) if r.get("buying_power") is not None else None,
-                "positions": r.get("positions_json") if isinstance(r.get("positions_json"), list) else [],
+                "positions": r.get("positions") if isinstance(r.get("positions"), list) else [],
             }
             for r in rows
         ]
