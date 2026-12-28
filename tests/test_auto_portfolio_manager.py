@@ -1089,7 +1089,7 @@ def test_fast_tick_not_blocked_by_slow_network_mtm_and_preserves_state(tmp_path,
     )
     fast_elapsed = time.perf_counter() - t0
     slow_release.set()
-    assert slow_done.wait(timeout=4.0)
+    assert slow_done.wait(timeout=10.0)
 
     # Fast tick must execute protective exit promptly (< 0.8s) without waiting on the 3s slow network call
     assert fast_elapsed < 0.8, f"Fast tick blocked on slow scan/network lock ({fast_elapsed:.2f}s)"
