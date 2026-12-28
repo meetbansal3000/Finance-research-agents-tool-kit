@@ -49,6 +49,13 @@ from tools.calc.walk_forward_backtest import (
     AlgoOpportunityScanner,
     calculate_institutional_metrics
 )
+from tools.calc.cpcv import (
+    generate_cpcv_splits,
+    compute_deflated_sharpe_ratio,
+    compute_pbo,
+    compute_factor_alpha,
+    stationary_block_bootstrap,
+)
 
 __all__ = [
     "yoy_growth",
@@ -80,6 +87,11 @@ __all__ = [
     "WalkForwardBacktester",
     "WalkForwardSplitter",
     "AlgoOpportunityScanner",
-    "calculate_institutional_metrics"
+    "calculate_institutional_metrics",
+    "generate_cpcv_splits",
+    "compute_deflated_sharpe_ratio",
+    "compute_pbo",
+    "compute_factor_alpha",
+    "stationary_block_bootstrap",
 ]
 
