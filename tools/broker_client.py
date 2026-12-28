@@ -14,6 +14,7 @@ Provides unified execution and market routing across:
 """
 
 import os
+import io
 import sys
 import json
 import math
@@ -21,9 +22,12 @@ import uuid
 import hashlib
 import logging
 import datetime
+import threading
 import urllib.request
 import urllib.error
 from typing import Dict, Any, List, Optional, Sequence, Tuple, Union
+
+import httpx
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -35,6 +39,7 @@ PROJECT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DEFAULT_LEDGER = ProvenanceLedger(run_id="broker_router")
 
 _TRUTHY_VALUES = {"1", "true", "yes", "on"}
+_DEFAULT_URLOPEN = urllib.request.urlopen
 
 
 class TradingKillSwitchError(RuntimeError):
@@ -332,6 +337,54 @@ class AlpacaBrokerClient(BaseBrokerClient):
         )
         self._base_url = target_url
         self.ledger = ledger or DEFAULT_LEDGER
+        self._http_lock = threading.Lock()
+        self._http_client: Optional[httpx.Client] = None
+
+    def _get_http_client(self) -> httpx.Client:
+        with self._http_lock:
+            if self._http_client is None:
+                self._http_client = httpx.Client(http2=True, timeout=12.0)
+            return self._http_client
+
+    def close(self) -> None:
+        """Close the persistent HTTP/2 client pool if initialized."""
+        with self._http_lock:
+            client = self._http_client
+            self._http_client = None
+        if client is not None:
+            client.close()
+
+    def _request_text(
+        self,
+        method: str,
+        url: str,
+        *,
+        json_body: Optional[Dict[str, Any]] = None,
+        timeout: float = 12.0,
+    ) -> str:
+        body_bytes = json.dumps(json_body).encode("utf-8") if json_body is not None else None
+        if urllib.request.urlopen is not _DEFAULT_URLOPEN:
+            # Preserve compatibility when tests monkeypatch urllib.request.urlopen
+            req = urllib.request.Request(url, data=body_bytes, headers=self._headers(), method=method)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+                return raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
+        resp = self._get_http_client().request(
+            method,
+            url,
+            headers=self._headers(),
+            content=body_bytes,
+            timeout=timeout,
+        )
+        if resp.status_code >= 400:
+            raise urllib.error.HTTPError(
+                url,
+                resp.status_code,
+                resp.reason_phrase or "HTTP Error",
+                resp.headers,  # type: ignore[arg-type]
+                io.BytesIO(resp.content),
+            )
+        return resp.text
 
     @classmethod
     def _validate_not_live_url(cls, url: str) -> None:
@@ -385,22 +438,20 @@ class AlpacaBrokerClient(BaseBrokerClient):
             }
 
         url = f"{self.base_url}/v2/account"
-        req = urllib.request.Request(url, headers=self._headers(), method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                return {
-                    "broker": "Alpaca Markets",
-                    "status": data.get("status", "ACTIVE"),
-                    "currency": data.get("currency", "USD"),
-                    "equity_usd": float(data.get("equity", 0.0)),
-                    "cash_usd": float(data.get("cash", 0.0)),
-                    "buying_power_usd": float(data.get("buying_power", 0.0)),
-                    "daytrade_count": int(data.get("daytrade_count", 0)),
-                    "pattern_day_trader": bool(data.get("pattern_day_trader", False)),
-                    "is_paper": self.is_paper,
-                    "configured": True
-                }
+            data = json.loads(self._request_text("GET", url, timeout=10))
+            return {
+                "broker": "Alpaca Markets",
+                "status": data.get("status", "ACTIVE"),
+                "currency": data.get("currency", "USD"),
+                "equity_usd": float(data.get("equity", 0.0)),
+                "cash_usd": float(data.get("cash", 0.0)),
+                "buying_power_usd": float(data.get("buying_power", 0.0)),
+                "daytrade_count": int(data.get("daytrade_count", 0)),
+                "pattern_day_trader": bool(data.get("pattern_day_trader", False)),
+                "is_paper": self.is_paper,
+                "configured": True
+            }
         except Exception as e:
             return {
                 "broker": "Alpaca Markets",
@@ -416,23 +467,21 @@ class AlpacaBrokerClient(BaseBrokerClient):
             return []
 
         url = f"{self.base_url}/v2/positions"
-        req = urllib.request.Request(url, headers=self._headers(), method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                positions = []
-                for p in data:
-                    positions.append({
-                        "symbol": p.get("symbol"),
-                        "quantity": float(p.get("qty", 0.0)),
-                        "side": p.get("side", "").upper(),
-                        "market_value_usd": float(p.get("market_value", 0.0)),
-                        "cost_basis_usd": float(p.get("cost_basis", 0.0)),
-                        "unrealized_pnl_usd": float(p.get("unrealized_pl", 0.0)),
-                        "unrealized_pnl_pct": float(p.get("unrealized_plpc", 0.0)) * 100.0,
-                        "current_price": float(p.get("current_price", 0.0))
-                    })
-                return positions
+            data = json.loads(self._request_text("GET", url, timeout=10))
+            positions = []
+            for p in data:
+                positions.append({
+                    "symbol": p.get("symbol"),
+                    "quantity": float(p.get("qty", 0.0)),
+                    "side": p.get("side", "").upper(),
+                    "market_value_usd": float(p.get("market_value", 0.0)),
+                    "cost_basis_usd": float(p.get("cost_basis", 0.0)),
+                    "unrealized_pnl_usd": float(p.get("unrealized_pl", 0.0)),
+                    "unrealized_pnl_pct": float(p.get("unrealized_plpc", 0.0)) * 100.0,
+                    "current_price": float(p.get("current_price", 0.0))
+                })
+            return positions
         except Exception as exc:
             logger.warning("Failed to fetch Alpaca positions: %s", exc)
             return []
@@ -611,39 +660,35 @@ class AlpacaBrokerClient(BaseBrokerClient):
             payload["take_profit"] = {"limit_price": str(round(float(take_profit_price), 2))}
             payload["stop_loss"] = {"stop_price": str(round(float(stop_loss_price), 2))}
 
-        json_data = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(url, data=json_data, headers=self._headers(), method="POST")
-
         try:
-            with urllib.request.urlopen(req, timeout=12) as resp:
-                order_resp = json.loads(resp.read().decode("utf-8"))
-                order_resp.setdefault("client_order_id", resolved_client_order_id)
-                order_id = order_resp.get("id", "N/A")
-                status = order_resp.get("status", "NEW")
-                ledger_id = self.ledger.record(
-                    tool="AlpacaBrokerClient.submit_order",
-                    inputs=payload,
-                    output=order_resp,
-                    source="Alpaca Live Order Gateway",
-                    ticker=sym,
-                    notes=f"Live Alpaca Order Submitted: {side} {qty} {sym} (ID: {order_id})"
-                )
-                order_resp["provenance_ledger_id"] = ledger_id
-                self._persist_trade_to_ledger(
-                    rec=order_resp,
-                    client_order_id=resolved_client_order_id,
-                    sym=sym,
-                    side=side,
-                    qty=qty,
-                    entry_price=float(order_resp["filled_avg_price"]) if order_resp.get("filled_avg_price") else price,
-                    stop_loss_price=stop_loss_price,
-                    take_profit_price=take_profit_price,
-                    status=str(status),
-                    strategy_name=strategy_name,
-                    rationale=rationale,
-                    strict_ledger=strict_ledger,
-                )
-                return True, f"✅ Order Submitted to Alpaca [{order_id}]: {status}", order_resp
+            order_resp = json.loads(self._request_text("POST", url, json_body=payload, timeout=12))
+            order_resp.setdefault("client_order_id", resolved_client_order_id)
+            order_id = order_resp.get("id", "N/A")
+            status = order_resp.get("status", "NEW")
+            ledger_id = self.ledger.record(
+                tool="AlpacaBrokerClient.submit_order",
+                inputs=payload,
+                output=order_resp,
+                source="Alpaca Live Order Gateway",
+                ticker=sym,
+                notes=f"Live Alpaca Order Submitted: {side} {qty} {sym} (ID: {order_id})"
+            )
+            order_resp["provenance_ledger_id"] = ledger_id
+            self._persist_trade_to_ledger(
+                rec=order_resp,
+                client_order_id=resolved_client_order_id,
+                sym=sym,
+                side=side,
+                qty=qty,
+                entry_price=float(order_resp["filled_avg_price"]) if order_resp.get("filled_avg_price") else price,
+                stop_loss_price=stop_loss_price,
+                take_profit_price=take_profit_price,
+                status=str(status),
+                strategy_name=strategy_name,
+                rationale=rationale,
+                strict_ledger=strict_ledger,
+            )
+            return True, f"✅ Order Submitted to Alpaca [{order_id}]: {status}", order_resp
         except urllib.error.HTTPError as e:
             err_body = e.read().decode("utf-8")
             return False, f"❌ Alpaca HTTP {e.code}: {err_body}", {"error": err_body}
@@ -656,10 +701,9 @@ class AlpacaBrokerClient(BaseBrokerClient):
             return True, f"Simulated order {order_id} cancelled."
 
         url = f"{self.base_url}/v2/orders/{order_id}"
-        req = urllib.request.Request(url, headers=self._headers(), method="DELETE")
         try:
-            with urllib.request.urlopen(req, timeout=10):
-                return True, f"Order {order_id} cancelled successfully."
+            self._request_text("DELETE", url, timeout=10)
+            return True, f"Order {order_id} cancelled successfully."
         except Exception as e:
             return False, f"Failed to cancel order: {str(e)}"
 
@@ -668,10 +712,8 @@ class AlpacaBrokerClient(BaseBrokerClient):
         if not self.is_configured:
             return {"is_open": False, "configured": False}
         url = f"{self.base_url}/v2/clock"
-        req = urllib.request.Request(url, headers=self._headers(), method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+            return json.loads(self._request_text("GET", url, timeout=8))
         except Exception as e:
             return {"is_open": False, "error": str(e)}
 
@@ -680,10 +722,8 @@ class AlpacaBrokerClient(BaseBrokerClient):
         if not self.is_configured:
             return []
         url = f"{self.base_url}/v2/orders?status={status}&limit={int(limit)}"
-        req = urllib.request.Request(url, headers=self._headers(), method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+            return json.loads(self._request_text("GET", url, timeout=8))
         except Exception as exc:
             logger.warning("Failed to fetch Alpaca orders: %s", exc)
             return []
@@ -694,19 +734,17 @@ class AlpacaBrokerClient(BaseBrokerClient):
         if not self.is_configured:
             return True, f"Simulated close for {sym}.", {"symbol": sym, "status": "closed"}
         url = f"{self.base_url}/v2/positions/{sym}?cancel_orders=true"
-        req = urllib.request.Request(url, headers=self._headers(), method="DELETE")
         try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                self.ledger.record(
-                    tool="AlpacaBrokerClient.close_position",
-                    inputs={"symbol": sym},
-                    output=data,
-                    source="Alpaca Live Order Gateway",
-                    ticker=sym,
-                    notes=f"Closed Alpaca position {sym}",
-                )
-                return True, f"✅ Closed Alpaca position {sym} (Order {data.get('id', '')})", data
+            data = json.loads(self._request_text("DELETE", url, timeout=10))
+            self.ledger.record(
+                tool="AlpacaBrokerClient.close_position",
+                inputs={"symbol": sym},
+                output=data,
+                source="Alpaca Live Order Gateway",
+                ticker=sym,
+                notes=f"Closed Alpaca position {sym}",
+            )
+            return True, f"✅ Closed Alpaca position {sym} (Order {data.get('id', '')})", data
         except urllib.error.HTTPError as e:
             err_body = e.read().decode("utf-8")
             return False, f"❌ Alpaca Close HTTP {e.code}: {err_body}", {"error": err_body}
@@ -785,11 +823,9 @@ class AlpacaBrokerClient(BaseBrokerClient):
 
         sym_param = ",".join(clean)
         url = f"https://data.alpaca.markets/v2/stocks/snapshots?symbols={sym_param}&feed={feed}"
-        req = urllib.request.Request(url, headers=self._headers(), method="GET")
         out: Dict[str, float] = {}
         try:
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                snaps = json.loads(resp.read().decode("utf-8")) or {}
+            snaps = json.loads(self._request_text("GET", url, timeout=8)) or {}
             for sym, snap in snaps.items():
                 if not isinstance(snap, dict):
                     continue

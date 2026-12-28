@@ -1570,10 +1570,12 @@ class PaperTradingEngine:
         self,
         provided_quotes: Dict[str, float],
         current_time: Optional[datetime.datetime] = None,
+        data: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """Execute eligible PENDING_OPEN / WORKING limit & stop orders and enforce SL/TP brackets."""
         events: List[Dict[str, Any]] = []
-        data = self.load_portfolio()
+        if data is None:
+            data = self.load_portfolio()
         open_orders = list(data.get("open_orders", []))
         remaining_orders: List[Dict[str, Any]] = []
         triggered_orders: List[Tuple[Dict[str, Any], float]] = []
@@ -1744,9 +1746,9 @@ class PaperTradingEngine:
                         d_cur["open_orders"] = cur_orders
                         self._sync_portfolio_totals(d_cur)
                         self.save_portfolio(d_cur)
+            data = self.load_portfolio()
 
         # Check Stop-Loss / Take-Profit bracket guards on currently open positions
-        data = self.load_portfolio()
         for pos in list(data.get("positions", [])):
             pid = pos["position_id"]
             side = str(pos.get("side", "BUY")).upper()
@@ -1787,6 +1789,7 @@ class PaperTradingEngine:
         current_date: Optional[datetime.date] = None,
         prefetched_corp_actions: Optional[Dict[str, Tuple[Any, Any]]] = None,
         prefetched_option_spots: Optional[Dict[str, float]] = None,
+        data: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Reconcile idempotent real-world events:
@@ -1800,7 +1803,9 @@ class PaperTradingEngine:
         today_iso = today.isoformat()
 
         # 1. Option Expiry Settlement
-        data = self.load_portfolio()
+        if data is None:
+            data = self.load_portfolio()
+        needs_reload = False
         for pos in list(data.get("positions", [])):
             if str(pos.get("asset_class", "")) != "Options":
                 continue
@@ -1832,6 +1837,7 @@ class PaperTradingEngine:
                         pos["position_id"], exit_price=round(intrinsic, 4), reason=exp_reason, _from_lifecycle=True
                     )
                     if c_ok:
+                        needs_reload = True
                         events.append({
                             "event": exp_reason,
                             "position_id": pos["position_id"],
@@ -1842,7 +1848,9 @@ class PaperTradingEngine:
 
         # 2. Corporate Actions (Live Dividends & Splits when live network fetch allowed)
         if allow_network_corp_actions:
-            data = self.load_portfolio()
+            if needs_reload:
+                data = self.load_portfolio()
+                needs_reload = False
             eq_syms = sorted({
                 str(p.get("symbol") or "").strip().upper()
                 for p in data.get("positions", [])
@@ -1919,7 +1927,8 @@ class PaperTradingEngine:
                     self.save_portfolio(data)
 
         # 3. Daily 3.0% Short Borrow Fee Accrual (idempotent per day) & Maintenance Margin Checks
-        data = self.load_portfolio()
+        if needs_reload:
+            data = self.load_portfolio()
         cash = float(data.get("cash_balance", INITIAL_PORTFOLIO_CASH))
         borrow_changed = False
         liquidations: List[Tuple[str, float, str]] = []
@@ -2112,57 +2121,60 @@ class PaperTradingEngine:
         Recalculate real-time mark-to-market valuations, fill crossed working orders / brackets,
         and reconcile dividends, splits, short borrow carry, margin calls, and option expirations.
         """
-        with self._portfolio_lock():
-            snap_data = self.load_portfolio()
-            snap_positions = list(snap_data.get("positions", []))
-            snap_open_orders = list(snap_data.get("open_orders", []))
-
         allow_network = quotes is None
-        if quotes is None and (snap_positions or snap_open_orders):
-            provided_quotes = self._batch_fetch_live_quotes(snap_positions, open_orders=snap_open_orders)
-        else:
-            provided_quotes = quotes or {}
-
         eff_lifecycle = self.real_brokerage_mode if run_lifecycle is None else bool(run_lifecycle)
         cur_day = current_time.date() if isinstance(current_time, datetime.datetime) else None
         prefetched_corp_actions: Optional[Dict[str, Tuple[Any, Any]]] = None
         prefetched_option_spots: Optional[Dict[str, float]] = None
-        if eff_lifecycle and allow_network and snap_positions:
-            prefetched_corp_actions = {}
-            prefetched_option_spots = {}
-            today_ref = cur_day or datetime.date.today()
-            opt_underlyings = set()
-            eq_syms = set()
-            for pos in snap_positions:
-                ac = str(pos.get("asset_class") or "Equities")
-                sym = str(pos.get("symbol") or "").strip().upper()
-                if ac == "Options":
-                    opt_meta = pos.get("option_meta") or {}
-                    exp_str = str(opt_meta.get("expiration") or "").strip()
-                    u_sym = str(opt_meta.get("underlying") or sym).strip().upper()
+        if allow_network:
+            with self._portfolio_lock():
+                snap_data = self.load_portfolio()
+                snap_positions = list(snap_data.get("positions", []))
+                snap_open_orders = list(snap_data.get("open_orders", []))
+
+            if snap_positions or snap_open_orders:
+                provided_quotes = self._batch_fetch_live_quotes(snap_positions, open_orders=snap_open_orders)
+            else:
+                provided_quotes = {}
+
+            if eff_lifecycle and snap_positions:
+                prefetched_corp_actions = {}
+                prefetched_option_spots = {}
+                today_ref = cur_day or datetime.date.today()
+                opt_underlyings = set()
+                eq_syms = set()
+                for pos in snap_positions:
+                    ac = str(pos.get("asset_class") or "Equities")
+                    sym = str(pos.get("symbol") or "").strip().upper()
+                    if ac == "Options":
+                        opt_meta = pos.get("option_meta") or {}
+                        exp_str = str(opt_meta.get("expiration") or "").strip()
+                        u_sym = str(opt_meta.get("underlying") or sym).strip().upper()
+                        try:
+                            if exp_str and u_sym and datetime.date.fromisoformat(exp_str) <= today_ref:
+                                opt_underlyings.add(u_sym)
+                        except Exception:
+                            pass
+                    elif ac in ("Equities", "Etfs") and sym:
+                        eq_syms.add(sym)
+                for u_sym in sorted(opt_underlyings):
+                    if float(provided_quotes.get(u_sym) or 0.0) > 0:
+                        continue
                     try:
-                        if exp_str and u_sym and datetime.date.fromisoformat(exp_str) <= today_ref:
-                            opt_underlyings.add(u_sym)
+                        fi_u = getattr(yf.Ticker(u_sym), "fast_info", None)
+                        prefetched_option_spots[u_sym] = float(
+                            getattr(fi_u, "last_price", None) or getattr(fi_u, "previous_close", None) or 0.0
+                        )
                     except Exception:
-                        pass
-                elif ac in ("Equities", "Etfs") and sym:
-                    eq_syms.add(sym)
-            for u_sym in sorted(opt_underlyings):
-                if float(provided_quotes.get(u_sym) or 0.0) > 0:
-                    continue
-                try:
-                    fi_u = getattr(yf.Ticker(u_sym), "fast_info", None)
-                    prefetched_option_spots[u_sym] = float(
-                        getattr(fi_u, "last_price", None) or getattr(fi_u, "previous_close", None) or 0.0
-                    )
-                except Exception:
-                    prefetched_option_spots[u_sym] = 0.0
-            for sym in sorted(eq_syms):
-                try:
-                    tkr = yf.Ticker(sym)
-                    prefetched_corp_actions[sym] = (getattr(tkr, "dividends", None), getattr(tkr, "splits", None))
-                except Exception:
-                    prefetched_corp_actions[sym] = (None, None)
+                        prefetched_option_spots[u_sym] = 0.0
+                for sym in sorted(eq_syms):
+                    try:
+                        tkr = yf.Ticker(sym)
+                        prefetched_corp_actions[sym] = (getattr(tkr, "dividends", None), getattr(tkr, "splits", None))
+                    except Exception:
+                        prefetched_corp_actions[sym] = (None, None)
+        else:
+            provided_quotes = quotes or {}
 
         with self._portfolio_lock():
             data = self.load_portfolio()
@@ -2193,23 +2205,43 @@ class PaperTradingEngine:
             _MTM_ALLOW_NETWORK_TLS.allow_network = allow_network
             try:
                 if eff_lifecycle:
+                    wo_mutated = False
                     if open_orders or positions:
-                        new_events.extend(
-                            self._process_working_orders_and_brackets(
-                                sane_quotes,
-                                current_time=current_time,
-                            )
-                        )
-                    new_events.extend(
-                        self._reconcile_real_world_lifecycle(
+                        wo_events = self._process_working_orders_and_brackets(
                             sane_quotes,
-                            allow_network_corp_actions=allow_network,
-                            current_date=cur_day,
-                            prefetched_corp_actions=prefetched_corp_actions,
-                            prefetched_option_spots=prefetched_option_spots,
+                            current_time=current_time,
+                            data=data,
                         )
+                        new_events.extend(wo_events)
+                        wo_mutated = any(
+                            ev.get("event") in (
+                                "WORKING_ORDER_FILLED",
+                                "WORKING_ORDER_REJECTED",
+                                "WORKING_ORDER_DEFERRED",
+                                "BRACKET_EXIT",
+                            )
+                            for ev in wo_events
+                        )
+                        if wo_mutated:
+                            data = self.load_portfolio()
+                    lc_events = self._reconcile_real_world_lifecycle(
+                        sane_quotes,
+                        allow_network_corp_actions=allow_network,
+                        current_date=cur_day,
+                        prefetched_corp_actions=prefetched_corp_actions,
+                        prefetched_option_spots=prefetched_option_spots,
+                        data=data,
                     )
-                    data = self.load_portfolio()
+                    new_events.extend(lc_events)
+                    if any(
+                        ev.get("event") in (
+                            "OPTION_EXPIRED_ITM",
+                            "OPTION_EXPIRED_WORTHLESS",
+                            "FORCED_MARGIN_LIQUIDATION",
+                        )
+                        for ev in lc_events
+                    ):
+                        data = self.load_portfolio()
                     positions = data.get("positions", [])
 
                 total_unrealized = 0.0

@@ -229,3 +229,42 @@ def test_company_name_resolution_for_paper_trading():
     assert lookup_primary_ticker("micron") == "MU"
     assert lookup_primary_ticker("apple") == "AAPL"
     assert lookup_primary_ticker("nvidia") == "NVDA"
+
+
+def test_mark_to_market_single_load_portfolio_with_explicit_quotes(tmp_path):
+    """Verify explicit-quote mark_to_market reads the portfolio from disk once (not 5-7 times)."""
+    import datetime
+    from unittest.mock import patch
+    from zoneinfo import ZoneInfo
+
+    engine = PaperTradingEngine(
+        portfolio_file=str(tmp_path / "pf_single_load.json"),
+        initial_capital=100000.0,
+        enforce_journal_gate=False,
+        real_brokerage_mode=True,
+    )
+    now_et = datetime.datetime(2026, 12, 17, 11, 0, tzinfo=ZoneInfo("America/New_York"))
+    ok, _, _ = engine.execute_trade(
+        "AAPL",
+        "Equities",
+        "BUY",
+        10.0,
+        200.0,
+        current_time=now_et,
+        enforce_market_hours=False,
+        queue_if_closed=False,
+    )
+    assert ok is True
+
+    orig_load = engine.load_portfolio
+    calls = [0]
+
+    def _counting_load():
+        calls[0] += 1
+        return orig_load()
+
+    with patch.object(engine, "load_portfolio", side_effect=_counting_load):
+        snap = engine.mark_to_market(quotes={"AAPL": 202.0}, current_time=now_et)
+
+    assert calls[0] == 1
+    assert snap["positions"][0]["current_price"] == 202.0

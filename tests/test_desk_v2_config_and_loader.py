@@ -195,3 +195,35 @@ def test_data_loader_populated_journal_and_corrupt_tolerance(tmp_path):
     assert load_shadow_trades(journal_dir=Path(tmp_path / "none")) == []
     assert load_promotion_scorecard(journal_dir=Path(tmp_path / "none"))["available"] is False
     assert len(load_trade_ledger_records(mode="paper", storage=storage)) == 1
+
+
+def test_desk_v2_config_mtime_cache_and_invalidation(tmp_path, monkeypatch):
+    cfg_path = tmp_path / "cached_desk_v2_config.json"
+    save_desk_v2_config(DeskV2Config(max_single_position_pct=0.07), cfg_path)
+
+    parse_calls = [0]
+    real_load = json.load
+
+    def _counting_load(fh, *args, **kwargs):
+        parse_calls[0] += 1
+        return real_load(fh, *args, **kwargs)
+
+    monkeypatch.setattr("tools.desk_config.json.load", _counting_load)
+
+    first = load_desk_v2_config(cfg_path, strict=True)
+    second = load_desk_v2_config(cfg_path, strict=True)
+    assert first.max_single_position_pct == pytest.approx(0.07)
+    assert second.max_single_position_pct == pytest.approx(0.07)
+    assert parse_calls[0] == 1
+
+    # In-place mutation must not poison the cache
+    first.enable_shadow_mode = False
+    third = load_desk_v2_config(cfg_path, strict=True)
+    assert third.enable_shadow_mode is True
+    assert parse_calls[0] == 1
+
+    # save_desk_v2_config invalidates cached entry immediately
+    save_desk_v2_config(DeskV2Config(max_single_position_pct=0.09), cfg_path)
+    fourth = load_desk_v2_config(cfg_path, strict=True)
+    assert fourth.max_single_position_pct == pytest.approx(0.09)
+    assert parse_calls[0] == 2

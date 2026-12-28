@@ -3511,7 +3511,7 @@ class AutoPortfolioManager:
             pre_fast_cb = dict(ap_state.get("daily_circuit_breakers") or {})
             try:
                 with _DEPLOY_LOCK:
-                    pf_state = self.engine.mark_to_market(quotes=fast_quotes, current_time=now_et)
+                    pf_state = self.engine.load_portfolio()
                     latest_ap = migrate_auto_pilot_state(
                         load_auto_pilot_state(self.state_path),
                         open_positions=pf_state.get("positions", []),

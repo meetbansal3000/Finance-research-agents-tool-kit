@@ -481,3 +481,58 @@ def test_fast_risk_daemon_strict_cloud_default_and_initial_capital_none(monkeypa
     assert captured_engine_kwargs["initial_capital"] is None
     assert len(created_engines) == 1
     assert created_engines[0].initial_capital == DEFAULT_STARTING_CAPITAL
+
+
+def test_alpaca_persistent_httpx_client_reuse_error_and_close(monkeypatch):
+    """Verify AlpacaBrokerClient reuses one persistent httpx.Client(http2=True, timeout=12.0), handles HTTP errors, and closes cleanly."""
+    import json
+    import httpx
+    import tools.broker_client as bc
+
+    created = []
+    requests_seen = []
+
+    class _FakeHttpxClient:
+        def __init__(self, *, http2=False, timeout=None):
+            self.http2 = http2
+            self.timeout = timeout
+            self.closed = False
+            created.append(self)
+
+        def request(self, method, url, *, headers=None, content=None, timeout=None):
+            requests_seen.append((method, url, headers, content, timeout))
+            if url.endswith("/v2/account"):
+                return httpx.Response(
+                    200,
+                    json={"status": "ACTIVE", "currency": "USD", "equity": "100000", "cash": "50000", "buying_power": "100000"},
+                )
+            if url.endswith("/v2/clock"):
+                return httpx.Response(200, json={"is_open": True})
+            if url.endswith("/v2/orders"):
+                return httpx.Response(422, content=json.dumps({"message": "bad order"}).encode("utf-8"))
+            return httpx.Response(200, json=[])
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(bc.httpx, "Client", _FakeHttpxClient)
+    monkeypatch.setattr(bc, "is_kill_switch_active", lambda: (False, ""))
+
+    client = AlpacaBrokerClient(is_paper=True, api_key="PKTEST123456", secret_key="SKTEST123456")
+    acct = client.get_account()
+    clk = client.get_clock()
+    assert acct["status"] == "ACTIVE" and acct["equity_usd"] == 100000.0
+    assert clk["is_open"] is True
+    assert len(created) == 1
+    assert created[0].http2 is True
+    assert created[0].timeout == 12.0
+    assert len(requests_seen) == 2
+
+    ok, msg, err = client.submit_order("AAPL", 1, "BUY", price=200.0)
+    assert ok is False
+    assert "Alpaca HTTP 422" in msg
+    assert "bad order" in err["error"]
+
+    client.close()
+    assert created[0].closed is True
+    assert client._http_client is None

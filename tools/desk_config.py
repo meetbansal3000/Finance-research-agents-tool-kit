@@ -24,6 +24,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DESK_V2_CONFIG_PATH = PROJECT_ROOT / "config" / "desk_v2_config.json"
 
 _TIME_HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+_CONFIG_CACHE_LOCK = threading.Lock()
+_CONFIG_CACHE: Dict[str, tuple[int, int, DeskV2Config]] = {}
 
 
 class SleeveConfig(BaseModel):
@@ -154,14 +156,25 @@ def load_desk_v2_config(
     if not norm_t.startswith(base_dir + os.sep):
         raise ValueError(f"Unsafe config path: {norm_t!r}")
     if not os.path.isfile(norm_t):
+        with _CONFIG_CACHE_LOCK:
+            _CONFIG_CACHE.pop(norm_t, None)
         if strict:
             raise FileNotFoundError(f"Desk V2 config file not found: {norm_t}")
         return DeskV2Config()
 
     try:
+        st = os.stat(norm_t)
+        cache_key = (st.st_mtime_ns, st.st_size)
+        with _CONFIG_CACHE_LOCK:
+            cached = _CONFIG_CACHE.get(norm_t)
+            if cached is not None and cached[0] == cache_key[0] and cached[1] == cache_key[1]:
+                return cached[2].model_copy(deep=True)
         with open(norm_t, "r", encoding="utf-8") as fh:
             raw = json.load(fh)
-        return validate_desk_v2_config(raw)
+        cfg = validate_desk_v2_config(raw)
+        with _CONFIG_CACHE_LOCK:
+            _CONFIG_CACHE[norm_t] = (cache_key[0], cache_key[1], cfg)
+        return cfg.model_copy(deep=True)
     except Exception as exc:
         if strict:
             raise
@@ -194,4 +207,6 @@ def save_desk_v2_config(
     with open(tmp_path, "w", encoding="utf-8") as fh:
         fh.write(json.dumps(payload, indent=2) + "\n")
     os.replace(tmp_path, target_path)
+    with _CONFIG_CACHE_LOCK:
+        _CONFIG_CACHE.pop(target_path, None)
     return Path(target_path)
