@@ -3355,14 +3355,15 @@ def render_meridian_multi_asset_desk():
                     st.metric("TCA Friction Paid", f"${m.get('total_tca_cost_usd', 0.0):,.2f}")
 
                 # Walk-Forward Efficiency (WFE) Card
-                wfe_val = wfe.get("wfe_ratio", 0.0)
+                wfe_val = wfe.get("wfe_ratio")
+                wfe_display = f"{float(wfe_val):.2f}" if wfe_val is not None else "N/A"
                 is_robust = wfe.get("robustness_verdict") == "ROBUST_EDGE"
                 badge_bg = "rgba(16,185,129,0.15)" if is_robust else "rgba(244,63,94,0.15)"
                 badge_fg = "#10B981" if is_robust else "#F43F5E"
                 st.markdown(f"""
                 <div style="background:{badge_bg}; border:1px solid {badge_fg}; border-radius:8px; padding:12px 18px; margin:14px 0;">
                     <div style="display:flex; justify-content:space-between; align-items:center;">
-                        <span style="font-weight:700; color:#F8FAFC; font-size:0.95rem;">🔬 Walk-Forward Out-of-Sample Efficiency (WFE Ratio): <span style="color:{badge_fg}; font-family:monospace; font-size:1.05rem;">{wfe_val:.2f}</span></span>
+                        <span style="font-weight:700; color:#F8FAFC; font-size:0.95rem;">🔬 Walk-Forward Out-of-Sample Efficiency (WFE Ratio): <span style="color:{badge_fg}; font-family:monospace; font-size:1.05rem;">{wfe_display}</span></span>
                         <span style="background:{badge_fg}; color:#0F172A; font-weight:800; font-size:0.75rem; padding:3px 10px; border-radius:4px;">{wfe.get('robustness_verdict', 'N/A')}</span>
                     </div>
                     <div style="font-size:0.80rem; color:#94A3B8; margin-top:4px;">

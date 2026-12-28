@@ -53,15 +53,59 @@ from tools.calc.portfolio_opt import PortfolioQPOptimizer
 # 1. INSTITUTIONAL METRICS CALCULATOR
 # =============================================================================
 
+MIN_VALID_IS_SHARPE_FOR_WFE = 0.25
+
+
+def _compute_walk_forward_efficiency(
+    is_sharpes: List[float],
+    oos_sharpes: List[float],
+    *,
+    is_sharpe_basis: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Compute bounded Walk-Forward Efficiency (WFE), Sharpe decay, and positive-fold rate."""
+    avg_is = float(np.mean(is_sharpes)) if is_sharpes else 0.0
+    avg_oos = float(np.mean(oos_sharpes)) if oos_sharpes else 0.0
+    sharpe_decay = round(avg_oos - avg_is, 4)
+    oos_pos_pct = (
+        round((sum(1 for s in oos_sharpes if s > 0.0) / len(oos_sharpes)) * 100.0, 2)
+        if oos_sharpes
+        else 0.0
+    )
+    if avg_is >= MIN_VALID_IS_SHARPE_FOR_WFE:
+        wfe_ratio: Optional[float] = round(max(-2.0, min(2.0, avg_oos / avg_is)), 4)
+        wfe_status = "VALID"
+        robustness_verdict = "ROBUST_EDGE" if wfe_ratio >= 0.50 else "POTENTIAL_OVERFIT"
+    else:
+        wfe_ratio = None
+        wfe_status = "INSUFFICIENT_IS_EDGE"
+        robustness_verdict = "INSUFFICIENT_IS_EDGE"
+    out: Dict[str, Any] = {
+        "in_sample_avg_sharpe": round(avg_is, 4),
+        "out_of_sample_avg_sharpe": round(avg_oos, 4),
+        "wfe_ratio": wfe_ratio,
+        "wfe_status": wfe_status,
+        "sharpe_decay": sharpe_decay,
+        "oos_positive_folds_pct": oos_pos_pct,
+        "robustness_verdict": robustness_verdict,
+    }
+    if is_sharpe_basis is not None:
+        out["benchmark_is_avg_sharpe"] = round(avg_is, 4)
+        out["is_sharpe_basis"] = is_sharpe_basis
+    return out
+
+
 def calculate_institutional_metrics(
     portfolio_series: Union[List[float], np.ndarray, pd.Series],
     benchmark_series: Optional[Union[List[float], np.ndarray, pd.Series]] = None,
     risk_free_rate_annual: float = 0.0425,
     trade_pnls: Optional[List[float]] = None,
-    tca_costs: Optional[List[float]] = None
+    tca_costs: Optional[List[float]] = None,
+    rf_series: Optional[pd.Series] = None,
 ) -> Dict[str, Any]:
     """
     Computes standard hedge fund and institutional performance metrics.
+    When `rf_series` (annualized decimal risk-free rate) is provided, it replaces the
+    constant `risk_free_rate_annual` fallback (default 0.0425).
     """
     p_vals = np.array(portfolio_series, dtype=float)
     if len(p_vals) < 2 or p_vals[0] <= 0:
@@ -104,7 +148,35 @@ def calculate_institutional_metrics(
     ann_vol_pct = daily_std * math.sqrt(trading_days_per_year) * 100.0
 
     # Downside deviation (semideviation below daily risk-free rate)
-    rf_daily = risk_free_rate_annual / trading_days_per_year
+    if rf_series is not None and len(rf_series) > 0:
+        if (
+            isinstance(portfolio_series, pd.Series)
+            and isinstance(portfolio_series.index, pd.DatetimeIndex)
+            and isinstance(rf_series.index, pd.DatetimeIndex)
+        ):
+            rf_clean = pd.to_numeric(rf_series, errors="coerce").sort_index()
+            p_dates = portfolio_series.index[1:]
+            rf_aligned = (
+                rf_clean.reindex(rf_clean.index.union(p_dates))
+                .ffill()
+                .bfill()
+                .reindex(p_dates)
+                .fillna(risk_free_rate_annual)
+                .to_numpy(dtype=float)
+            )
+        else:
+            rf_raw = pd.to_numeric(rf_series, errors="coerce").to_numpy(dtype=float)
+            if len(rf_raw) == len(p_vals):
+                rf_aligned = rf_raw[1:]
+            elif len(rf_raw) >= n_days:
+                rf_aligned = rf_raw[-n_days:]
+            else:
+                rf_aligned = np.full(n_days, risk_free_rate_annual, dtype=float)
+                rf_aligned[-len(rf_raw):] = rf_raw
+        rf_aligned = np.where(np.isfinite(rf_aligned), rf_aligned, risk_free_rate_annual)
+        rf_daily = rf_aligned / trading_days_per_year
+    else:
+        rf_daily = risk_free_rate_annual / trading_days_per_year
     excess_returns = daily_returns - rf_daily
     downside_diffs = np.minimum(0.0, excess_returns)
     downside_var = float(np.mean(downside_diffs ** 2))
@@ -476,9 +548,7 @@ class WalkForwardBacktester:
             tca_costs=tca_costs
         )
 
-        avg_is = float(np.mean(is_sharpes)) if is_sharpes else 0.0
-        avg_oos = float(np.mean(oos_sharpes)) if oos_sharpes else 0.0
-        wfe_ratio = (avg_oos / avg_is) if avg_is > 0 else 0.0
+        wfe_dict = _compute_walk_forward_efficiency(is_sharpes, oos_sharpes)
 
         return {
             "strategy": "EquityMomentumVolFilter",
@@ -487,12 +557,7 @@ class WalkForwardBacktester:
             "initial_capital_usd": self.initial_capital,
             "ending_capital_usd": round(daily_equity[-1], 2),
             "metrics": metrics,
-            "walk_forward_efficiency": {
-                "in_sample_avg_sharpe": round(avg_is, 2),
-                "out_of_sample_avg_sharpe": round(avg_oos, 2),
-                "wfe_ratio": round(wfe_ratio, 2),
-                "robustness_verdict": "ROBUST_EDGE" if wfe_ratio >= 0.50 else "POTENTIAL_OVERFIT"
-            },
+            "walk_forward_efficiency": wfe_dict,
             "windows": window_reports,
             "trades_log": trades_log,
             "daily_dates": daily_dates,
@@ -705,9 +770,7 @@ class WalkForwardBacktester:
             tca_costs=tca_costs
         )
 
-        avg_is = float(np.mean(is_sharpes)) if is_sharpes else 0.0
-        avg_oos = float(np.mean(oos_sharpes)) if oos_sharpes else 0.0
-        wfe_ratio = (avg_oos / avg_is) if avg_is > 0 else 0.0
+        wfe_dict = _compute_walk_forward_efficiency(is_sharpes, oos_sharpes)
 
         return {
             "strategy": "OptionsCreditSpreadCarry",
@@ -716,12 +779,7 @@ class WalkForwardBacktester:
             "initial_capital_usd": self.initial_capital,
             "ending_capital_usd": round(daily_equity[-1], 2),
             "metrics": metrics,
-            "walk_forward_efficiency": {
-                "in_sample_avg_sharpe": round(avg_is, 2),
-                "out_of_sample_avg_sharpe": round(avg_oos, 2),
-                "wfe_ratio": round(wfe_ratio, 2),
-                "robustness_verdict": "ROBUST_EDGE" if wfe_ratio >= 0.50 else "POTENTIAL_OVERFIT"
-            },
+            "walk_forward_efficiency": wfe_dict,
             "windows": window_reports,
             "trades_log": trades_log,
             "daily_dates": daily_dates,
@@ -847,9 +905,7 @@ class WalkForwardBacktester:
             tca_costs=tca_costs
         )
 
-        avg_is = float(np.mean(is_sharpes)) if is_sharpes else 0.0
-        avg_oos = float(np.mean(oos_sharpes)) if oos_sharpes else 0.0
-        wfe_ratio = (avg_oos / avg_is) if avg_is > 0 else 0.0
+        wfe_dict = _compute_walk_forward_efficiency(is_sharpes, oos_sharpes)
 
         return {
             "strategy": "MeanVarianceQP",
@@ -858,12 +914,7 @@ class WalkForwardBacktester:
             "initial_capital_usd": self.initial_capital,
             "ending_capital_usd": round(daily_equity[-1], 2),
             "metrics": metrics,
-            "walk_forward_efficiency": {
-                "in_sample_avg_sharpe": round(avg_is, 2),
-                "out_of_sample_avg_sharpe": round(avg_oos, 2),
-                "wfe_ratio": round(wfe_ratio, 2),
-                "robustness_verdict": "ROBUST_EDGE" if wfe_ratio >= 0.50 else "POTENTIAL_OVERFIT"
-            },
+            "walk_forward_efficiency": wfe_dict,
             "windows": window_reports,
             "daily_dates": daily_dates,
             "daily_equity": [round(v, 2) for v in daily_equity],
@@ -881,6 +932,7 @@ class WalkForwardBacktester:
         period: str = "3y",
         allow_synthetic_fallback: bool = False,
         autopilot_config: Optional[Dict[str, Any]] = None,
+        rf_series: Optional[pd.Series] = None,
     ) -> Dict[str, Any]:
         """Run zero-lookahead multi-fold walk-forward validation through AutoPortfolioManager + TCAModelV2."""
         from zoneinfo import ZoneInfo
@@ -971,7 +1023,8 @@ class WalkForwardBacktester:
         daily_equity: List[float] = [capital]
         daily_bench: List[float] = [capital]
         daily_dates: List[str] = [str(common_idx[splits[0][1][0]])[:10]]
-        is_sharpes: List[float] = []
+        equity_index: List[Any] = [common_idx[splits[0][1][0]]]
+        benchmark_is_sharpes: List[float] = []
         oos_sharpes: List[float] = []
         window_reports: List[Dict[str, Any]] = []
         all_trade_pnls: List[float] = []
@@ -987,10 +1040,10 @@ class WalkForwardBacktester:
                 if tr_rets:
                     port_is = np.mean(np.column_stack(tr_rets), axis=1)
                     is_std = float(np.std(port_is, ddof=1)) if len(port_is) > 1 else 0.015
-                    is_sharpe = float(((np.mean(port_is) - 0.0425 / 252.0) / max(1e-6, is_std)) * math.sqrt(252.0))
+                    benchmark_is_sharpe = float(((np.mean(port_is) - 0.0425 / 252.0) / max(1e-6, is_std)) * math.sqrt(252.0))
                 else:
-                    is_sharpe = 0.0
-                is_sharpes.append(is_sharpe)
+                    benchmark_is_sharpe = 0.0
+                benchmark_is_sharpes.append(benchmark_is_sharpe)
 
                 fold_dir = os.path.join(tmp_root, f"fold_{fold_idx}")
                 os.makedirs(fold_dir, exist_ok=True)
@@ -1035,32 +1088,43 @@ class WalkForwardBacktester:
 
                 fold_eq: List[float] = [fold_start_cap]
                 for d_idx in range(te_s, te_e):
+                    if d_idx < 1:
+                        continue
                     ts = common_idx[d_idx]
-                    ts_dt = ts.to_pydatetime() if hasattr(ts, "to_pydatetime") else datetime.datetime.combine(ts, datetime.time(15, 0))
-                    now_et = (ts_dt.replace(tzinfo=et_tz) if ts_dt.tzinfo is None else ts_dt.astimezone(et_tz)).replace(hour=14, minute=30)
+                    ts_dt = ts.to_pydatetime() if hasattr(ts, "to_pydatetime") else datetime.datetime.combine(ts, datetime.time(9, 35))
+                    bar_et = ts_dt.replace(tzinfo=et_tz) if ts_dt.tzinfo is None else ts_dt.astimezone(et_tz)
+                    open_et = bar_et.replace(hour=9, minute=35, second=0, microsecond=0)
+                    close_et = bar_et.replace(hour=16, minute=0, second=0, microsecond=0)
 
-                    quotes: Dict[str, float] = {}
+                    # Strictly prior bars [:d_idx] for signal generation; execute at d_idx Open; mark at d_idx Close.
+                    open_quotes: Dict[str, float] = {}
+                    close_quotes: Dict[str, float] = {}
                     daily_slice: Dict[str, pd.DataFrame] = {}
                     intraday_slice: Dict[str, pd.DataFrame] = {}
                     for t in valid_tickers:
-                        sub = frames[t].iloc[: d_idx + 1]
-                        quotes[t] = float(sub["Close"].iloc[-1])
-                        daily_slice[t] = sub.tail(120)
-                        intraday_slice[t] = sub.tail(60)
+                        hist = frames[t].iloc[:d_idx]
+                        daily_slice[t] = hist.tail(120)
+                        intraday_slice[t] = hist.tail(60)
+                        open_quotes[t] = float(frames[t]["Open"].iloc[d_idx])
+                        close_quotes[t] = float(frames[t]["Close"].iloc[d_idx])
 
-                    res = mgr.run_cycle(
+                    mgr.run_cycle(
                         execute_trades=True,
                         force_after_hours=True,
-                        quotes_override=quotes,
+                        quotes_override=open_quotes,
                         daily_ohlcv_override=daily_slice,
                         intraday_ohlcv_override=intraday_slice,
-                        now_et_override=now_et,
+                        now_et_override=open_et,
+                        long_candidates=valid_tickers,
+                        short_candidates=[],
                     )
-                    eq_now = float(res.get("total_equity") or fold_eq[-1])
+                    close_pf = pe.mark_to_market(quotes=close_quotes, current_time=close_et)
+                    eq_now = float(close_pf.get("total_equity") or fold_eq[-1])
                     fold_eq.append(eq_now)
                     daily_equity.append(eq_now)
                     daily_bench.append(self.initial_capital * (float(bench_close[d_idx]) / initial_bench_p))
                     daily_dates.append(str(ts)[:10])
+                    equity_index.append(ts)
 
                 capital = fold_eq[-1]
                 pf_end = pe.load_portfolio()
@@ -1077,21 +1141,30 @@ class WalkForwardBacktester:
                     "fold": fold_idx + 1,
                     "train_dates": f"{str(common_idx[tr_s])[:10]} to {str(common_idx[tr_e - 1])[:10]}",
                     "test_dates": f"{str(common_idx[te_s])[:10]} to {str(common_idx[te_e - 1])[:10]}",
-                    "in_sample_sharpe": round(is_sharpe, 2),
-                    "out_of_sample_sharpe": round(oos_sharpe, 2),
+                    "benchmark_is_sharpe": round(benchmark_is_sharpe, 4),
+                    "is_sharpe": None,
+                    "out_of_sample_sharpe": round(oos_sharpe, 4),
                     "out_of_sample_return_pct": round(((fold_eq[-1] - fold_start_cap) / max(1.0, fold_start_cap)) * 100.0, 2),
                     "closed_trades": len(closed),
                 })
 
+        equity_series = (
+            pd.Series(daily_equity, index=pd.DatetimeIndex(equity_index))
+            if rf_series is not None
+            else daily_equity
+        )
         metrics = calculate_institutional_metrics(
-            portfolio_series=daily_equity,
+            portfolio_series=equity_series,
             benchmark_series=daily_bench,
             trade_pnls=all_trade_pnls,
             tca_costs=all_tca_costs,
+            rf_series=rf_series,
         )
-        avg_is = float(np.mean(is_sharpes)) if is_sharpes else 0.0
-        avg_oos = float(np.mean(oos_sharpes)) if oos_sharpes else 0.0
-        wfe_ratio = round((avg_oos / avg_is), 4) if avg_is > 0 else 0.0
+        wfe_dict = _compute_walk_forward_efficiency(
+            benchmark_is_sharpes,
+            oos_sharpes,
+            is_sharpe_basis="benchmark_equal_weight_universe",
+        )
         net_alpha = round(float(metrics["total_return_pct"]) - float(metrics["benchmark_return_pct"]), 2)
         return {
             "strategy": "AutoPortfolioManager_WalkForward",
@@ -1101,12 +1174,7 @@ class WalkForwardBacktester:
             "initial_capital_usd": self.initial_capital,
             "ending_capital_usd": round(daily_equity[-1], 2),
             "metrics": metrics,
-            "walk_forward_efficiency": {
-                "in_sample_avg_sharpe": round(avg_is, 2),
-                "out_of_sample_avg_sharpe": round(avg_oos, 2),
-                "wfe_ratio": wfe_ratio,
-                "robustness_verdict": "ROBUST_EDGE" if wfe_ratio >= 0.50 else "POTENTIAL_OVERFIT",
-            },
+            "walk_forward_efficiency": wfe_dict,
             "net_alpha_vs_spy_pct": net_alpha,
             "total_trades": len(all_trade_pnls),
             "total_tca_cost_usd": round(sum(all_tca_costs), 2),
@@ -1310,6 +1378,7 @@ def run_autopilot_walk_forward(
     period: str = "3y",
     allow_synthetic_fallback: bool = False,
     autopilot_config: Optional[Dict[str, Any]] = None,
+    rf_series: Optional[pd.Series] = None,
 ) -> Dict[str, Any]:
     """Convenience entrypoint delegating to `WalkForwardBacktester.run_autopilot_walk_forward`."""
     return WalkForwardBacktester(initial_capital=initial_capital).run_autopilot_walk_forward(
@@ -1322,4 +1391,5 @@ def run_autopilot_walk_forward(
         period=period,
         allow_synthetic_fallback=allow_synthetic_fallback,
         autopilot_config=autopilot_config,
+        rf_series=rf_series,
     )

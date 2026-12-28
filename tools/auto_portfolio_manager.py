@@ -1586,8 +1586,8 @@ class AutoPortfolioManager:
         if long_candidates is None and short_candidates is None and ohlcv_daily_map is None and getattr(cfg, "enable_dynamic_watchlist", True):
             longs, shorts, _ = self.get_active_candidate_universe(cfg)
         else:
-            longs = list(long_candidates or DEFAULT_LONG_CANDIDATES)
-            shorts = list(short_candidates or DEFAULT_SHORT_CANDIDATES)
+            longs = list(DEFAULT_LONG_CANDIDATES) if long_candidates is None else list(long_candidates)
+            shorts = list(DEFAULT_SHORT_CANDIDATES) if short_candidates is None else list(short_candidates)
         if getattr(cfg, "enable_leveraged_etfs", False) and long_candidates is None:
             longs = list(dict.fromkeys(longs + DEFAULT_LEVERAGED_ETF_CANDIDATES))
         open_syms = open_equity_symbols or set()
@@ -2894,6 +2894,8 @@ class AutoPortfolioManager:
         now_et_override: Optional[datetime.datetime] = None,
         regime_override: Optional[Dict[str, Any]] = None,
         macro_signals_override: Optional[Dict[str, Dict[str, Any]]] = None,
+        long_candidates: Optional[List[str]] = None,
+        short_candidates: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """
         Run a full mark-to-market -> chart risk evaluation -> exit -> deploy cycle.
@@ -3004,6 +3006,8 @@ class AutoPortfolioManager:
             }
 
             opportunities = self.scan_opportunities(
+                long_candidates=long_candidates,
+                short_candidates=short_candidates,
                 open_equity_symbols=open_eq_syms,
                 ohlcv_daily_map=daily_ohlcv_override,
                 cfg=cfg,
@@ -3071,18 +3075,24 @@ class AutoPortfolioManager:
                 }
                 for op in opportunities:
                     op["already_open"] = str(op.get("ticker") or "").upper() in fresh_open_eq
-                if quotes_override is None and allow_exec and opportunities:
-                    top_syms = [
-                        str(op.get("ticker") or "").upper()
-                        for op in opportunities[:15]
-                        if op.get("ticker") and not op.get("already_open")
-                    ]
-                    if top_syms:
-                        fresh_spots = self.fetch_fast_spots(top_syms)
+                if allow_exec and opportunities:
+                    if quotes_override is None:
+                        top_syms = [
+                            str(op.get("ticker") or "").upper()
+                            for op in opportunities[:15]
+                            if op.get("ticker") and not op.get("already_open")
+                        ]
+                        if top_syms:
+                            fresh_spots = self.fetch_fast_spots(top_syms)
+                            for op in opportunities:
+                                t_sym = str(op.get("ticker") or "").upper()
+                                if float(fresh_spots.get(t_sym) or 0.0) > 0:
+                                    op["spot_price"] = float(fresh_spots[t_sym])
+                    else:
                         for op in opportunities:
                             t_sym = str(op.get("ticker") or "").upper()
-                            if float(fresh_spots.get(t_sym) or 0.0) > 0:
-                                op["spot_price"] = float(fresh_spots[t_sym])
+                            if float(quotes_override.get(t_sym) or 0.0) > 0:
+                                op["spot_price"] = float(quotes_override[t_sym])
 
                 eligible_pairs, reasoning_audits = self._audit_opportunities(
                     opportunities=opportunities,
@@ -3365,6 +3375,8 @@ class AutoPortfolioManager:
         now_et_override: Optional[datetime.datetime] = None,
         regime_override: Optional[Dict[str, Any]] = None,
         macro_signals_override: Optional[Dict[str, Dict[str, Any]]] = None,
+        long_candidates: Optional[List[str]] = None,
+        short_candidates: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """
         Ultra-low-latency Fast Risk Tick (<500ms warm):

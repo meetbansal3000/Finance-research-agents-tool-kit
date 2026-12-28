@@ -341,7 +341,12 @@ def evaluate_promotion_scorecard(
         "walk_forward": (
             {
                 "available": True,
-                "wfe_ratio": float((walk_forward_summary.get("walk_forward_efficiency") or {}).get("wfe_ratio", 0.0) or 0.0),
+                "wfe_ratio": (
+                    float((walk_forward_summary.get("walk_forward_efficiency") or {}).get("wfe_ratio"))
+                    if (walk_forward_summary.get("walk_forward_efficiency") or {}).get("wfe_ratio") is not None
+                    else None
+                ),
+                "wfe_status": (walk_forward_summary.get("walk_forward_efficiency") or {}).get("wfe_status"),
                 "net_alpha_vs_spy_pct": float(walk_forward_summary.get("net_alpha_vs_spy_pct", 0.0) or 0.0),
                 "sharpe_ratio": float((walk_forward_summary.get("metrics") or {}).get("sharpe_ratio", 0.0) or 0.0),
                 "total_trades": int(walk_forward_summary.get("total_trades", 0) or 0),
