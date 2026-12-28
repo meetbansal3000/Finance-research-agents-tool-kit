@@ -149,3 +149,74 @@ def test_eod_report_reconciles_positions_and_daemon_eod_is_idempotent(tmp_path):
     # Second call on same date must be skipped idempotently
     run2 = maybe_run_eod_reconciliation(_MockMgr(), now_et=eod_dt + datetime.timedelta(minutes=5), journal_dir=j_dir, output_dir=out_dir, skip_alpaca_api=True)
     assert run2["ran"] is False and run2["reason"] == "ALREADY_GENERATED"
+
+
+def test_bracket_exit_mirrors_close_to_alpaca_in_fast_tick_and_cycle(tmp_path, monkeypatch):
+    from tools.auto_portfolio_manager import AutoPilotConfig, AutoPortfolioManager
+
+    et_tz = ZoneInfo("America/New_York")
+    open_dt = datetime.datetime(2026, 11, 24, 11, 0, tzinfo=et_tz)
+
+    for mode in ("fast_tick", "run_cycle"):
+        sub_dir = tmp_path / mode
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        pe = PaperTradingEngine(
+            portfolio_file=str(sub_dir / "pf.json"),
+            initial_capital=100_000.0,
+            enforce_journal_gate=False,
+            journal_csv_path=str(sub_dir / "journal.csv"),
+            real_brokerage_mode=True,
+        )
+        ok, _, pos = pe.execute_trade(
+            symbol="AAPL",
+            asset_class="Equities",
+            side="BUY",
+            quantity=10.0,
+            price=100.0,
+            stop_loss_price=95.0,
+            current_time=open_dt,
+        )
+        assert ok is True
+
+        mgr = AutoPortfolioManager(
+            engine=pe,
+            config_path=str(sub_dir / "cfg.json"),
+            state_path=str(sub_dir / "state.json"),
+            log_path=str(sub_dir / "log.jsonl"),
+            desk_v2_config=DeskV2Config(enable_macro_regime_gate=False),
+            blocked_trades_log_path=str(sub_dir / "blocked.jsonl"),
+            shadow_trades_log_path=str(sub_dir / "shadow.jsonl"),
+        )
+        mgr.update_config(AutoPilotConfig(
+            enabled=True,
+            mirror_to_alpaca=True,
+            allow_after_hours_paper=True,
+            auto_deploy_cash=False,
+            enable_ai_committee_gate=False,
+            enable_news_due_diligence=False,
+            enable_news_discovery=False,
+            enable_dynamic_watchlist=False,
+        ))
+        monkeypatch.setattr(mgr, "_is_live_portfolio_engine", lambda: True)
+        monkeypatch.setattr(mgr, "fetch_fast_spots", lambda syms: {"AAPL": 90.0})
+        monkeypatch.setattr(pe, "_batch_fetch_live_quotes", lambda positions, open_orders=None: {"AAPL": 90.0})
+        monkeypatch.setattr(mgr, "scan_opportunities", lambda **kwargs: [])
+        monkeypatch.setattr(mgr, "analyze_invested_charts", lambda **kwargs: {"evaluations": [], "chart_frames": {}, "chart_signals": {}})
+
+        mirrored_closes = []
+        monkeypatch.setattr(
+            mgr,
+            "_mirror_close_to_alpaca",
+            lambda sym, broker=None: (mirrored_closes.append(sym) or True, f"closed {sym}"),
+        )
+
+        if mode == "fast_tick":
+            res = mgr.run_fast_tick(quotes_override=None, now_et_override=open_dt)
+        else:
+            res = mgr.run_cycle(quotes_override=None, now_et_override=open_dt)
+
+        assert mirrored_closes == ["AAPL"]
+        actions_list = res.get("actions_taken", res.get("actions", []))
+        bracket_actions = [a for a in actions_list if a.get("trigger_type") == "BRACKET_EXIT"]
+        assert len(bracket_actions) == 1
+        assert bracket_actions[0]["alpaca_mirror"]["ok"] is True

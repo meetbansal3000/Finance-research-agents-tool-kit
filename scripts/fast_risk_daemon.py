@@ -96,9 +96,10 @@ def _execute_slow_scan_and_chart(
         }
     else:
         try:
+            strict_cloud = os.getenv("STRICT_CLOUD", "false").strip().lower() in ("1", "true", "yes")
             chart_cycle_res = run_chart_strategy_cycle(
                 paper_engine=mgr.engine,
-                strict_cloud=True,
+                strict_cloud=strict_cloud,
                 enable_vision=False,
                 now_utc=now_et_override,
                 allow_after_hours=bool(cfg.allow_after_hours_paper),
@@ -361,7 +362,7 @@ def main() -> None:
             logger.warning("Failed to remove stale stop flag %s: %s", STOP_FLAG_PATH, exc)
 
     pe = PaperTradingEngine(
-        initial_capital=1_000_000.0,
+        initial_capital=None,
         currency="USD",
         max_position_size_pct=0.20,
         enforce_journal_gate=True,

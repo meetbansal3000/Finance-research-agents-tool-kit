@@ -333,3 +333,151 @@ def test_dashboard_quote_unavailable_blocks_order():
     assert len(missing_tickers) == 1
     # Ensure no 100.0 fallback was assigned
     assert live_quotes["UNKNOWN_TICKER"]["price"] is None
+
+
+def test_alpaca_submit_order_run_id_none_distinct_and_explicit_deterministic(monkeypatch):
+    """Two submit_order calls with run_id=None produce distinct client_order_ids; explicit run_id stays deterministic."""
+    monkeypatch.delenv("APCA_API_KEY_ID", raising=False)
+    monkeypatch.delenv("APCA_API_SECRET_KEY", raising=False)
+    monkeypatch.setattr("tools.broker_client.is_kill_switch_active", lambda: (False, ""))
+
+    class _DummyStorage:
+        def record_trade(self, _payload):
+            return None
+
+    monkeypatch.setattr("tools.broker_client.get_storage", lambda: _DummyStorage())
+
+    client = AlpacaBrokerClient(is_paper=True, api_key="", secret_key="")
+
+    ok1, _, res1 = client.submit_order(
+        symbol="AAPL",
+        quantity=10.0,
+        side="buy",
+        order_type="market",
+        price=200.0,
+        run_id=None,
+    )
+    ok2, _, res2 = client.submit_order(
+        symbol="AAPL",
+        quantity=10.0,
+        side="buy",
+        order_type="market",
+        price=200.0,
+        run_id=None,
+    )
+    assert ok1 is True and ok2 is True
+    assert res1["client_order_id"] != res2["client_order_id"]
+    assert len(res1["client_order_id"]) <= 48
+    assert len(res2["client_order_id"]) <= 48
+
+    ok3, _, res3 = client.submit_order(
+        symbol="AAPL",
+        quantity=10.0,
+        side="buy",
+        order_type="market",
+        price=200.0,
+        run_id="   ",
+    )
+    assert ok3 is True
+    assert res3["client_order_id"] not in (res1["client_order_id"], res2["client_order_id"])
+
+    ok4, _, res4 = client.submit_order(
+        symbol="AAPL",
+        quantity=10.0,
+        side="buy",
+        order_type="market",
+        price=200.0,
+        run_id="deterministic-run-42",
+    )
+    ok5, _, res5 = client.submit_order(
+        symbol="AAPL",
+        quantity=10.0,
+        side="buy",
+        order_type="market",
+        price=200.0,
+        run_id="deterministic-run-42",
+    )
+    assert ok4 is True and ok5 is True
+    assert res4["client_order_id"] == res5["client_order_id"]
+
+
+def test_fast_risk_daemon_strict_cloud_default_and_initial_capital_none(monkeypatch, tmp_path):
+    """Verify fast_risk_daemon defaults STRICT_CLOUD to false and passes initial_capital=None to PaperTradingEngine."""
+    import sys
+    from types import SimpleNamespace
+    import scripts.fast_risk_daemon as daemon
+    from tools.paper_trading import DEFAULT_STARTING_CAPITAL
+
+    captured_strict_cloud = []
+
+    class _DummyMgr:
+        def __init__(self, engine=None):
+            self.engine = engine
+
+        def get_config(self):
+            return SimpleNamespace(
+                enabled=False,
+                allow_after_hours_paper=False,
+                fast_tick_seconds=2,
+                slow_scan_seconds=60,
+            )
+
+        def get_desk_v2_config(self):
+            return SimpleNamespace(eod_entry_cutoff_et="15:25")
+
+        def run_slow_scan(self, **_kwargs):
+            return {"status": "OK"}
+
+    monkeypatch.setattr(daemon, "is_kill_switch_active", lambda: (False, ""))
+    monkeypatch.setattr(daemon, "is_eod_entry_cutoff_active", lambda **_kwargs: (False, ""))
+
+    def _fake_chart_cycle(**kwargs):
+        captured_strict_cloud.append(kwargs.get("strict_cloud"))
+        return {"ok": True, "status": "OK", "results": []}
+
+    monkeypatch.setattr(daemon, "run_chart_strategy_cycle", _fake_chart_cycle)
+
+    monkeypatch.delenv("STRICT_CLOUD", raising=False)
+    daemon._execute_slow_scan_and_chart(_DummyMgr(engine=object()))
+    assert captured_strict_cloud[-1] is False
+
+    monkeypatch.setenv("STRICT_CLOUD", "true")
+    daemon._execute_slow_scan_and_chart(_DummyMgr(engine=object()))
+    assert captured_strict_cloud[-1] is True
+
+    captured_engine_kwargs = {}
+    created_engines = []
+
+    def _fake_engine_factory(**kwargs):
+        captured_engine_kwargs.update(kwargs)
+        eng = PaperTradingEngine(
+            portfolio_file=str(tmp_path / "daemon_pf.json"),
+            **kwargs,
+        )
+        created_engines.append(eng)
+        return eng
+
+    class _DummyStream:
+        is_configured = False
+
+        def stop(self):
+            return None
+
+    monkeypatch.setattr(daemon, "PaperTradingEngine", _fake_engine_factory)
+    monkeypatch.setattr(daemon, "AutoPortfolioManager", _DummyMgr)
+    monkeypatch.setattr(daemon, "get_alpaca_stream", lambda: _DummyStream())
+    monkeypatch.setattr(
+        daemon,
+        "run_daemon_iteration",
+        lambda **_kwargs: {"last_slow_ts": 1.0, "ticks": 1, "result": {}},
+    )
+    monkeypatch.setattr(daemon, "save_fast_daemon_status", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(daemon, "STOP_FLAG_PATH", str(tmp_path / "fast_daemon.stop"))
+    monkeypatch.setattr(daemon, "PID_LOCK_PATH", str(tmp_path / "fast_daemon.pid.lock"))
+    monkeypatch.setattr(sys, "argv", ["fast_risk_daemon.py", "--once", "--no-telegram-bot"])
+
+    daemon.main()
+    assert "initial_capital" in captured_engine_kwargs
+    assert captured_engine_kwargs["initial_capital"] is None
+    assert len(created_engines) == 1
+    assert created_engines[0].initial_capital == DEFAULT_STARTING_CAPITAL

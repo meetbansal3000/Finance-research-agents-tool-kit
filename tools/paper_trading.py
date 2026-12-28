@@ -389,6 +389,26 @@ class PaperTradingEngine:
             return (ac, sym, c_sym)
         return (ac, sym)
 
+    @staticmethod
+    def _scale_tca_for_multiplier(tca: Dict[str, Any], mult: float) -> Dict[str, Any]:
+        """Scale per-share spread/slippage TCA fields by contract multiplier for Options."""
+        if not tca or abs(float(mult or 1.0) - 1.0) < 1e-9:
+            return tca
+        m = float(mult)
+        scaled = dict(tca)
+        comm_fees = round(float(scaled.get("commission_and_clearing_fees_usd", 0.0) or 0.0), 2)
+        spread_usd = round(float(scaled.get("half_spread_cost_usd", 0.0) or 0.0) * m, 2)
+        slip_usd = round(float(scaled.get("market_impact_slippage_usd", 0.0) or 0.0) * m, 2)
+        notional_usd = round(float(scaled.get("notional_usd", 0.0) or 0.0) * m, 2)
+        total_fric = round(comm_fees + spread_usd + slip_usd, 2)
+        scaled["half_spread_cost_usd"] = spread_usd
+        scaled["market_impact_slippage_usd"] = slip_usd
+        scaled["notional_usd"] = notional_usd
+        scaled["total_friction_usd"] = total_fric
+        if notional_usd > 0:
+            scaled["friction_basis_points"] = round((total_fric / notional_usd) * 10000.0, 2)
+        return scaled
+
     @classmethod
     def _has_duplicate_active_symbol(
         cls,
@@ -397,9 +417,15 @@ class PaperTradingEngine:
         asset_class: str,
         symbol: str,
         contract_symbol: Optional[str] = None,
+        exclude_order_id: Optional[str] = None,
     ) -> bool:
         target_key = cls._build_dedup_key(asset_class, symbol, contract_symbol)
+        excl_oid = str(exclude_order_id).strip() if exclude_order_id else ""
         for existing in list(data.get("positions", [])) + list(data.get("open_orders", [])):
+            if excl_oid and str(existing.get("order_id") or "").strip() == excl_oid and "position_id" not in existing:
+                continue
+            if excl_oid and str(existing.get("order_id") or "").strip() == excl_oid and existing in (data.get("open_orders") or []):
+                continue
             ex_key = cls._build_dedup_key(
                 existing.get("asset_class", "Equities"),
                 existing.get("symbol", ""),
@@ -469,6 +495,7 @@ class PaperTradingEngine:
         trade_uuid: Optional[str] = None,
         signal_source: Optional[str] = None,
         horizon: Optional[str] = None,
+        exclude_order_id: Optional[str] = None,
     ) -> Tuple[bool, str, Dict[str, Any]]:
         """
         Execute an order mirroring real live market conditions:
@@ -643,13 +670,16 @@ class PaperTradingEngine:
         effective_px = tca["effective_price"]
 
         # Ensure limit order does not execute worse than limit price
+        limit_clamped = False
         if clean_type == "limit":
             if clean_side == "BUY" and effective_px > eff_limit_px:
                 effective_px = eff_limit_px
                 tca["effective_price"] = effective_px
+                limit_clamped = True
             elif clean_side == "SELL" and effective_px < eff_limit_px:
                 effective_px = eff_limit_px
                 tca["effective_price"] = effective_px
+                limit_clamped = True
 
         with self._portfolio_lock():
             data = self.load_portfolio()
@@ -658,6 +688,7 @@ class PaperTradingEngine:
                 asset_class=clean_asset,
                 symbol=sym,
                 contract_symbol=contract_symbol,
+                exclude_order_id=exclude_order_id,
             ):
                 return False, f"Duplicate signal blocked: {sym} already has an active position or open order.", {
                     "status": "REJECTED_DUPLICATE_SYMBOL",
@@ -670,6 +701,22 @@ class PaperTradingEngine:
             curr_sym = data.get("currency_symbol", get_currency_symbol(curr_code))
             cash = float(data.get("cash_balance", self.initial_capital))
             buying_power = float(data.get("buying_power", cash))
+            if exclude_order_id:
+                excl_oid = str(exclude_order_id).strip()
+                excl_orders = [
+                    o for o in data.get("open_orders", [])
+                    if str(o.get("order_id") or "").strip() == excl_oid
+                ]
+                if excl_orders:
+                    excl_reserved = round(sum(float(o.get("estimated_cost", 0.0) or 0.0) for o in excl_orders), 2)
+                    total_reserved = round(sum(float(o.get("estimated_cost", 0.0) or 0.0) for o in data.get("open_orders", [])), 2)
+                    rem_reserved = round(max(0.0, total_reserved - excl_reserved), 2)
+                    if self.max_leverage > 1.0:
+                        tot_eq_bp = float(data.get("total_equity", cash))
+                        tot_open_bp = float(data.get("total_open_value", 0.0))
+                        buying_power = round(max(0.0, (tot_eq_bp * self.max_leverage) - tot_open_bp - rem_reserved), 2)
+                    else:
+                        buying_power = round(max(0.0, cash - rem_reserved), 2)
 
             # Determine capital commitment / margin
             price_for_cost = effective_px if eff_apply_tca else px
@@ -678,7 +725,14 @@ class PaperTradingEngine:
             fee_sign = -1.0 if clean_side == "SELL" else 1.0
             if clean_asset == "Options":
                 mult = 100.0 if mult == 1.0 else mult
-                cost = round(fill_qty * price_for_cost * mult + fee_sign * fee_for_cost, 2)
+                if eff_apply_tca:
+                    tca = self._scale_tca_for_multiplier(tca, mult)
+                if eff_apply_tca and not limit_clamped:
+                    cost = round(fill_qty * px * mult + fee_sign * float(tca.get("total_friction_usd", 0.0) or 0.0), 2)
+                else:
+                    cost = round(fill_qty * price_for_cost * mult + fee_sign * fee_for_cost, 2)
+                    if eff_apply_tca and limit_clamped:
+                        tca["total_friction_usd"] = round(abs(cost - fill_qty * px * mult), 2)
             elif clean_asset == "Futures":
                 # For futures, margin_per_unit is the exchange initial margin
                 margin_unit = margin_per_unit if margin_per_unit > 0 else (price_for_cost * mult * 0.10)
@@ -688,7 +742,12 @@ class PaperTradingEngine:
                 cost = round(fill_qty * price_for_cost * margin_rate + fee_for_cost, 2)
             else:
                 # Equities / ETFs / Bonds
-                cost = round(fill_qty * price_for_cost * mult + fee_sign * fee_for_cost, 2)
+                if eff_apply_tca and not limit_clamped:
+                    cost = round(fill_qty * px * mult + fee_sign * float(tca.get("total_friction_usd", 0.0) or 0.0), 2)
+                else:
+                    cost = round(fill_qty * price_for_cost * mult + fee_sign * fee_for_cost, 2)
+                    if eff_apply_tca and limit_clamped:
+                        tca["total_friction_usd"] = round(abs(cost - fill_qty * px * mult), 2)
 
             # 6. Mandatory Journal Gate Verification
             gate_active = self.enforce_journal_gate if enforce_journal_gate is None else enforce_journal_gate
@@ -1131,6 +1190,8 @@ class PaperTradingEngine:
                         average_daily_volume=adv,
                     )
                 px = float(exit_tca.get("effective_price") or benchmark_px)
+                if asset_class == "Options" and mult != 1.0:
+                    exit_tca = self._scale_tca_for_multiplier(exit_tca, mult)
                 exit_fees = float(exit_tca.get("commission_and_clearing_fees_usd") or 0.0)
             exit_tca_total = float(exit_tca.get("total_friction_usd") or 0.0)
             entry_tca_applied = (
@@ -1148,21 +1209,41 @@ class PaperTradingEngine:
                     cash_pnl = (entry_px - px) * qty * mult - exit_fees
                 returned_capital = float(pos.get("margin_committed", cost_basis)) + cash_pnl
             elif asset_class == "Options":
-                net_proceeds = max(0.0, px * qty * mult - exit_fees)
-                if side == "BUY":
-                    cash_pnl = net_proceeds - cost_basis
-                    returned_capital = net_proceeds
+                if eff_tca and not is_expiry_zero:
+                    if str(side).upper() == "BUY":
+                        net_proceeds = round(max(0.0, benchmark_px * qty * mult - exit_tca_total), 2)
+                        cash_pnl = net_proceeds - cost_basis
+                        returned_capital = net_proceeds
+                    else:
+                        buyback_cost = round(benchmark_px * qty * mult + exit_tca_total, 2)
+                        cash_pnl = cost_basis - buyback_cost
+                        returned_capital = cost_basis + cash_pnl
                 else:
-                    cash_pnl = cost_basis - (px * qty * mult + exit_fees)
-                    returned_capital = cost_basis + cash_pnl
+                    net_proceeds = max(0.0, px * qty * mult - exit_fees)
+                    if str(side).upper() == "BUY":
+                        cash_pnl = net_proceeds - cost_basis
+                        returned_capital = net_proceeds
+                    else:
+                        cash_pnl = cost_basis - (px * qty * mult + exit_fees)
+                        returned_capital = cost_basis + cash_pnl
             else:
-                net_proceeds = max(0.0, px * qty * mult - exit_fees)
-                if side == "BUY":
-                    cash_pnl = net_proceeds - cost_basis
-                    returned_capital = net_proceeds
+                if eff_tca and not is_expiry_zero:
+                    if str(side).upper() == "BUY":
+                        net_proceeds = round(max(0.0, benchmark_px * qty * mult - exit_tca_total), 2)
+                        cash_pnl = net_proceeds - cost_basis
+                        returned_capital = net_proceeds
+                    else:
+                        buyback_cost = round(benchmark_px * qty * mult + exit_tca_total, 2)
+                        cash_pnl = cost_basis - buyback_cost
+                        returned_capital = cost_basis + cash_pnl
                 else:
-                    cash_pnl = cost_basis - (px * qty * mult + exit_fees)
-                    returned_capital = cost_basis + cash_pnl
+                    net_proceeds = max(0.0, px * qty * mult - exit_fees)
+                    if str(side).upper() == "BUY":
+                        cash_pnl = net_proceeds - cost_basis
+                        returned_capital = net_proceeds
+                    else:
+                        cash_pnl = cost_basis - (px * qty * mult + exit_fees)
+                        returned_capital = cost_basis + cash_pnl
 
             if eff_tca:
                 entry_tca_for_pnl = dict(pos.get("tca") or {}) if pos.get("entry_tca_applied", True) else {}
@@ -1193,7 +1274,10 @@ class PaperTradingEngine:
                 spread_cost = 0.0
                 slippage_cost = 0.0
 
-            returned_capital = round(max(0.0, returned_capital), 2)
+            if str(side).upper() == "SELL" and asset_class != "Futures":
+                returned_capital = round(returned_capital, 2)
+            else:
+                returned_capital = round(max(0.0, returned_capital), 2)
             ret_pct = round((realized_pnl / cost_basis) * 100.0, 2) if cost_basis > 0 else 0.0
 
             cash = float(data.get("cash_balance", INITIAL_PORTFOLIO_CASH))
@@ -1531,84 +1615,135 @@ class PaperTradingEngine:
             self._sync_portfolio_totals(data)
             self.save_portfolio(data)
             deferred_orders: List[Dict[str, Any]] = []
-            for ord_rec, fill_px in triggered_orders:
-                ok_f, msg_f, pos_f = self.execute_trade(
-                    symbol=ord_rec["symbol"],
-                    asset_class=ord_rec.get("asset_class", "Equities"),
-                    side=ord_rec.get("side", "BUY"),
-                    quantity=float(ord_rec.get("quantity", 1.0)),
-                    price=fill_px,
-                    strategy_type=ord_rec.get("strategy_type", "Working Order Fill"),
-                    multiplier=float(ord_rec.get("multiplier", 1.0) or 1.0),
-                    margin_per_unit=float(ord_rec.get("margin_per_unit", 0.0) or 0.0),
-                    maintenance_margin_per_unit=float(ord_rec.get("maintenance_margin_per_unit", 0.0) or 0.0) or None,
-                    routing_venue=ord_rec.get("routing_venue", "SMART"),
-                    order_type="market",
-                    stop_loss_price=ord_rec.get("stop_loss_price"),
-                    take_profit_price=ord_rec.get("take_profit_price"),
-                    enforce_market_hours=False,
-                    queue_if_closed=False,
-                    queue_unfilled_limit=False,
-                    apply_tca_to_cost_basis=self.real_brokerage_mode,
-                    average_daily_volume=ord_rec.get("average_daily_volume"),
-                    thesis=ord_rec.get("thesis"),
-                    invalidation_condition=ord_rec.get("invalidation_condition"),
-                    review_date=ord_rec.get("review_date"),
-                    contract_symbol=ord_rec.get("contract_symbol"),
-                    option_meta=ord_rec.get("option_meta"),
-                    trade_uuid=ord_rec.get("trade_uuid"),
-                    signal_source=ord_rec.get("signal_source"),
-                    horizon=ord_rec.get("horizon"),
-                )
-                if ok_f:
-                    events.append({
-                        "event": "WORKING_ORDER_FILLED",
-                        "order_id": ord_rec.get("order_id"),
-                        "symbol": ord_rec.get("symbol"),
-                        "price": fill_px,
-                        "detail": msg_f,
-                        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                    })
-                else:
-                    attempts = int(ord_rec.get("fill_attempts") or 0) + 1
-                    rej_status = str((pos_f or {}).get("status") or "")
-                    is_permanent = (
-                        rej_status == "REJECTED_DUPLICATE_SYMBOL"
-                        or "Insufficient Cash" in str(msg_f)
-                        or "Insufficient Margin" in str(msg_f)
-                        or "Journal Gate" in str(msg_f)
-                        or attempts >= 3
-                    )
-                    if is_permanent:
-                        events.append({
-                            "event": "WORKING_ORDER_REJECTED",
-                            "order_id": ord_rec.get("order_id"),
-                            "symbol": ord_rec.get("symbol"),
-                            "price": fill_px,
-                            "fill_attempts": attempts,
-                            "status": "REJECTED",
-                            "detail": msg_f,
-                            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                        })
-                    else:
-                        retry_rec = dict(ord_rec)
-                        retry_rec["fill_attempts"] = attempts
-                        retry_rec["last_error"] = str(msg_f)
-                        deferred_orders.append(retry_rec)
-                        events.append({
-                            "event": "WORKING_ORDER_DEFERRED",
-                            "order_id": ord_rec.get("order_id"),
-                            "symbol": ord_rec.get("symbol"),
-                            "price": fill_px,
-                            "fill_attempts": attempts,
-                            "detail": msg_f,
-                            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                        })
-            if deferred_orders:
-                d_cur = self.load_portfolio()
-                d_cur["open_orders"] = list(d_cur.get("open_orders") or []) + deferred_orders
-                self._sync_portfolio_totals(d_cur)
-                self.save_portfolio(d_cur)
+            processed_order_ids: set = set()
+            try:
+                for ord_rec, fill_px in triggered_orders:
+                    oid = str(ord_rec.get("order_id") or "")
+                    try:
+                        ok_f, msg_f, pos_f = self.execute_trade(
+                            symbol=ord_rec["symbol"],
+                            asset_class=ord_rec.get("asset_class", "Equities"),
+                            side=ord_rec.get("side", "BUY"),
+                            quantity=float(ord_rec.get("quantity", 1.0)),
+                            price=fill_px,
+                            strategy_type=ord_rec.get("strategy_type", "Working Order Fill"),
+                            multiplier=float(ord_rec.get("multiplier", 1.0) or 1.0),
+                            margin_per_unit=float(ord_rec.get("margin_per_unit", 0.0) or 0.0),
+                            maintenance_margin_per_unit=float(ord_rec.get("maintenance_margin_per_unit", 0.0) or 0.0) or None,
+                            routing_venue=ord_rec.get("routing_venue", "SMART"),
+                            order_type="market",
+                            stop_loss_price=ord_rec.get("stop_loss_price"),
+                            take_profit_price=ord_rec.get("take_profit_price"),
+                            enforce_market_hours=False,
+                            queue_if_closed=False,
+                            queue_unfilled_limit=False,
+                            apply_tca_to_cost_basis=self.real_brokerage_mode,
+                            average_daily_volume=ord_rec.get("average_daily_volume"),
+                            thesis=ord_rec.get("thesis"),
+                            invalidation_condition=ord_rec.get("invalidation_condition"),
+                            review_date=ord_rec.get("review_date"),
+                            contract_symbol=ord_rec.get("contract_symbol"),
+                            option_meta=ord_rec.get("option_meta"),
+                            trade_uuid=ord_rec.get("trade_uuid"),
+                            signal_source=ord_rec.get("signal_source"),
+                            horizon=ord_rec.get("horizon"),
+                            exclude_order_id=ord_rec.get("order_id"),
+                        )
+                        if oid:
+                            processed_order_ids.add(oid)
+                        if ok_f:
+                            events.append({
+                                "event": "WORKING_ORDER_FILLED",
+                                "order_id": ord_rec.get("order_id"),
+                                "symbol": ord_rec.get("symbol"),
+                                "price": fill_px,
+                                "detail": msg_f,
+                                "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                            })
+                        else:
+                            attempts = int(ord_rec.get("fill_attempts") or 0) + 1
+                            rej_status = str((pos_f or {}).get("status") or "")
+                            is_permanent = (
+                                rej_status == "REJECTED_DUPLICATE_SYMBOL"
+                                or "Insufficient Cash" in str(msg_f)
+                                or "Insufficient Margin" in str(msg_f)
+                                or "Journal Gate" in str(msg_f)
+                                or attempts >= 3
+                            )
+                            if is_permanent:
+                                events.append({
+                                    "event": "WORKING_ORDER_REJECTED",
+                                    "order_id": ord_rec.get("order_id"),
+                                    "symbol": ord_rec.get("symbol"),
+                                    "price": fill_px,
+                                    "fill_attempts": attempts,
+                                    "status": "REJECTED",
+                                    "detail": msg_f,
+                                    "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                                })
+                            else:
+                                retry_rec = dict(ord_rec)
+                                retry_rec["fill_attempts"] = attempts
+                                retry_rec["last_error"] = str(msg_f)
+                                deferred_orders.append(retry_rec)
+                                events.append({
+                                    "event": "WORKING_ORDER_DEFERRED",
+                                    "order_id": ord_rec.get("order_id"),
+                                    "symbol": ord_rec.get("symbol"),
+                                    "price": fill_px,
+                                    "fill_attempts": attempts,
+                                    "detail": msg_f,
+                                    "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                                })
+                    except Exception as exc:
+                        if oid:
+                            processed_order_ids.add(oid)
+                        attempts = int(ord_rec.get("fill_attempts") or 0) + 1
+                        if attempts < 3:
+                            retry_rec = dict(ord_rec)
+                            retry_rec["fill_attempts"] = attempts
+                            retry_rec["last_error"] = str(exc)
+                            deferred_orders.append(retry_rec)
+                            events.append({
+                                "event": "WORKING_ORDER_DEFERRED",
+                                "order_id": ord_rec.get("order_id"),
+                                "symbol": ord_rec.get("symbol"),
+                                "price": fill_px,
+                                "fill_attempts": attempts,
+                                "detail": str(exc),
+                                "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                            })
+                        else:
+                            events.append({
+                                "event": "WORKING_ORDER_REJECTED",
+                                "order_id": ord_rec.get("order_id"),
+                                "symbol": ord_rec.get("symbol"),
+                                "price": fill_px,
+                                "fill_attempts": attempts,
+                                "status": "REJECTED",
+                                "detail": str(exc),
+                                "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                            })
+            finally:
+                unprocessed_orders = [
+                    o for o, _ in triggered_orders
+                    if str(o.get("order_id") or "") not in processed_order_ids
+                ]
+                if deferred_orders or unprocessed_orders:
+                    with self._portfolio_lock():
+                        d_cur = self.load_portfolio()
+                        cur_orders = list(d_cur.get("open_orders") or [])
+                        seen_ids = {str(o.get("order_id") or "") for o in cur_orders if o.get("order_id")}
+                        for rec in deferred_orders + unprocessed_orders:
+                            rec_oid = str(rec.get("order_id") or "")
+                            if rec_oid and rec_oid in seen_ids:
+                                continue
+                            if rec_oid:
+                                seen_ids.add(rec_oid)
+                            cur_orders.append(rec)
+                        d_cur["open_orders"] = cur_orders
+                        self._sync_portfolio_totals(d_cur)
+                        self.save_portfolio(d_cur)
 
         # Check Stop-Loss / Take-Profit bracket guards on currently open positions
         data = self.load_portfolio()
@@ -2132,6 +2267,7 @@ class PaperTradingEngine:
             self._sync_portfolio_totals(data)
 
             self.save_portfolio(data)
+            data["last_lifecycle_events"] = list(new_events)
             return data
 
     mark_to_market_portfolio = mark_to_market

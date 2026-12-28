@@ -2920,14 +2920,32 @@ class AutoPortfolioManager:
 
             t0 = time.perf_counter()
             pf_state = self.engine.mark_to_market(quotes=quotes_override, current_time=now_et)
+            actions: List[Dict[str, Any]] = []
+            cycle_exit_timestamps: Dict[str, str] = {}
+            for lc_ev in pf_state.get("last_lifecycle_events", []):
+                if lc_ev.get("event") == "BRACKET_EXIT":
+                    sym_b = str(lc_ev.get("symbol") or "").upper()
+                    if sym_b:
+                        cycle_exit_timestamps[sym_b] = now_et.isoformat()
+                    act_bracket: Dict[str, Any] = {
+                        "action": "CLOSE",
+                        "trigger_type": "BRACKET_EXIT",
+                        "position_id": lc_ev.get("position_id"),
+                        "symbol": lc_ev.get("symbol"),
+                        "ok": True,
+                        "reason": lc_ev.get("detail", "BRACKET_EXIT"),
+                    }
+                    if quotes_override is None and cfg.mirror_to_alpaca and self._is_live_portfolio_engine() and lc_ev.get("symbol"):
+                        ap_ok, ap_msg = self._mirror_close_to_alpaca(lc_ev["symbol"])
+                        act_bracket["alpaca_mirror"] = {"ok": ap_ok, "msg": ap_msg}
+                    actions.append(act_bracket)
+
             chart_analysis = self.analyze_invested_charts(
                 portfolio_state=pf_state,
                 cfg=cfg,
                 ohlcv_map=intraday_ohlcv_override,
             )
 
-            actions: List[Dict[str, Any]] = []
-            cycle_exit_timestamps: Dict[str, str] = {}
             if allow_exec:
                 for ev in chart_analysis["evaluations"]:
                     if ev["should_close"]:
@@ -2963,7 +2981,7 @@ class AutoPortfolioManager:
                                 symbol=str(ev.get("symbol") or "PORTFOLIO"),
                                 position_id=str(ev.get("position_id") or ""),
                             ))
-                if any(a.get("action") == "CLOSE" and a.get("ok") for a in actions):
+                if any(a.get("action") == "CLOSE" and a.get("trigger_type") != "BRACKET_EXIT" and a.get("ok") for a in actions):
                     pf_state = self.engine.mark_to_market(quotes=quotes_override, current_time=now_et)
 
             cb_state = evaluate_daily_circuit_breakers(
@@ -3405,6 +3423,24 @@ class AutoPortfolioManager:
         actions: List[Dict[str, Any]] = []
         fast_exit_timestamps: Dict[str, str] = {}
         fast_entry_deltas: Dict[str, int] = {}
+        for lc_ev in pf_state.get("last_lifecycle_events", []):
+            if lc_ev.get("event") == "BRACKET_EXIT":
+                sym_b = str(lc_ev.get("symbol") or "").upper()
+                if sym_b:
+                    fast_exit_timestamps[sym_b] = now_et.isoformat()
+                    ap_state.setdefault("symbol_exit_timestamps", {})[sym_b] = now_et.isoformat()
+                act_bracket: Dict[str, Any] = {
+                    "action": "CLOSE",
+                    "trigger_type": "BRACKET_EXIT",
+                    "position_id": lc_ev.get("position_id"),
+                    "symbol": lc_ev.get("symbol"),
+                    "ok": True,
+                    "reason": lc_ev.get("detail", "BRACKET_EXIT"),
+                }
+                if quotes_override is None and cfg.mirror_to_alpaca and self._is_live_portfolio_engine() and lc_ev.get("symbol"):
+                    ap_ok, ap_msg = self._mirror_close_to_alpaca(lc_ev["symbol"])
+                    act_bracket["alpaca_mirror"] = {"ok": ap_ok, "msg": ap_msg}
+                actions.append(act_bracket)
         for pos in pf_state.get("positions", []):
             sym = str(pos.get("symbol") or "").strip().upper()
             try:
@@ -3458,7 +3494,7 @@ class AutoPortfolioManager:
                             symbol=str(ev.get("symbol") or "PORTFOLIO"),
                             position_id=str(ev.get("position_id") or ""),
                         ))
-            if any(a.get("action") == "CLOSE" and a.get("ok") for a in actions):
+            if any(a.get("action") == "CLOSE" and a.get("trigger_type") != "BRACKET_EXIT" and a.get("ok") for a in actions):
                 pf_state = self.engine.mark_to_market(quotes=fast_quotes, current_time=now_et)
 
         cb_state = evaluate_daily_circuit_breakers(

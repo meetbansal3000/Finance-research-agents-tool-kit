@@ -129,6 +129,11 @@ def generate_client_order_id(
     """
     Generate a deterministic, collision-resistant Alpaca client_order_id (<= 48 chars).
     """
+    effective_run_id = (
+        str(run_id).strip()
+        if (run_id and str(run_id).strip())
+        else f"{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d')}-{uuid.uuid4().hex[:8]}"
+    )
     canonical = "|".join([
         str(tenant_id or "default").strip(),
         str(mode or "paper").strip().lower(),
@@ -136,7 +141,7 @@ def generate_client_order_id(
         str(ticker or "").strip().upper(),
         str(side or "").strip().upper(),
         f"{abs(float(qty)):.8f}",
-        str(run_id or "").strip(),
+        effective_run_id,
     ])
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     return f"fg-{digest[:45]}"

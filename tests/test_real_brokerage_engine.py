@@ -314,3 +314,99 @@ def test_futures_maintenance_margin_forced_liquidation(tmp_path):
     assert len(st_liq["positions"]) == 0
     assert len(st_liq["closed_trades"]) == 1
     assert "FORCED_MARGIN_LIQUIDATION" in st_liq["closed_trades"][0]["close_reason"]
+
+
+def test_working_order_exception_preserves_and_rejects_after_three_attempts(tmp_path, monkeypatch):
+    engine = _make_engine(tmp_path, initial_cash=100000.0, real_brokerage_mode=True)
+    ok_q, _, ord_rec = engine.execute_trade(
+        symbol="NVDA",
+        asset_class="Equities",
+        side="BUY",
+        quantity=10.0,
+        price=150.0,
+        current_time=CLOSED_SAT_ET,
+    )
+    assert ok_q is True
+    oid = ord_rec["order_id"]
+
+    # Direct execute_trade with exclude_order_id does not self-block on duplicate symbol
+    ok_excl, _, _ = engine.execute_trade(
+        symbol="NVDA",
+        asset_class="Equities",
+        side="BUY",
+        quantity=10.0,
+        price=150.0,
+        current_time=CLOSED_SAT_ET,
+        exclude_order_id=oid,
+    )
+    assert ok_excl is True
+    # Remove the extra order so only oid remains
+    pf = engine.load_portfolio()
+    pf["open_orders"] = [o for o in pf["open_orders"] if o["order_id"] == oid]
+    engine._sync_portfolio_totals(pf)
+    engine.save_portfolio(pf)
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("transient fill error")
+
+    monkeypatch.setattr(engine, "execute_trade", _boom)
+
+    st1 = engine.mark_to_market(quotes={"NVDA": 151.0}, current_time=OPEN_TUE_ET)
+    assert len(st1["open_orders"]) == 1
+    assert st1["open_orders"][0]["order_id"] == oid
+    assert st1["open_orders"][0]["fill_attempts"] == 1
+    assert st1["open_orders"][0]["last_error"] == "transient fill error"
+    assert any(ev["event"] == "WORKING_ORDER_DEFERRED" for ev in st1["last_lifecycle_events"])
+
+    st2 = engine.mark_to_market(quotes={"NVDA": 151.0}, current_time=OPEN_TUE_ET)
+    assert len(st2["open_orders"]) == 1
+    assert st2["open_orders"][0]["fill_attempts"] == 2
+
+    st3 = engine.mark_to_market(quotes={"NVDA": 151.0}, current_time=OPEN_TUE_ET)
+    assert len(st3["open_orders"]) == 0
+    rej = [ev for ev in st3["last_lifecycle_events"] if ev["event"] == "WORKING_ORDER_REJECTED"]
+    assert len(rej) == 1
+    assert rej[0]["fill_attempts"] == 3
+    assert rej[0]["status"] == "REJECTED"
+
+
+def test_long_and_short_round_trip_cash_conservation(tmp_path):
+    cases = [
+        ("Equities", 1.0, 1000.0, 50.12, 48.37),
+        ("Equities", 1.0, 53.0, 123.45, 131.11),
+        ("Options", 100.0, 5.0, 4.20, 3.10),
+        ("Options", 100.0, 10.0, 5.50, 6.20),
+    ]
+    for idx, (ac, mult, qty, p_in, p_out) in enumerate(cases):
+        for side in ("BUY", "SELL"):
+            pf_file = tmp_path / f"pf_cons_{idx}_{side}.json"
+            engine = PaperTradingEngine(
+                portfolio_file=str(pf_file),
+                initial_capital=100000.0,
+                enforce_journal_gate=False,
+                journal_csv_path=str(tmp_path / f"j_{idx}_{side}.csv"),
+                real_brokerage_mode=True,
+            )
+            cash_before = engine.load_portfolio()["cash_balance"]
+            ok, _, pos = engine.execute_trade(
+                symbol="AAPL",
+                asset_class=ac,
+                side=side,
+                quantity=qty,
+                price=p_in,
+                multiplier=mult,
+                apply_tca_to_cost_basis=True,
+                current_time=OPEN_TUE_ET,
+            )
+            assert ok is True
+            c_ok, _, ct = engine.close_position(
+                pos["position_id"],
+                exit_price=p_out,
+                apply_tca=True,
+                current_time=OPEN_TUE_ET,
+            )
+            assert c_ok is True
+            final_pf = engine.load_portfolio()
+            cash_after = final_pf["cash_balance"]
+            assert abs((cash_after - cash_before) - ct["net_realized_pnl"]) <= 0.02
+            assert abs((final_pf["initial_cash"] + final_pf["total_realized_pnl"]) - cash_after) <= 0.02

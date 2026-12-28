@@ -500,5 +500,14 @@ MODULE 10E combines deterministic quantitative technical analysis with probabili
 2. Paste and execute the full contents of `supabase/schema.sql`. This creates all **7 multi-tenant RLS-protected tables** (`sentiment_cache`, `sentiment_snapshots`, `signal_ledger`, `trade_ledger`, `portfolio_snapshots`, `chart_analyses`, `pending_trade_setups`), enables Row Level Security (`tenant_id = auth.uid()::text`), and grants backend `service_role` privileges on all tables and sequences.
 3. Add `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` to your local `.env` file (never commit `.env`).
 
+---
+
+## 🔧 Meridian V2 Hardening & Execution Safety (`feat/meridian-v2-hardening`)
+
+- **Storage Schema Parity & Fail-Closed Ledger (`supabase/schema.sql`, `data/storage.py`, `tools/ledger.py`)**: Enforces matching `UNIQUE` constraints and `"positions"` JSONB schema parity between SQLite and Supabase PostgreSQL, idempotent upserts on `chart_analyses` and `pending_trade_setups`, configurable `MERIDIAN_SIDECAR_LOG_PATH`, and fail-closed `ENV=production` `LEDGER_HMAC_KEY` enforcement.
+- **Exception-Safe Working Orders & Bracket Mirroring (`tools/paper_trading.py`, `tools/auto_portfolio_manager.py`)**: `execute_trade(..., exclude_order_id=...)` prevents triggered working orders from self-blocking on duplicate-symbol or `reserved_cash` checks; `_process_working_orders_and_brackets` wraps order execution in `try/finally` with 3-attempt deferral and atomic deduplicated restoration; `mark_to_market()` exposes `last_lifecycle_events` so `BRACKET_EXIT` closures automatically mirror to Alpaca Paper in both `run_fast_tick` and `run_cycle`.
+- **Long & Short Cash-vs-Realized-PnL Parity (`tools/paper_trading.py`)**: Aligns Options multiplier TCA scaling and benchmark notional cash settlement so `initial_cash + total_realized_pnl == final_cash` holds within `$0.02` across LONG and SHORT Equities/Options round-trips with `apply_tca=True`.
+- **Order Idempotency & Daemon Configurability (`tools/broker_client.py`, `scripts/fast_risk_daemon.py`)**: Generates collision-resistant `YYYYMMDD-<hex8>` default `run_id` values in `generate_client_order_id`, inherits `DEFAULT_STARTING_CAPITAL` in `fast_risk_daemon.py`, and gates strict cloud storage via `STRICT_CLOUD` (default `false`).
+
 
 
