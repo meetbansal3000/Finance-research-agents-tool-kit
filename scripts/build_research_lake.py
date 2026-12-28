@@ -5,7 +5,7 @@ Single-source $0 Parquet Research Lake builder & integrity verifier.
 Outputs (under data/lake/):
   - etf_daily.parquet        : Alpaca Basic Free REST historical SIP daily bars (2016-01-01..present)
                                for 25 liquid US ETFs (single source; never mixed with yfinance).
-  - macro_daily.parquet      : FRED daily DGS3MO and VIXCLS series.
+  - macro_daily.parquet      : FRED daily DGS3MO, VIXCLS, and T10Y2Y series.
   - ff_factors_daily.parquet : Kenneth French daily 4-factor dataset (Mkt-RF, SMB, HML, RF, Mom; decimals).
 
 Usage:
@@ -183,19 +183,20 @@ def fetch_macro_daily(
     start_date: str = DEFAULT_START_DATE,
     client: Optional[httpx.Client] = None,
 ) -> pd.DataFrame:
-    """Fetch FRED daily DGS3MO and VIXCLS into a canonical date-indexed DataFrame."""
+    """Fetch FRED daily DGS3MO, VIXCLS, and T10Y2Y into a canonical date-indexed DataFrame."""
     owns_client = client is None
     http = client or httpx.Client(timeout=30.0)
     try:
         dgs3mo = fetch_fred_series("DGS3MO", start_date=start_date, client=http)
         vixcls = fetch_fred_series("VIXCLS", start_date=start_date, client=http)
+        t10y2y = fetch_fred_series("T10Y2Y", start_date=start_date, client=http)
     finally:
         if owns_client:
             http.close()
 
-    df = pd.concat([dgs3mo, vixcls], axis=1).sort_index().reset_index()
+    df = pd.concat([dgs3mo, vixcls, t10y2y], axis=1).sort_index().reset_index()
     df["date"] = pd.to_datetime(df["date"])
-    df = df.dropna(subset=["DGS3MO", "VIXCLS"], how="all")
+    df = df.dropna(subset=["DGS3MO", "VIXCLS", "T10Y2Y"], how="all")
     df["source"] = "fred_csv"
     return df.reset_index(drop=True)
 
@@ -348,6 +349,12 @@ def verify_research_lake(lake_dir: Path = DEFAULT_LAKE_DIR) -> Dict[str, Any]:
         dgs_valid = macro["DGS3MO"].dropna().to_numpy(dtype=float)
         if len(dgs_valid) == 0 or not np.all(np.isfinite(dgs_valid)):
             errors.append("macro_daily DGS3MO is empty or contains non-finite values.")
+        t10y2y_non_null = 0
+        if "T10Y2Y" in macro.columns:
+            t10y2y_valid = macro["T10Y2Y"].dropna().to_numpy(dtype=float)
+            if len(t10y2y_valid) == 0 or not np.all(np.isfinite(t10y2y_valid)):
+                errors.append("macro_daily T10Y2Y is empty or contains non-finite values.")
+            t10y2y_non_null = int(macro["T10Y2Y"].notna().sum())
         summary["macro_daily"] = {
             "rows": int(len(macro)),
             "date_min": str(macro["date"].min())[:10],
@@ -355,6 +362,7 @@ def verify_research_lake(lake_dir: Path = DEFAULT_LAKE_DIR) -> Dict[str, Any]:
             "duplicate_dates": m_dup,
             "dgs3mo_non_null": int(macro["DGS3MO"].notna().sum()),
             "vixcls_non_null": int(macro["VIXCLS"].notna().sum()),
+            "t10y2y_non_null": t10y2y_non_null,
             "vixcls_non_positive": vix_bad,
             "file_bytes": int(macro_path.stat().st_size),
         }

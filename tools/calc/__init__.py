@@ -56,6 +56,21 @@ from tools.calc.cpcv import (
     compute_factor_alpha,
     stationary_block_bootstrap,
 )
+from tools.calc.local_alpha_model import (
+    FEATURE_NAMES,
+    ElasticNetAlphaModel,
+    RidgeAlphaModel,
+    ShallowTreeAlphaModel,
+    build_training_panel,
+    compute_forward_excess_returns,
+    compute_lagged_features,
+    count_experiment_trials,
+    default_model_candidates,
+    evaluate_candidates_cpcv,
+    export_model_artifact,
+    load_model_artifact,
+    log_experiment_trial,
+)
 
 __all__ = [
     "yoy_growth",
@@ -93,5 +108,18 @@ __all__ = [
     "compute_pbo",
     "compute_factor_alpha",
     "stationary_block_bootstrap",
+    "FEATURE_NAMES",
+    "ElasticNetAlphaModel",
+    "RidgeAlphaModel",
+    "ShallowTreeAlphaModel",
+    "build_training_panel",
+    "compute_forward_excess_returns",
+    "compute_lagged_features",
+    "count_experiment_trials",
+    "default_model_candidates",
+    "evaluate_candidates_cpcv",
+    "export_model_artifact",
+    "load_model_artifact",
+    "log_experiment_trial",
 ]
 

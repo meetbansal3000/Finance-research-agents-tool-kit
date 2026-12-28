@@ -1,0 +1,126 @@
+{
+  "artifact_sha256": "d34fcd30aa84ce90d56d97fa90e462aaa47f5511520650123c571691a04967aa",
+  "created_at_utc": "2026-12-28T13:34:39Z",
+  "data_sources": {
+    "etf": "alpaca_sip (data/lake/etf_daily.parquet)",
+    "factors": "kenneth_french_csv (data/lake/ff_factors_daily.parquet)",
+    "macro": "fred_csv DGS3MO/VIXCLS/T10Y2Y (data/lake/macro_daily.parquet)"
+  },
+  "feature_names": [
+    "xs_mom_20d",
+    "xs_mom_60d",
+    "xs_mom_120d",
+    "vol_adj_ret_20d",
+    "atr_pct_14d",
+    "rvol_20d",
+    "dist_50dma",
+    "macro_vix_term_regime"
+  ],
+  "holdout_gate": {
+    "alpha_pass": false,
+    "net_1_5x_pass": true,
+    "observed": {
+      "carhart_alpha_1_5x_pct": -4.6857,
+      "carhart_alpha_1_5x_tstat": -1.2006,
+      "net_sharpe_1_5x": 0.27,
+      "net_total_return_1_5x_pct": 51.22,
+      "pbo": 0.311111
+    },
+    "passed": false,
+    "pbo_pass": false,
+    "thresholds": {
+      "carhart_alpha_1_5x_min_pct": 0.0,
+      "net_total_return_1_5x_min_pct": 0.0,
+      "pbo_max": 0.2
+    }
+  },
+  "holdout_locked": true,
+  "horizon_days": 20,
+  "hyperparams": {
+    "max_depth": 2,
+    "min_child_samples": 100,
+    "n_thresholds": 24
+  },
+  "macro_t10y2y_available": true,
+  "model_type": "shallow_tree",
+  "parameters": {
+    "tree": {
+      "feature_idx": 4,
+      "leaf": false,
+      "left": {
+        "feature_idx": 4,
+        "leaf": false,
+        "left": {
+          "leaf": true,
+          "n": 35641,
+          "value": 0.002436760971934199
+        },
+        "n": 49833,
+        "right": {
+          "leaf": true,
+          "n": 14192,
+          "value": 0.012986108164029654
+        },
+        "threshold": 0.01632968827947026,
+        "value": 0.005441122245592592
+      },
+      "n": 52456,
+      "right": {
+        "feature_idx": 4,
+        "leaf": false,
+        "left": {
+          "leaf": true,
+          "n": 2286,
+          "value": 0.029049555673173362
+        },
+        "n": 2623,
+        "right": {
+          "leaf": true,
+          "n": 337,
+          "value": 0.10915859455727818
+        },
+        "threshold": 0.062339135140106965,
+        "value": 0.03934187214436793
+      },
+      "threshold": 0.030744775983186905,
+      "value": 0.007136288994572455
+    }
+  },
+  "scaler": null,
+  "schema_version": "1.0.0",
+  "train_window": {
+    "end": "2024-12-02",
+    "n_dates": 2123,
+    "n_rows": 52456,
+    "start": "2016-06-27"
+  },
+  "validation_summary": {
+    "cpcv_mean_is_sharpe": 0.822228,
+    "cpcv_mean_oos_sharpe": 1.04372,
+    "n_splits": 45,
+    "n_trials_logged_run": 12,
+    "n_trials_total": 24,
+    "pbo": 0.311111,
+    "wf_1_0x": {
+      "alpha_pct": -4.165,
+      "alpha_tstat": -1.069,
+      "dsr": 0.124336,
+      "max_drawdown_pct": -34.65,
+      "net_sharpe": 0.3,
+      "total_return_pct": 57.23
+    },
+    "wf_1_5x": {
+      "alpha_pct": -4.6857,
+      "alpha_tstat": -1.2006,
+      "dsr": 0.108287,
+      "max_drawdown_pct": -34.77,
+      "net_sharpe": 0.27,
+      "total_return_pct": 51.22
+    },
+    "wf_window": {
+      "end": "2024-12-02",
+      "n_days": 1871,
+      "start": "2017-06-27"
+    }
+  }
+}
