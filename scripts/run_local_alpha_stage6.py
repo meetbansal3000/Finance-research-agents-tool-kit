@@ -47,6 +47,7 @@ from tools.calc.local_alpha_model import (
     build_training_panel,
     compute_lagged_exec_inputs,
     compute_lagged_features,
+    compute_lagged_rf_daily,
     default_model_candidates,
     evaluate_candidates_cpcv,
     export_model_artifact,
@@ -102,6 +103,7 @@ def _simulate_daily_portfolio(
     scores_by_date: Dict[pd.Timestamp, pd.Series],
     ff_df: pd.DataFrame,
     *,
+    macro_df: Optional[pd.DataFrame] = None,
     eval_start: pd.Timestamp,
     eval_end: pd.Timestamp,
     tca_multiplier: float = 1.0,
@@ -138,6 +140,13 @@ def _simulate_daily_portfolio(
                 if s_idx is not None and np.isfinite(val):
                     score_mat[step_i, s_idx] = float(val)
 
+    rf_lag_arr = compute_lagged_rf_daily(
+        pd.DatetimeIndex(all_dates),
+        macro_df=macro_df,
+        ff_factors_df=ff_df,
+        end_date=eval_end,
+    )
+
     sim = simulate_portfolio_from_panels(
         np.asarray(eval_pos, dtype=int),
         open_w.to_numpy(dtype=float),
@@ -145,6 +154,7 @@ def _simulate_daily_portfolio(
         adv20_w.reindex(index=all_dates, columns=all_syms).fillna(500_000.0).to_numpy(dtype=float),
         atr_pct_w.reindex(index=all_dates, columns=all_syms).fillna(1.5).to_numpy(dtype=float),
         score_mat,
+        rf_daily_arr=rf_lag_arr,
         horizon_days=horizon_days,
         top_k=top_k,
         tca_multiplier=tca_multiplier,
@@ -327,7 +337,7 @@ def _expanding_oos_predictions(
         x_tr = train_slice[list(FEATURE_NAMES)].to_numpy(dtype=float)
         y_tr = train_slice["target_fwd_ret"].to_numpy(dtype=float)
 
-        model = build_model(candidate.model_type, candidate.hyperparams)
+        model = build_model(candidate.model_type, candidate.hyperparams, feature_names=FEATURE_NAMES)
         model.fit(x_tr, y_tr)
 
         feat_day = feat_by_date.get(rebal_d)
@@ -441,7 +451,7 @@ def _write_scorecard(
             f"| Carhart 4-Factor Alpha (OLS `t`, `p`) | {holdout_1x['factor_alpha']['alpha_pct']:+.2f}% ({holdout_1x['factor_alpha']['alpha_tstat']:+.2f}, {holdout_1x['factor_alpha']['alpha_pvalue']:.4f}) | {holdout_15x['factor_alpha']['alpha_pct']:+.2f}% ({holdout_15x['factor_alpha']['alpha_tstat']:+.2f}, {holdout_15x['factor_alpha']['alpha_pvalue']:.4f}) | {holdout_spy['factor_alpha']['alpha_pct']:+.2f}% ({holdout_spy['factor_alpha']['alpha_tstat']:+.2f}, {holdout_spy['factor_alpha']['alpha_pvalue']:.4f}) |",
             f"| Mkt-RF Beta / `R²` | {holdout_1x['factor_alpha']['mkt_beta']:.3f} / {holdout_1x['factor_alpha']['r_squared']:.3f} | {holdout_15x['factor_alpha']['mkt_beta']:.3f} / {holdout_15x['factor_alpha']['r_squared']:.3f} | {holdout_spy['factor_alpha']['mkt_beta']:.3f} / {holdout_spy['factor_alpha']['r_squared']:.3f} |",
             "",
-            "> **Note:** Unallocated cash earns `0%` in this conservative simulator. Factor alpha uses overlapping Kenneth French rows (available through `2026-10-30`). This single one-shot holdout read is now exhausted — do **not** retune on 2025–2026.",
+            "> **Note:** Idle cash earns strictly t-1 lagged 3-month T-bill yield (`DGS3MO / 100 / 252`, fallback FF `RF`). Factor alpha uses overlapping Kenneth French rows (available through `2026-10-30`). This single one-shot holdout read is now exhausted — do **not** retune on 2025–2026.",
         ])
     else:
         failed = [
@@ -468,11 +478,11 @@ def _write_scorecard(
         "",
         "## 5. Methodological & Audit Notes",
         "",
-        f"- **Zero-Lookahead Feature Guarantee:** All `{len(FEATURE_NAMES)}` features (`{', '.join(FEATURE_NAMES)}`) shift OHLCV and FRED macro series (`VIXCLS`, `T10Y2Y`) strictly by `+1` bar prior to rolling windows and cross-sectional z-scoring (`compute_lagged_features`).",
-        f"- **Stage 6 Refinement (`horizon={HORIZON_DAYS}d` + `dist_50dma > 0` Trend Gate):** Quarterly `{HORIZON_DAYS}d` horizon matches `xs_mom_60d`/`xs_mom_120d` and cuts rebalance turnover 3x; gating out assets below their lagged 50-DMA lowers max drawdown and turns 1.5x TCA Carhart alpha positive while preserving strict zero lookahead.",
+        f"- **Zero-Lookahead Feature Guarantee:** All `{len(FEATURE_NAMES)}` return-prediction features (`{', '.join(FEATURE_NAMES)}`) shift OHLCV and FRED macro series (`VIXCLS`, `T10Y2Y`) strictly by `+1` bar prior to rolling windows and cross-sectional z-scoring (`compute_lagged_features`); `atr_pct_14d` is excluded from `X` and retained strictly in `compute_lagged_exec_inputs` for `1 / atr_pct_14d` sizing.",
+        f"- **Stage 6 Refinement (`horizon={HORIZON_DAYS}d` + `dist_50dma > 0` Trend Gate):** Quarterly `{HORIZON_DAYS}d` horizon matches `xs_mom_60d`/`xs_mom_120d` and cuts rebalance turnover 3x; gating out assets below their lagged 50-DMA lowers max drawdown while preserving strict zero lookahead.",
         "- **Trial Accounting:** Every candidate evaluation appends an immutable JSON line to `data/lake/experiment_trials.jsonl`; `N_trials` supplied to `compute_deflated_sharpe_ratio` is read directly from that file.",
         "- **Stage 5 Comparison:** Stage 5 AutoPilot baseline (2016–2024) returned `+8.35%` (Sharpe `-0.25`, MaxDD `-9.14%`, Carhart alpha `-1.85%`) at `1.0x` TCA and `+5.52%` (Sharpe `-0.34`, MaxDD `-11.78%`, alpha `-2.10%`) at `1.5x` TCA.",
-        "- **Cash Yield Convention:** Unallocated cash earns `0.0%` (conservative; matches Stage 5 baseline).",
+        "- **Cash Yield Convention:** Idle cash earns strictly `t-1` lagged daily 3-month T-bill yield (`DGS3MO / 100.0 / 252.0`, forward-filled and clipped `>= 0.0`, falling back to `ff_factors_daily` `RF`) on `cash_weight = max(0.0, 1.0 - sum(abs(weights)))`.",
         "- **Production Safety:** `journal/paper_portfolio.json` and live production alerts were never accessed or modified.",
     ])
 
@@ -510,6 +520,7 @@ def main() -> int:
         top_k=TOP_K,
         round_trip_cost_bps=ROUND_TRIP_COST_BPS_CPCV,
         etf_df=etf_locked,
+        macro_df=macro_locked,
         ff_factors_df=ff_locked,
         tca_multiplier=CPCV_TCA_MULTIPLIER,
         trend_dist50_min=TREND_DIST50_MIN,
@@ -529,10 +540,10 @@ def main() -> int:
         warmup_usable_dates=WF_WARMUP_USABLE_DATES,
     )
     wf_1x = _simulate_daily_portfolio(
-        etf_locked, oos_scores, ff_locked, eval_start=wf_start, eval_end=wf_end, tca_multiplier=1.0, inv_vol_sizing=INV_VOL_SIZING
+        etf_locked, oos_scores, ff_locked, macro_df=macro_locked, eval_start=wf_start, eval_end=wf_end, tca_multiplier=1.0, inv_vol_sizing=INV_VOL_SIZING
     )
     wf_15x = _simulate_daily_portfolio(
-        etf_locked, oos_scores, ff_locked, eval_start=wf_start, eval_end=wf_end, tca_multiplier=1.5, inv_vol_sizing=INV_VOL_SIZING
+        etf_locked, oos_scores, ff_locked, macro_df=macro_locked, eval_start=wf_start, eval_end=wf_end, tca_multiplier=1.5, inv_vol_sizing=INV_VOL_SIZING
     )
     xs_mom_scores = _xs_momentum_oos_predictions(
         train_panel,
@@ -541,11 +552,42 @@ def main() -> int:
         warmup_usable_dates=WF_WARMUP_USABLE_DATES,
     )
     xs_mom_1x = _simulate_daily_portfolio(
-        etf_locked, xs_mom_scores, ff_locked, eval_start=wf_start, eval_end=wf_end, tca_multiplier=1.0, inv_vol_sizing=INV_VOL_SIZING
+        etf_locked, xs_mom_scores, ff_locked, macro_df=macro_locked, eval_start=wf_start, eval_end=wf_end, tca_multiplier=1.0, inv_vol_sizing=INV_VOL_SIZING
     )
     xs_mom_15x = _simulate_daily_portfolio(
-        etf_locked, xs_mom_scores, ff_locked, eval_start=wf_start, eval_end=wf_end, tca_multiplier=1.5, inv_vol_sizing=INV_VOL_SIZING
+        etf_locked, xs_mom_scores, ff_locked, macro_df=macro_locked, eval_start=wf_start, eval_end=wf_end, tca_multiplier=1.5, inv_vol_sizing=INV_VOL_SIZING
     )
+    candidate_oos_15x: List[Dict[str, Any]] = []
+    for cand in candidates:
+        c_scores, _, _ = _expanding_oos_predictions(
+            train_panel,
+            feat_locked,
+            cand,
+            horizon_days=HORIZON_DAYS,
+            warmup_usable_dates=WF_WARMUP_USABLE_DATES,
+        )
+        c_sim = _simulate_daily_portfolio(
+            etf_locked, c_scores, ff_locked, macro_df=macro_locked, eval_start=wf_start, eval_end=wf_end, tca_multiplier=1.5, inv_vol_sizing=INV_VOL_SIZING
+        )
+        candidate_oos_15x.append({
+            "model_type": cand.model_type,
+            "hyperparams": dict(cand.hyperparams),
+            "ending_equity": c_sim["ending_equity"],
+            "total_return_pct": c_sim["total_return_pct"],
+            "cagr_pct": c_sim["cagr_pct"],
+            "net_sharpe": c_sim["net_sharpe"],
+            "max_drawdown_pct": c_sim["max_drawdown_pct"],
+            "calmar_ratio": c_sim["calmar_ratio"],
+            "trades": c_sim["trades"],
+            "win_rate_pct": c_sim["win_rate_pct"],
+            "profit_factor": c_sim["profit_factor"],
+            "total_tca_usd": c_sim["total_tca_usd"],
+            "alpha_pct": round(float(c_sim["factor_alpha"]["alpha_pct"]), 4),
+            "alpha_tstat": round(float(c_sim["factor_alpha"]["alpha_tstat"]), 4),
+            "alpha_pvalue": round(float(c_sim["factor_alpha"]["alpha_pvalue"]), 4),
+            "alpha_tstat_hac": round(float(c_sim["factor_alpha"]["alpha_tstat_hac"]), 4),
+            "mkt_beta": round(float(c_sim["factor_alpha"]["mkt_beta"]), 4),
+        })
     spy_wf = _spy_buy_and_hold(etf_locked, ff_locked, eval_start=wf_start, eval_end=wf_end)
 
     n_trials_total = int(cpcv_res["n_trials_total"])
@@ -588,7 +630,7 @@ def main() -> int:
     }
 
     # 5. Fit winning model once on locked 2016-2024 panel and export immutable Cold Path JSON snapshot.
-    frozen_model = build_model(winner.model_type, winner.hyperparams)
+    frozen_model = build_model(winner.model_type, winner.hyperparams, feature_names=FEATURE_NAMES)
     frozen_model.fit(
         train_panel[list(FEATURE_NAMES)].to_numpy(dtype=float),
         train_panel["target_fwd_ret"].to_numpy(dtype=float),
@@ -671,10 +713,10 @@ def main() -> int:
             ho_scores[pd.Timestamp(d)] = _score_with_trend_gate(loaded_model, grp)
         ho_end = pd.Timestamp(etf_full["date"].max())
         holdout_1x = _simulate_daily_portfolio(
-            etf_full, ho_scores, ff_full, eval_start=HOLDOUT_START, eval_end=ho_end, tca_multiplier=1.0
+            etf_full, ho_scores, ff_full, macro_df=macro_full, eval_start=HOLDOUT_START, eval_end=ho_end, tca_multiplier=1.0
         )
         holdout_15x = _simulate_daily_portfolio(
-            etf_full, ho_scores, ff_full, eval_start=HOLDOUT_START, eval_end=ho_end, tca_multiplier=1.5
+            etf_full, ho_scores, ff_full, macro_df=macro_full, eval_start=HOLDOUT_START, eval_end=ho_end, tca_multiplier=1.5
         )
         holdout_spy = _spy_buy_and_hold(etf_full, ff_full, eval_start=HOLDOUT_START, eval_end=ho_end)
 
@@ -705,6 +747,8 @@ def main() -> int:
         "wf_1x": validation_summary["wf_1_0x"],
         "wf_15x": validation_summary["wf_1_5x"],
         "xs_momentum_inv_vol_15x": validation_summary["xs_momentum_inv_vol_1_5x"],
+        "cpcv_candidate_summaries": cpcv_res["candidate_summaries"],
+        "candidate_oos_15x": candidate_oos_15x,
         "gate": gate,
         "holdout_status": "UNLOCKED_EVALUATED" if gate["passed"] else "LOCKED",
         "holdout_1x": (

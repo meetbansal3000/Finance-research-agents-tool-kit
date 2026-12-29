@@ -19,9 +19,11 @@ from tools.calc.local_alpha_model import (
     ModelCandidate,
     RidgeAlphaModel,
     ShallowTreeAlphaModel,
+    ZeroParamMomentumAlphaModel,
     build_training_panel,
     compute_lagged_exec_inputs,
     compute_lagged_features,
+    compute_lagged_rf_daily,
     count_experiment_trials,
     default_model_candidates,
     evaluate_candidates_cpcv,
@@ -67,7 +69,8 @@ def _make_synthetic_market(n_days: int = 220, n_syms: int = 6, seed: int = 42) -
 
 def test_compute_lagged_features_strict_zero_lookahead_bit_for_bit() -> None:
     etf_df, macro_df, _ = _make_synthetic_market(n_days=190, n_syms=6, seed=11)
-    assert len(FEATURE_NAMES) == 8
+    assert len(FEATURE_NAMES) == 7
+    assert "atr_pct_14d" not in FEATURE_NAMES
 
     base_feats, base_meta = compute_lagged_features(etf_df, macro_df)
     assert base_meta["feature_names"] == list(FEATURE_NAMES)
@@ -188,6 +191,7 @@ def test_experiment_trials_jsonl_increments_across_runs(tmp_path) -> None:
 @pytest.mark.parametrize(
     "model",
     [
+        ZeroParamMomentumAlphaModel(feature_name="xs_mom_60d"),
         RidgeAlphaModel(alpha=25.0),
         ElasticNetAlphaModel(alpha=0.002, l1_ratio=0.5),
         ShallowTreeAlphaModel(max_depth=3, min_child_samples=100),
@@ -196,7 +200,7 @@ def test_experiment_trials_jsonl_increments_across_runs(tmp_path) -> None:
 def test_artifact_export_load_deterministic_and_tamper_checked(tmp_path, model) -> None:
     rng = np.random.default_rng(101)
     x = rng.normal(0.0, 1.0, size=(500, len(FEATURE_NAMES)))
-    true_w = np.array([0.04, 0.02, -0.01, 0.03, -0.02, 0.01, 0.015, 0.025])
+    true_w = np.array([0.04, 0.02, -0.01, 0.03, 0.01, 0.015, 0.025])
     y = x @ true_w + rng.normal(0.0, 0.01, size=500)
 
     model.fit(x, y)
@@ -231,8 +235,11 @@ def test_artifact_export_load_deterministic_and_tamper_checked(tmp_path, model) 
 
 def test_default_candidates_simplified_linear_only_and_bounded() -> None:
     cands = default_model_candidates()
-    assert 2 <= len(cands) <= 12
-    assert all(c.model_type in {"ridge", "elastic_net"} for c in cands)
+    assert len(cands) == 3
+    assert [c.model_type for c in cands] == ["xs_momentum_rule", "ridge", "elastic_net"]
+    assert cands[0].hyperparams == {"feature_name": "xs_mom_60d"}
+    assert cands[1].hyperparams == {"alpha": 500.0}
+    assert cands[2].hyperparams == {"alpha": 0.01, "l1_ratio": 0.5}
 
 
 def test_lagged_exec_inputs_zero_lookahead_and_cpcv_portfolio_alignment() -> None:
@@ -337,4 +344,176 @@ def test_simulate_portfolio_from_panels_inv_vol_vs_equal_weight() -> None:
     )
     # Asset 0 gained +2% and Asset 1 lost -2%; inverse-vol (80% in Asset 0, 20% in Asset 1) must beat 50/50.
     assert sim_iv["equity_curve"][-1] > sim_eq["equity_curve"][-1]
+
+
+def test_compute_lagged_rf_daily_tbill_ffill_clip_fallback_and_zero_lookahead() -> None:
+    dates = pd.bdate_range("2024-01-02", periods=8)
+    macro_df = pd.DataFrame({
+        "date": dates,
+        "DGS3MO": [np.nan, np.nan, 5.04, np.nan, -1.25, 4.20, 6.00, 7.50],
+    })
+    ff_df = pd.DataFrame({
+        "date": dates,
+        "RF": [0.00015, 0.00018, 0.00020, 0.00020, 0.00020, 0.00020, 0.00020, 0.00020],
+    })
+
+    rf_base = compute_lagged_rf_daily(dates, macro_df=macro_df, ff_factors_df=ff_df)
+    assert len(rf_base) == 8
+    # Index 0 has no t-1 observation -> 0.0
+    assert rf_base[0] == 0.0
+    # Index 1: DGS3MO at index 0 is NaN -> falls back to t-1 FF RF
+    assert math.isclose(rf_base[1], 0.00015, rel_tol=0.0, abs_tol=1e-12)
+    # Index 3: DGS3MO at index 2 is 5.04% -> 0.0504 / 252
+    assert math.isclose(rf_base[3], 5.04 / 100.0 / 252.0, rel_tol=0.0, abs_tol=1e-12)
+    # Index 4: DGS3MO at index 3 was NaN -> forward-filled from index 2 (5.04%)
+    assert math.isclose(rf_base[4], 5.04 / 100.0 / 252.0, rel_tol=0.0, abs_tol=1e-12)
+    # Index 5: DGS3MO at index 4 was -1.25% -> clipped >= 0.0
+    assert rf_base[5] == 0.0
+    # Index 6: DGS3MO at index 5 is 4.20%
+    assert math.isclose(rf_base[6], 4.20 / 100.0 / 252.0, rel_tol=0.0, abs_tol=1e-12)
+
+    # Zero-lookahead check: mutate DGS3MO and RF on day k=4 and beyond -> rf_base[:5] must be bit-for-bit identical.
+    mut_macro = macro_df.copy()
+    mut_macro.loc[mut_macro["date"] >= dates[4], "DGS3MO"] = 25.0
+    mut_ff = ff_df.copy()
+    mut_ff.loc[mut_ff["date"] >= dates[4], "RF"] = 0.01
+    rf_mut = compute_lagged_rf_daily(dates, macro_df=mut_macro, ff_factors_df=mut_ff)
+
+    np.testing.assert_array_equal(rf_base[:5], rf_mut[:5])
+    assert math.isclose(rf_mut[5], 25.0 / 100.0 / 252.0, rel_tol=0.0, abs_tol=1e-12)
+
+
+def test_simulate_portfolio_idle_cash_earns_lagged_tbill_with_zero_lookahead() -> None:
+    dates = pd.bdate_range("2024-01-02", periods=6)
+    open_arr = np.full((6, 2), 100.0, dtype=float)
+    close_arr = np.full((6, 2), 100.0, dtype=float)
+    adv_arr = np.full((6, 2), 1_000_000.0, dtype=float)
+    atr_arr = np.full((6, 2), 1.5, dtype=float)
+
+    # Case 1: 100% idle cash (all scores <= 0) earns exact lagged T-bill return on days 1..5.
+    score_all_cash = np.full((6, 2), -1.0, dtype=float)
+    macro_base = pd.DataFrame({"date": dates, "DGS3MO": [5.04, 5.04, 5.04, 5.04, 5.04, 5.04]})
+    rf_base = compute_lagged_rf_daily(dates, macro_df=macro_base)
+
+    sim_cash = simulate_portfolio_from_panels(
+        np.arange(6),
+        open_arr,
+        close_arr,
+        adv_arr,
+        atr_arr,
+        score_all_cash,
+        rf_daily_arr=rf_base,
+        horizon_days=10,
+        top_k=2,
+        tca_multiplier=0.0,
+        initial_capital=100_000.0,
+    )
+    expected_daily_rf = 5.04 / 100.0 / 252.0
+    assert math.isclose(sim_cash["equity_curve"][0], 100_000.0, rel_tol=0.0, abs_tol=1e-9)
+    np.testing.assert_allclose(sim_cash["daily_returns"], np.full(5, expected_daily_rf), rtol=0.0, atol=1e-12)
+    assert math.isclose(
+        sim_cash["equity_curve"][-1],
+        100_000.0 * ((1.0 + expected_daily_rf) ** 5),
+        rel_tol=0.0,
+        abs_tol=1e-6,
+    )
+
+    # Zero-lookahead check: spike DGS3MO at date index 3 -> days 0..3 equity curve bit-for-bit identical;
+    # day 4 (t+1) picks up the spike.
+    macro_mut = pd.DataFrame({"date": dates, "DGS3MO": [5.04, 5.04, 5.04, 25.2, 25.2, 25.2]})
+    rf_mut = compute_lagged_rf_daily(dates, macro_df=macro_mut)
+    sim_mut = simulate_portfolio_from_panels(
+        np.arange(6),
+        open_arr,
+        close_arr,
+        adv_arr,
+        atr_arr,
+        score_all_cash,
+        rf_daily_arr=rf_mut,
+        horizon_days=10,
+        top_k=2,
+        tca_multiplier=0.0,
+        initial_capital=100_000.0,
+    )
+    np.testing.assert_array_equal(sim_cash["equity_curve"][:4], sim_mut["equity_curve"][:4])
+    assert math.isclose(sim_mut["daily_returns"][3], 25.2 / 100.0 / 252.0, rel_tol=0.0, abs_tol=1e-12)
+
+    # Case 2: Partial allocation (1 of 2 top_k slots active => 50% cash_weight) credits 0.5 * rf_daily[t].
+    score_half = np.full((6, 2), -1.0, dtype=float)
+    score_half[0, 0] = 0.05
+    sim_half_zero = simulate_portfolio_from_panels(
+        np.arange(6),
+        open_arr,
+        close_arr,
+        adv_arr,
+        atr_arr,
+        score_half,
+        rf_daily_arr=None,
+        horizon_days=10,
+        top_k=2,
+        tca_multiplier=0.0,
+        initial_capital=100_000.0,
+    )
+    sim_half_tbill = simulate_portfolio_from_panels(
+        np.arange(6),
+        open_arr,
+        close_arr,
+        adv_arr,
+        atr_arr,
+        score_half,
+        rf_daily_arr=rf_base,
+        horizon_days=10,
+        top_k=2,
+        tca_multiplier=0.0,
+        initial_capital=100_000.0,
+    )
+    assert sim_half_tbill["equity_curve"][-1] > sim_half_zero["equity_curve"][-1]
+    assert math.isclose(sim_half_tbill["daily_returns"][0], 0.5 * expected_daily_rf, rel_tol=0.0, abs_tol=1e-12)
+
+
+def test_evaluate_candidates_cpcv_credits_idle_cash_tbill_yield() -> None:
+    etf_df, macro_df, ff_df = _make_synthetic_market(n_days=240, n_syms=6, seed=31)
+    panel, _ = build_training_panel(etf_df, macro_df, ff_df, horizon_days=10)
+    cands = default_model_candidates()
+
+    # High DGS3MO vs zero DGS3MO with FF RF=0 must raise CPCV Sharpe whenever trend gate leaves cash idle.
+    ff_zero = ff_df.copy()
+    ff_zero["RF"] = 0.0
+    macro_zero = macro_df.copy()
+    macro_zero["DGS3MO"] = 0.0
+    macro_high = macro_df.copy()
+    macro_high["DGS3MO"] = 6.0
+
+    res_zero = evaluate_candidates_cpcv(
+        panel,
+        candidates=cands,
+        horizon_days=10,
+        n_groups=5,
+        k_test_groups=1,
+        purge_bars=10,
+        embargo_bars=10,
+        etf_df=etf_df,
+        macro_df=macro_zero,
+        ff_factors_df=ff_zero,
+        tca_multiplier=1.5,
+        trend_dist50_min=0.0,
+        inv_vol_sizing=True,
+    )
+    res_high = evaluate_candidates_cpcv(
+        panel,
+        candidates=cands,
+        horizon_days=10,
+        n_groups=5,
+        k_test_groups=1,
+        purge_bars=10,
+        embargo_bars=10,
+        etf_df=etf_df,
+        macro_df=macro_high,
+        ff_factors_df=ff_zero,
+        tca_multiplier=1.5,
+        trend_dist50_min=0.0,
+        inv_vol_sizing=True,
+    )
+    assert res_high["best_summary"]["mean_oos_sharpe"] > res_zero["best_summary"]["mean_oos_sharpe"]
+
 
