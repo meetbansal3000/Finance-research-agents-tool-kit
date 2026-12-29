@@ -25,16 +25,19 @@ The toolkit features a next-generation **Meridian Redesign Workstation** enginee
 # 1. Launch the Meridian Streamlit Workstation
 .\.venv\Scripts\streamlit.exe run dashboard.py
 
-# 2. Run the decoupled Fast Risk & Chart Strategy Daemon (background paper monitor)
+# 2. Launch the Meridian V3 Pure HTML5 Live Terminal (runs alongside Streamlit on port 8080)
+.\.venv\Scripts\python.exe -m uvicorn terminal.server:app --host 127.0.0.1 --port 8080
+
+# 3. Run the decoupled Fast Risk & Chart Strategy Daemon (background paper monitor)
 .\.venv\Scripts\python.exe scripts/fast_risk_daemon.py
 
-# 3. Run Ruff linter
+# 4. Run Ruff linter
 .\.venv\Scripts\ruff.exe check .
 
-# 4. Run offline test suite (excludes live network tests)
+# 5. Run offline test suite (excludes live network tests)
 .\.venv\Scripts\python.exe -m pytest -m "not live" --tb=short -ra
 
-# 5. Run UI + Risk Daemon together via Docker Compose
+# 6. Run UI + Risk Daemon together via Docker Compose
 docker compose up --build
 ```
 
@@ -511,7 +514,26 @@ MODULE 10E combines deterministic quantitative technical analysis with probabili
 - **Stage 3 Hot-Path Speedups (`tools/paper_trading.py`, `tools/auto_portfolio_manager.py`, `tools/desk_config.py`, `tools/broker_client.py`, `scripts/bench_hot_path.py`)**: Passes loaded portfolio dicts through `mark_to_market()` -> `_process_working_orders_and_brackets()` / `_reconcile_real_world_lifecycle()` (cutting explicit-quote MTM disk reads from 7 to 1 while preserving atomic JSON + `FileLock`), removes the redundant second `mark_to_market()` inside `run_fast_tick`'s `_DEPLOY_LOCK` (reloading with `load_portfolio()` instead), caches `load_desk_v2_config()` in memory keyed by `(path, mtime_ns, size)` with mutation-safe deep copies and invalidation on save, pools Alpaca REST requests over a persistent `httpx.Client(http2=True, timeout=12.0)` with `close()` (preserving `urllib.request.urlopen` monkeypatch compatibility), and adds the offline benchmark harness `scripts/bench_hot_path.py`.
 - **Stage 4 Walk-Forward Hardening & Single-Source Parquet Lake (`tools/calc/walk_forward_backtest.py`, `tools/auto_portfolio_manager.py`, `tools/backtest.py`, `tools/meridian_desk_ui.py`, `tools/promotion_scorecard.py`, `scripts/build_research_lake.py`)**: Enforces `avg_is >= 0.25` for valid bounded `wfe_ratio` (`[-2.0, 2.0]`, `wfe_status = "VALID"` vs `None` / `"INSUFFICIENT_IS_EDGE"`) plus `sharpe_decay` and `oos_positive_folds_pct` across all 4 walk-forward engines; eliminates same-bar lookahead in `run_autopilot_walk_forward` by slicing history strictly `[:d_idx]`, executing entries/exits at `d_idx` `Open`, and marking-to-market at `d_idx` `Close`; forwards `long_candidates=valid_tickers, short_candidates=[]` directly into `AutoPortfolioManager.scan_opportunities` (fixing falsy `[]` fallback); adds optional `rf_series` support in `calculate_institutional_metrics`; labels `benchmark_is_sharpe` vs `is_sharpe`; handles `wfe_ratio=None` safely in report/UI/scorecard callers; and builds the single-source $0 Parquet research lake (`data/lake/etf_daily.parquet` from Alpaca Basic Free REST SIP daily bars, `data/lake/macro_daily.parquet` from FRED `DGS3MO` & `VIXCLS`, `data/lake/ff_factors_daily.parquet` from Kenneth French daily 4-factor CSVs) with `--verify` integrity checks.
 - **Stage 5 Hybrid Validation Engine & Baseline Scorecard (`tools/calc/cpcv.py`, `scripts/run_baseline_scorecard.py`, `tests/test_cpcv.py`)**: Adds `generate_cpcv_splits` (purged & embargoed CPCV boolean train/test masks), `compute_deflated_sharpe_ratio` (Bailey & Lopez de Prado 2014 multiple-testing and non-normality adjustment), `compute_pbo` (CSCV/CPCV Probability of Backtest Overfitting), `compute_factor_alpha` (Carhart 4-factor OLS regression of `r_strat - RF` on `Mkt-RF, SMB, HML, Mom` with OLS and Newey-West HAC diagnostics), and `stationary_block_bootstrap` (Politis & Romano 1994 95% CIs for Max Drawdown and Sharpe); benchmarks existing `AutoPortfolioManager` rules on strictly locked `2016-01-01`–`2024-12-31` lake data (2025–2026 excluded) at `1.0x` and `1.5x` `TCAModelV2` friction and writes `reports/baseline_scorecard_2016_2024.md`.
-- **Stage 6 Zero-Lookahead Local Alpha Model & Holdout Gate (`tools/calc/local_alpha_model.py`, `scripts/run_local_alpha_stage6.py`, `scripts/build_research_lake.py`, `tests/test_local_alpha_model.py`)**: Adds FRED `T10Y2Y` (10Y-2Y yield spread) to `data/lake/macro_daily.parquet` alongside `DGS3MO` and `VIXCLS`; implements 8 strictly lagged (`t-1`) features (`xs_mom_20d`, `xs_mom_60d`, `xs_mom_120d`, `vol_adj_ret_20d`, `atr_pct_14d`, `rvol_20d`, `dist_50dma`, `macro_vix_term_regime`) with structural `+1`-bar input shifting before rolling/cross-sectional ops; adds pure-NumPy deterministic `RidgeAlphaModel`, `ElasticNetAlphaModel`, and `ShallowTreeAlphaModel` (`max_depth<=3, min_child_samples>=100`) trained inside date-level purged & embargoed CPCV; appends every trial immutably to `data/lake/experiment_trials.jsonl` so DSR never undercounts `N_trials`; exports the SHA-256-verified immutable Cold Path snapshot `config/local_alpha_weights.json`; and enforces pre-registered 2016–2024 holdout gates (`PBO < 0.20`, net-positive at `1.5x` TCA, positive Carhart 4-factor alpha), keeping 2025–2026 strictly **LOCKED** in `reports/holdout_scorecard_2025_2026.md` when gates fail (`PBO=0.3111`, `1.5x` alpha `-4.69%`).
+- **Stage 6 Zero-Lookahead Local Alpha Model, Remediation & Holdout Gate (`tools/calc/local_alpha_model.py`, `scripts/run_local_alpha_stage6.py`, `scripts/build_research_lake.py`, `tools/journal_gate.py`, `tests/test_local_alpha_model.py`, `tests/test_journal_gate.py`)**: Adds FRED `T10Y2Y` (10Y-2Y yield spread) to `data/lake/macro_daily.parquet` alongside `DGS3MO` and `VIXCLS`; implements 8 strictly lagged (`t-1`) features (`xs_mom_20d`, `xs_mom_60d`, `xs_mom_120d`, `vol_adj_ret_20d`, `atr_pct_14d`, `rvol_20d`, `dist_50dma`, `macro_vix_term_regime`) with structural `+1`-bar input shifting before rolling/cross-sectional ops; aligns `evaluate_candidates_cpcv` with `simulate_portfolio_from_panels` (daily MTM, `1.5x TCAModelV2` friction, `dist_50dma > 0` trend gate, `1/atr_pct_14d` sizing, contiguous split evaluation); appends every trial immutably to `data/lake/experiment_trials.jsonl` (`44` cumulative trials after Stage 6 remediation); exports the SHA-256-verified Cold Path snapshot `config/local_alpha_weights.json`; and enforces pre-registered 2016–2024 holdout gates (`PBO < 0.20`, net-positive at `1.5x` TCA, positive Carhart 4-factor alpha), keeping `2025–2026` strictly **LOCKED** in `reports/holdout_scorecard_2025_2026.md` (`Ridge alpha=250`: `PBO=0.5778`, `1.5x` Carhart alpha `-0.49%`, documented in `reports/stage6_cpcv_diagnostic.md`, `reports/stage6_postmortem.md`, and `reports/meridian_v2_remediation_audit_report.md`).
+
+---
+
+## 🖥️ Meridian V3 Part 1 — $0 Data Hub & Pure HTML5 Live Terminal (`terminal/`)
+
+An independent, zero-Streamlit browser terminal add-on (`terminal/server.py`) that runs alongside `dashboard.py` without touching the execution hot path or mutating `journal/paper_portfolio.json`:
+
+- **Core Hub & Cache (`terminal/config.py`, `terminal/cache.py`)**: Env-driven config (`MERIDIAN_MARKET_FEED=iex`, `SEC_EDGAR_IDENTITY`, `MERIDIAN_TERMINAL_SIM`) with a WAL-mode `SQLiteTTLCache` (`data/terminal_cache.db`) and `AsyncTokenBucket` rate limiters.
+- **$0 Data Providers (`terminal/providers/`)**:
+  - `alpaca_feed.py`: Alpaca REST bars (`1m`/`5m`/`15m`/`1h`/`1D`) + News (`/v1beta1/news`) + single-upstream `AlpacaStreamClient` WebSockets for US Equities (IEX) and 24/7 Crypto (`BTC/USD`, `ETH/USD`).
+  - `finnhub_feed.py`: Optional `$0` Finnhub news, insider transactions, 4Q EPS surprises, and analyst recommendation trends (gracefully degrades when `FINNHUB_API_KEY` is unset).
+  - `edgar_provider.py`: Cached `edgartools` SEC XBRL statements (`IS`/`BS`/`CF`), margins, YoY growth, and `10-K`/`10-Q`/`8-K`/`DEF 14A` Item 1A & Item 7 extraction.
+  - `fred_provider.py`: Reads `data/lake/macro_daily.parquet` and optionally enriches full US Treasury curves (`DGS1MO`–`DGS30`) and `FEDFUNDS` via FRED API.
+- **Cold-Path AI & Read-Only Desk Bridges (`terminal/research_bridge.py`, `terminal/desk_bridge.py`)**:
+  - `ResearchBridge`: Executes async Cold-Path briefs via `DeepResearcherClient` / `NvidiaNimClient` (with deterministic offline fallback) and logs immutable SHA-256 `ResearchSignal` records to `pit_research_signals` in SQLite.
+  - `DeskBridge`: Strictly read-only mirror of `journal/paper_portfolio.json`, watchlists, and Entry/SL/TP chart price overlays.
+- **Live Fan-Out & HTML5 Terminal (`terminal/market_hub.py`, `terminal/server.py`, `terminal/static/`)**:
+  - `MarketHub` fans out a single upstream Alpaca WebSocket connection to unlimited browser tabs via `WS /ws/market` with in-memory `LiveBarAggregator` stitching and deterministic `SIM` mode (`?sim=1`).
+  - Pure HTML5 + CSS Grid + Vanilla JS (`index.html`, `terminal.css`, `app.js`) using **TradingView Lightweight Charts v5** (`CandlestickSeries`, `HistogramSeries`, `LineSeries`), a `<GO>` command bar (`<TICKER> GP|FA|FILINGS|NEWS|AI`, `MACRO`, `DESK`), and a live watchlist tape.
 
 
 
