@@ -8,9 +8,7 @@ where local `journal/` runtime dumps do not exist.
 from __future__ import annotations
 
 import datetime
-import hashlib
 import html
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from zoneinfo import ZoneInfo
@@ -26,6 +24,11 @@ from tools.promotion_scorecard import evaluate_promotion_scorecard
 from tools.risk_budget import is_eod_entry_cutoff_active
 from tools.sleeve_tracker import compute_sleeve_attribution
 from tools.ui_components import render_stat_card
+from views.alpaca_ui_helpers import (
+    clear_alpaca_paper_cache,
+    get_alpaca_paper_snapshot,
+    normalize_alpaca_env_aliases,
+)
 
 ET_TZ = ZoneInfo("America/New_York")
 
@@ -45,68 +48,13 @@ def _status_badge_html(label: str, tone: str = "green") -> str:
     )
 
 
-@st.cache_data(ttl=30, show_spinner=False)
-def _cached_fetch_desk_alpaca_snapshot(
-    env_fingerprint: str,
-    timeout_seconds: float = 3.5,
-) -> Dict[str, Any]:
-    """Fetch live Alpaca Paper account and positions with 30s TTL cache and strict timeout."""
-    client = AlpacaBrokerClient(is_paper=True)
-    if not client.is_configured:
-        return {"configured": False, "connected": False, "account": None, "positions": [], "error": ""}
-
-    def _fetch() -> Dict[str, Any]:
-        acct = client.get_account()
-        status_u = str(acct.get("status") or "").upper()
-        pos = client.get_positions() if status_u not in ("CONNECTION_ERROR", "SIMULATED_ACTIVE") else []
-        return {"account": acct, "positions": pos}
-
-    pool = ThreadPoolExecutor(max_workers=1)
-    fut = pool.submit(_fetch)
-    try:
-        res = fut.result(timeout=max(0.5, float(timeout_seconds)))
-    except FuturesTimeoutError:
-        pool.shutdown(wait=False, cancel_futures=True)
-        return {
-            "configured": True,
-            "connected": False,
-            "account": None,
-            "positions": [],
-            "error": f"Timed out after {float(timeout_seconds):.1f}s",
-        }
-    except Exception as exc:
-        pool.shutdown(wait=False, cancel_futures=True)
-        return {
-            "configured": True,
-            "connected": False,
-            "account": None,
-            "positions": [],
-            "error": str(exc),
-        }
-    finally:
-        pool.shutdown(wait=False)
-
-    acct = res.get("account") or {}
-    pos = list(res.get("positions") or [])
-    raw_status = str(acct.get("status") or "").upper()
-    connected = bool(acct.get("configured", True)) and raw_status not in ("CONNECTION_ERROR", "SIMULATED_ACTIVE")
-    return {
-        "configured": True,
-        "connected": connected,
-        "account": acct if connected else None,
-        "positions": pos if connected else [],
-        "error": str(acct.get("error") or ""),
-    }
-
-
 def get_desk_alpaca_snapshot(timeout_seconds: float = 3.5) -> Dict[str, Any]:
-    """Return cached live Alpaca Paper account & positions, skipping network when keys are absent."""
-    client = AlpacaBrokerClient(is_paper=True)
-    if not client.is_configured:
-        return {"configured": False, "connected": False, "account": None, "positions": [], "error": ""}
-    sig_src = f"{client.api_key}:{client.secret_key}:{client.base_url}"
-    env_fp = hashlib.sha256(sig_src.encode("utf-8")).hexdigest()[:12]
-    return _cached_fetch_desk_alpaca_snapshot(env_fp, timeout_seconds=timeout_seconds)
+    """Return cached live Alpaca Paper account & positions via the shared UI helper."""
+    return get_alpaca_paper_snapshot(
+        include_positions=True,
+        include_orders=False,
+        timeout_seconds=timeout_seconds,
+    )
 
 
 def render_desk_v2_tab(
@@ -127,6 +75,7 @@ def render_desk_v2_tab(
     j_dir = Path(journal_dir) if journal_dir is not None else DEFAULT_JOURNAL_DIR
     cfg = desk_config or load_desk_v2_config()
     bundle = load_desk_v2_dashboard_bundle(journal_dir=j_dir, storage=storage)
+    normalize_alpaca_env_aliases()
     alpaca_configured = bool(AlpacaBrokerClient(is_paper=True).is_configured)
     default_fetch_alpaca = alpaca_configured if include_live_alpaca is None else bool(include_live_alpaca)
 
@@ -173,10 +122,7 @@ def render_desk_v2_tab(
             width="stretch",
             disabled=not alpaca_configured,
         ):
-            try:
-                _cached_fetch_desk_alpaca_snapshot.clear()
-            except Exception:
-                pass
+            clear_alpaca_paper_cache()
 
     alpaca_snap: Dict[str, Any] = {
         "configured": alpaca_configured,
@@ -191,7 +137,7 @@ def render_desk_v2_tab(
     eod_report = generate_eod_report(
         journal_dir=j_dir,
         portfolio_state=bundle["portfolio"],
-        alpaca_account=alpaca_snap.get("account"),
+        alpaca_account=alpaca_snap.get("account") if alpaca_snap.get("connected") else None,
         alpaca_positions=alpaca_snap.get("positions") if alpaca_snap.get("connected") else None,
         drift_summary=(bundle["drift_summaries"][0] if bundle.get("drift_summaries") else {}),
         shadow_trades=bundle.get("shadow_trades") or [],

@@ -7,12 +7,10 @@ portfolio execution inside the Meridian Streamlit Terminal.
 from __future__ import annotations
 
 import datetime
-import hashlib
 import html
 import os
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from typing import Any, Dict, Optional, Tuple
 
 import pandas as pd
@@ -36,6 +34,7 @@ from tools.broker_client import AlpacaBrokerClient
 from tools.gs_quant_bridge import GsQuantBridge
 from tools.paper_trading import PaperTradingEngine, get_paper_trading_engine
 from tools.tradingview import get_tradingview_web_url
+from views.alpaca_ui_helpers import clear_alpaca_paper_cache, get_alpaca_paper_snapshot
 
 _DAEMON_SCRIPT = os.path.join(PROJECT_DIR, "scripts", "fast_risk_daemon.py")
 _DAEMON_STOP_FLAG = os.path.join(PROJECT_DIR, "journal", "fast_daemon.stop")
@@ -157,95 +156,18 @@ def resolve_alpaca_stream_status(
     }
 
 
-@st.cache_data(ttl=30, show_spinner=False)
-def _cached_fetch_alpaca_desk_snapshot(
-    env_fingerprint: str,
-    timeout_seconds: float = 3.5,
-) -> Dict[str, Any]:
-    """Cached (30s TTL) Alpaca Paper account, positions, and open orders fetch with strict timeout."""
-    client = AlpacaBrokerClient(is_paper=True)
-    if not client.is_configured:
-        return {
-            "configured": False,
-            "connected": False,
-            "account": {"status": "NOT_CONFIGURED", "configured": False},
-            "positions": [],
-            "orders": [],
-            "error": "",
-        }
-
-    def _fetch() -> Dict[str, Any]:
-        acct = client.get_account()
-        status_u = str(acct.get("status") or "").upper()
-        if status_u in ("CONNECTION_ERROR", "SIMULATED_ACTIVE"):
-            return {"account": acct, "positions": [], "orders": []}
-        pos = client.get_positions()
-        orders = client.get_orders(status="open")
-        return {"account": acct, "positions": pos, "orders": orders}
-
-    pool = ThreadPoolExecutor(max_workers=1)
-    fut = pool.submit(_fetch)
-    try:
-        res = fut.result(timeout=max(0.5, float(timeout_seconds)))
-    except FuturesTimeoutError:
-        pool.shutdown(wait=False, cancel_futures=True)
-        return {
-            "configured": True,
-            "connected": False,
-            "account": {"status": "TIMEOUT", "configured": True, "equity_usd": 0.0, "cash_usd": 0.0, "buying_power_usd": 0.0},
-            "positions": [],
-            "orders": [],
-            "error": f"Timed out after {float(timeout_seconds):.1f}s",
-        }
-    except Exception as exc:
-        pool.shutdown(wait=False, cancel_futures=True)
-        return {
-            "configured": True,
-            "connected": False,
-            "account": {"status": "CONNECTION_ERROR", "configured": True, "equity_usd": 0.0, "cash_usd": 0.0, "buying_power_usd": 0.0},
-            "positions": [],
-            "orders": [],
-            "error": str(exc),
-        }
-    finally:
-        pool.shutdown(wait=False)
-
-    acct = res.get("account") or {}
-    raw_status = str(acct.get("status") or "").upper()
-    connected = bool(acct.get("configured", True)) and raw_status not in ("CONNECTION_ERROR", "SIMULATED_ACTIVE", "TIMEOUT")
-    return {
-        "configured": True,
-        "connected": connected,
-        "account": acct,
-        "positions": list(res.get("positions") or []),
-        "orders": list(res.get("orders") or []),
-        "error": str(acct.get("error") or ""),
-    }
-
-
 def get_alpaca_desk_snapshot(timeout_seconds: float = 3.5) -> Dict[str, Any]:
-    """Return cached live Alpaca Paper desk state without network calls when credentials are absent."""
-    client = AlpacaBrokerClient(is_paper=True)
-    if not client.is_configured:
-        return {
-            "configured": False,
-            "connected": False,
-            "account": {"status": "NOT_CONFIGURED", "configured": False},
-            "positions": [],
-            "orders": [],
-            "error": "",
-        }
-    sig_src = f"{client.api_key}:{client.secret_key}:{client.base_url}"
-    env_fp = hashlib.sha256(sig_src.encode("utf-8")).hexdigest()[:12]
-    return _cached_fetch_alpaca_desk_snapshot(env_fp, timeout_seconds=timeout_seconds)
+    """Return cached live Alpaca Paper desk state via the shared UI helper."""
+    return get_alpaca_paper_snapshot(
+        include_positions=True,
+        include_orders=True,
+        timeout_seconds=timeout_seconds,
+    )
 
 
 def clear_alpaca_desk_cache() -> None:
     """Invalidate the 30s Alpaca Paper desk snapshot cache (e.g. after order submission/close)."""
-    try:
-        _cached_fetch_alpaca_desk_snapshot.clear()
-    except Exception:
-        pass
+    clear_alpaca_paper_cache()
 
 
 _TRIGGER_BADGES = {
