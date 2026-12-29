@@ -1,9 +1,9 @@
 # Meridian V2 Stage 6 — Local Regularized Alpha Model & Holdout Scorecard (2025–2026)
 
-- **Generated (UTC):** 2026-12-28T23:33:47Z
-- **Winning Model (CPCV Mean OOS Sharpe):** `shallow_tree` `{"max_depth": 3, "min_child_samples": 250}` (`horizon=60d`, `top_k=5`)
-- **Frozen Artifact:** `config/local_alpha_weights.json` (`sha256=ac212945d8451fa5...`)
-- **Trial Ledger (`data/lake/experiment_trials.jsonl`):** `12` trials logged this run | **`N_trials=36` cumulative**
+- **Generated (UTC):** 2026-12-29T00:17:58Z
+- **Winning Model (Aligned CPCV Mean OOS Sharpe):** `ridge` `{"alpha": 250.0}` (`horizon=60d`, `top_k=5`, `sizing=inv_atr_14d`)
+- **Frozen Artifact:** `config/local_alpha_weights.json` (`sha256=51f8ab158995ba63...`)
+- **Trial Ledger (`data/lake/experiment_trials.jsonl`):** `8` trials logged this run | **`N_trials=44` cumulative**
 - **Macro Features:** `VIXCLS` available=`True`, `T10Y2Y` available=`True`
 - **2025–2026 Holdout Status:** **`LOCKED (Pre-Holdout Gates Failed)`**
 
@@ -11,56 +11,55 @@
 
 | Gate Criterion | Threshold | Observed | Status |
 | :--- | :--- | ---: | :--- |
-| CPCV Probability of Backtest Overfitting (PBO) | `< 0.20` | `0.5333` | `FAIL` |
-| Net Total Return at `1.5x` TCAModelV2 Friction | `> 0.00%` | `+79.69%` (Sharpe `0.48`) | `PASS` |
-| Kenneth French Carhart 4-Factor Alpha (`1.5x` TCA) | `> 0.00%` | `+0.24%` (t=`+0.06`) | `PASS` |
+| CPCV Probability of Backtest Overfitting (PBO) | `< 0.20` | `0.5778` | `FAIL` |
+| Net Total Return at `1.5x` TCAModelV2 Friction | `> 0.00%` | `+114.04%` (Sharpe `0.53`) | `PASS` |
+| Kenneth French Carhart 4-Factor Alpha (`1.5x` TCA) | `> 0.00%` | `-0.49%` (t=`-0.14`) | `FAIL` |
 | **Overall Holdout Unlock Gate** | **All 3 Pass** | **`KEEP LOCKED`** | **`LOCKED`** |
 
 ## 2. 2016–2024 CPCV Candidate Grid Summary (`45` Purged & Embargoed Splits, `purge=60, embargo=60`)
 
 | # | Model | Hyperparameters | Mean IS Sharpe | Mean OOS Sharpe | Median OOS Sharpe | OOS > 0% |
 | ---: | :--- | :--- | ---: | ---: | ---: | ---: |
-| 0 | `ridge` | `{"alpha": 10.0}` | +0.892 | +1.013 | +1.181 | 82.2% |
-| 1 | `ridge` | `{"alpha": 100.0}` | +0.891 | +1.009 | +1.181 | 82.2% |
-| 2 | `ridge` | `{"alpha": 1000.0}` | +0.896 | +0.985 | +1.041 | 80.0% |
-| 3 | `ridge` | `{"alpha": 5000.0}` | +0.898 | +0.975 | +1.006 | 82.2% |
-| 4 | `elastic_net` | `{"alpha": 0.0005, "l1_ratio": 0.5}` | +0.883 | +0.995 | +1.041 | 82.2% |
-| 5 | `elastic_net` | `{"alpha": 0.001, "l1_ratio": 0.5}` | +0.878 | +0.971 | +1.041 | 82.2% |
-| 6 | `elastic_net` | `{"alpha": 0.002, "l1_ratio": 0.7}` | +0.856 | +0.888 | +0.972 | 80.0% |
-| 7 | `elastic_net` | `{"alpha": 0.005, "l1_ratio": 0.5}` | +0.811 | +0.837 | +0.914 | 77.8% |
-| 8 | `shallow_tree` | `{"max_depth": 2, "min_child_samples": 100}` | +0.873 | +1.201 | +1.274 | 93.3% |
-| 9 | `shallow_tree` | `{"max_depth": 2, "min_child_samples": 250}` | +0.873 | +1.206 | +1.274 | 93.3% |
-| 10 | `shallow_tree` | `{"max_depth": 3, "min_child_samples": 100}` | +0.841 | +1.383 | +1.261 | 88.9% |
-| 11 * | `shallow_tree` | `{"max_depth": 3, "min_child_samples": 250}` | +0.845 | +1.387 | +1.261 | 88.9% |
+| 0 * | `ridge` | `{"alpha": 250.0}` | +0.711 | +0.533 | +0.500 | 73.3% |
+| 1 | `ridge` | `{"alpha": 1000.0}` | +0.714 | +0.533 | +0.500 | 73.3% |
+| 2 | `ridge` | `{"alpha": 2500.0}` | +0.714 | +0.518 | +0.501 | 73.3% |
+| 3 | `ridge` | `{"alpha": 5000.0}` | +0.712 | +0.521 | +0.499 | 73.3% |
+| 4 | `elastic_net` | `{"alpha": 0.001, "l1_ratio": 0.5}` | +0.711 | +0.504 | +0.416 | 71.1% |
+| 5 | `elastic_net` | `{"alpha": 0.002, "l1_ratio": 0.5}` | +0.687 | +0.501 | +0.318 | 75.6% |
+| 6 | `elastic_net` | `{"alpha": 0.005, "l1_ratio": 0.5}` | +0.629 | +0.486 | +0.394 | 71.1% |
+| 7 | `elastic_net` | `{"alpha": 0.01, "l1_ratio": 0.5}` | +0.603 | +0.466 | +0.423 | 71.1% |
 
-\* Selected model for expanding-window evaluation and frozen Cold Path export (`PBO = 0.5333`).
+\* Selected model for expanding-window evaluation and frozen Cold Path export (`PBO = 0.5778`).
 
 ## 3. 2016–2024 Expanding-Window OOS Performance (`2017-06-27` to `2024-10-04`, `1831` Days)
 
-| Metric | Local Alpha (`1.0x` TCA) | Local Alpha (`1.5x` TCA) | SPY Buy & Hold |
-| :--- | ---: | ---: | ---: |
-| Ending Equity (`$200,000` start) | $367,357.17 | $359,376.16 | $532,871.94 |
-| Total Return | +83.68% | +79.69% | +166.44% |
-| CAGR | +8.73% | +8.40% | +14.45% |
-| Annualized Volatility | 14.93% | 14.94% | — |
-| Net Sharpe (vs. FF RF) | 0.50 | 0.48 | 0.70 |
-| Sharpe 95% Bootstrap CI | [-0.16, 1.16] | [-0.18, 1.13] | — |
-| Sortino / Calmar | 0.69 / 0.46 | 0.66 / 0.43 | — |
-| Max Drawdown | -19.02% | -19.65% | -33.80% |
-| Max DD 95% Bootstrap CI | [-43.64%, -14.10%] | [-43.95%, -14.18%] | — |
-| Trades / Win Rate / Profit Factor | 213 / 67.9% / 2.13 | 213 / 67.9% / 2.07 | — |
-| Total TCA Friction Paid | $11,979.38 | $17,554.89 | $0.00 |
-| Carhart 4-Factor Alpha (OLS `t`, `p`) | +0.54% (+0.15, 0.8840) | +0.24% (+0.06, 0.9484) | +0.39% (+0.48, 0.6320) |
-| Alpha HAC `t-stat` (`p-value`) | +0.15 (0.8779) | +0.07 (0.9458) | +0.72 (0.4747) |
-| Mkt-RF Beta / `R²` | 0.550 / 0.549 | 0.551 / 0.549 | 0.948 / 0.986 |
-| DSR (`N_trials=36` from JSONL) | 0.2140 (SR*=0.80) | 0.1987 (SR*=0.80) | — |
+| Metric | Local Alpha (`1.0x` TCA) | Local Alpha (`1.5x` TCA) | XS Mom+InvVol (`1.5x` TCA) | SPY Buy & Hold |
+| :--- | ---: | ---: | ---: | ---: |
+| Ending Equity (`$200,000` start) | $438,667.95 | $428,085.48 | $421,980.77 | $532,871.94 |
+| Total Return | +119.33% | +114.04% | +110.99% | +166.44% |
+| CAGR | +11.42% | +11.05% | +10.83% | +14.45% |
+| Annualized Volatility | 19.19% | 19.20% | 17.69% | — |
+| Net Sharpe (vs. FF RF) | 0.55 | 0.53 | 0.55 | 0.70 |
+| Sharpe 95% Bootstrap CI | [-0.10, 1.27] | [-0.12, 1.25] | [-0.07, 1.23] | — |
+| Sortino / Calmar | 0.76 / 0.31 | 0.74 / 0.30 | 0.78 / 0.35 | — |
+| Max Drawdown | -37.49% | -37.53% | -31.15% | -33.80% |
+| Max DD 95% Bootstrap CI | [-57.40%, -14.77%] | [-57.74%, -14.77%] | [-48.91%, -13.66%] | — |
+| Trades / Win Rate / Profit Factor | 223 / 72.5% / 2.36 | 223 / 71.6% / 2.29 | 245 / 71.8% / 2.56 | — |
+| Total TCA Friction Paid | $14,139.22 | $20,660.99 | $24,955.17 | $0.00 |
+| Carhart 4-Factor Alpha (OLS `t`, `p`) | -0.16% (-0.04, 0.9654) | -0.49% (-0.14, 0.8911) | -0.46% (-0.12, 0.9025) | +0.39% (+0.48, 0.6320) |
+| Alpha HAC `t-stat` (`p-value`) | -0.04 (0.9648) | -0.14 (0.8894) | -0.13 (0.8933) | +0.72 (0.4747) |
+| Mkt-RF Beta / `R²` | 0.840 / 0.749 | 0.841 / 0.749 | 0.748 / 0.673 | 0.948 / 0.986 |
+| DSR (`N_trials=44` from JSONL) | 0.2313 (SR*=0.83) | 0.2153 (SR*=0.83) | — | — |
+
+*(Zero-parameter XS Momentum + InvVol `1.0x` TCA reference: Return `+116.81%`, Net Sharpe `0.57`, Max DD `-31.15%`, Carhart Alpha `-0.09%`.)*
 
 ## 4. 2025–2026 Holdout Evaluation
 
 > **2025–2026 Holdout Remains STRICTLY LOCKED.** Rows after `2024-12-31` were **never loaded, inspected, or evaluated** during Stage 6.
 
 **Failed Gate(s):**
-- PBO < 0.20 (observed 0.5333)
+- PBO < 0.20 (observed 0.5778)
+- Carhart 4-factor alpha > 0% at 1.5x TCA (observed -0.49%)
 
 No hyperparameters, features, or portfolio rules were tuned after observing the gate result. The frozen 2016–2024 Cold Path artifact (`config/local_alpha_weights.json`) is exported for reproducibility and auditability, and 2025–2026 remains preserved untouched for future genuine research iterations.
 

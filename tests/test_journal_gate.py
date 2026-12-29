@@ -237,3 +237,102 @@ def test_append_journal_csv_record(tmp_path):
     assert "Blackwell ramp margin acceleration" in content
     assert "Data center capex deceleration below 15% YoY" in content
     assert "Reviewed on 2026-11-30" in content
+
+
+def test_validate_trade_explicit_historical_as_of():
+    """Explicit `as_of` validates historical review dates deterministically without monkeypatching."""
+    hist_as_of = datetime.datetime(2020, 3, 16, 14, 30, tzinfo=datetime.timezone.utc)
+
+    # 60 days after 2020-03-16 passes when `as_of` is 2020-03-16, even though it is in the past vs live UTC.
+    ok, _, data = JournalGate.validate_trade(
+        thesis="Mean reversion after liquidity dislocation with strict risk cap.",
+        invalidation_condition="Close below 2020-03-16 intraday low.",
+        order_cost=10_000.0,
+        total_equity=100_000.0,
+        review_date="2020-05-15",
+        as_of=hist_as_of,
+    )
+    assert ok is True
+    assert data["status"] == "PASSED"
+    assert data["review_date"] == "2020-05-15"
+
+    # A date strictly before `as_of` is still rejected as PAST_REVIEW_DATE.
+    ok_past, _, data_past = JournalGate.validate_trade(
+        thesis="Mean reversion after liquidity dislocation with strict risk cap.",
+        invalidation_condition="Close below 2020-03-16 intraday low.",
+        order_cost=10_000.0,
+        total_equity=100_000.0,
+        review_date="2020-03-15",
+        as_of=hist_as_of,
+    )
+    assert ok_past is False
+    assert data_past["reason"] == "PAST_REVIEW_DATE"
+    assert data_past["today"] == "2020-03-16"
+
+
+def test_validate_trade_as_of_timezone_conversion_and_default_live():
+    """Aware `as_of` normalizes to UTC date; `as_of=None` uses live UTC clock."""
+    # 2020-03-16 22:00-04:00 == 2020-03-17 02:00 UTC -> UTC date is 2020-03-17.
+    et_late = datetime.datetime(2020, 3, 16, 22, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=-4)))
+    ok, _, data = JournalGate.validate_trade(
+        thesis="Overnight macro rebalance with defined stop.",
+        invalidation_condition="Break below prior 20-day low.",
+        order_cost=5_000.0,
+        total_equity=100_000.0,
+        review_date="2020-03-16",
+        as_of=et_late,
+    )
+    assert ok is False
+    assert data["reason"] == "PAST_REVIEW_DATE"
+    assert data["today"] == "2020-03-17"
+
+    # Default live behavior (`as_of=None`) compares against live UTC today.
+    live_utc_today = datetime.datetime.now(datetime.timezone.utc).date()
+    ok_live, _, data_live = JournalGate.validate_trade(
+        thesis="Live default UTC clock validation check.",
+        invalidation_condition="Exit on thesis break.",
+        order_cost=5_000.0,
+        total_equity=100_000.0,
+        review_date=(live_utc_today + datetime.timedelta(days=10)).isoformat(),
+    )
+    assert ok_live is True
+    assert data_live["status"] == "PASSED"
+
+    ok_live_past, _, data_live_past = JournalGate.validate_trade(
+        thesis="Live default UTC clock validation check.",
+        invalidation_condition="Exit on thesis break.",
+        order_cost=5_000.0,
+        total_equity=100_000.0,
+        review_date=(live_utc_today - datetime.timedelta(days=1)).isoformat(),
+    )
+    assert ok_live_past is False
+    assert data_live_past["reason"] == "PAST_REVIEW_DATE"
+
+
+def test_paper_trading_forwards_current_time_to_journal_gate(tmp_path):
+    """PaperTradingEngine.execute_trade forwards `current_time` into JournalGate `as_of`."""
+    pf_path = tmp_path / "pf.json"
+    csv_path = tmp_path / "journal.csv"
+    engine = PaperTradingEngine(
+        portfolio_file=str(pf_path),
+        journal_csv_path=str(csv_path),
+        initial_capital=100_000.0,
+        enforce_journal_gate=True,
+    )
+    sim_time = datetime.datetime(2020, 4, 1, 9, 35, tzinfo=datetime.timezone.utc)
+    ok, msg, pos = engine.execute_trade(
+        symbol="SPY",
+        asset_class="Equities",
+        side="BUY",
+        quantity=50.0,
+        price=250.0,
+        current_time=sim_time,
+        thesis="Historical simulated entry using explicit as_of clock.",
+        invalidation_condition="Stop below March 2020 low.",
+        review_date="2020-05-31",
+    )
+    assert ok is True, msg
+    assert pos["review_date"] == "2020-05-31"
+    csv_text = csv_path.read_text(encoding="utf-8")
+    assert "2020-04-01" in csv_text
+

@@ -20,11 +20,14 @@ from tools.calc.local_alpha_model import (
     RidgeAlphaModel,
     ShallowTreeAlphaModel,
     build_training_panel,
+    compute_lagged_exec_inputs,
     compute_lagged_features,
     count_experiment_trials,
+    default_model_candidates,
     evaluate_candidates_cpcv,
     export_model_artifact,
     load_model_artifact,
+    simulate_portfolio_from_panels,
 )
 
 
@@ -224,3 +227,114 @@ def test_artifact_export_load_deterministic_and_tamper_checked(tmp_path, model) 
     art_path.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         load_model_artifact(art_path, verify_hash=True)
+
+
+def test_default_candidates_simplified_linear_only_and_bounded() -> None:
+    cands = default_model_candidates()
+    assert 2 <= len(cands) <= 12
+    assert all(c.model_type in {"ridge", "elastic_net"} for c in cands)
+
+
+def test_lagged_exec_inputs_zero_lookahead_and_cpcv_portfolio_alignment() -> None:
+    etf_df, macro_df, ff_df = _make_synthetic_market(n_days=260, n_syms=6, seed=29)
+    adv_base, atr_base = compute_lagged_exec_inputs(etf_df)
+
+    # Mutate bar t and beyond: t-1 exec inputs on bar t must remain bit-for-bit identical.
+    unique_dates = np.sort(etf_df["date"].unique())
+    target_date = pd.Timestamp(unique_dates[150])
+    mut_etf = etf_df.copy()
+    mask = mut_etf["date"] >= target_date
+    mut_etf.loc[mask, "high"] *= 8.0
+    mut_etf.loc[mask, "low"] *= 0.2
+    mut_etf.loc[mask, "close"] *= 4.0
+    mut_etf.loc[mask, "volume"] *= 30.0
+    adv_mut, atr_mut = compute_lagged_exec_inputs(mut_etf)
+
+    np.testing.assert_array_equal(
+        adv_base.loc[target_date].to_numpy(dtype=np.float64),
+        adv_mut.loc[target_date].to_numpy(dtype=np.float64),
+    )
+    np.testing.assert_array_equal(
+        atr_base.loc[target_date].to_numpy(dtype=np.float64),
+        atr_mut.loc[target_date].to_numpy(dtype=np.float64),
+    )
+
+    # Verify aligned CPCV applies 1.5x TCA (strictly lowers Sharpe vs 0.0x TCA) and trend-gate cash drag.
+    panel, _ = build_training_panel(etf_df, macro_df, ff_df, horizon_days=10)
+    cands = [
+        ModelCandidate("ridge", {"alpha": 250.0}),
+        ModelCandidate("ridge", {"alpha": 1000.0}),
+    ]
+    res_no_tca = evaluate_candidates_cpcv(
+        panel,
+        candidates=cands,
+        horizon_days=10,
+        n_groups=5,
+        k_test_groups=1,
+        purge_bars=10,
+        embargo_bars=10,
+        etf_df=etf_df,
+        ff_factors_df=ff_df,
+        tca_multiplier=0.0,
+        trend_dist50_min=0.0,
+        inv_vol_sizing=True,
+    )
+    res_tca_15 = evaluate_candidates_cpcv(
+        panel,
+        candidates=cands,
+        horizon_days=10,
+        n_groups=5,
+        k_test_groups=1,
+        purge_bars=10,
+        embargo_bars=10,
+        etf_df=etf_df,
+        ff_factors_df=ff_df,
+        tca_multiplier=1.5,
+        trend_dist50_min=0.0,
+        inv_vol_sizing=True,
+    )
+    assert res_tca_15["best_summary"]["evaluation_mode"] == "aligned_daily_portfolio"
+    assert res_tca_15["best_summary"]["mean_oos_sharpe"] <= res_no_tca["best_summary"]["mean_oos_sharpe"]
+
+    # Impossible trend gate threshold forces 100% cash -> 0 trades and 0.0 Sharpe across all folds.
+    res_all_cash = evaluate_candidates_cpcv(
+        panel,
+        candidates=cands,
+        horizon_days=10,
+        n_groups=5,
+        k_test_groups=1,
+        purge_bars=10,
+        embargo_bars=10,
+        etf_df=etf_df,
+        ff_factors_df=ff_df,
+        tca_multiplier=1.5,
+        trend_dist50_min=999.0,
+        inv_vol_sizing=True,
+    )
+    assert res_all_cash["best_summary"]["mean_oos_sharpe"] == 0.0
+    assert res_all_cash["best_summary"]["mean_is_sharpe"] == 0.0
+
+
+def test_simulate_portfolio_from_panels_inv_vol_vs_equal_weight() -> None:
+    # Two symbols: low-vol vs high-vol; inv_vol_sizing must allocate more notional to lower-ATR asset.
+    open_arr = np.full((10, 2), 100.0, dtype=float)
+    close_arr = np.vstack([
+        np.full(2, 100.0),
+        np.column_stack([np.full(9, 102.0), np.full(9, 98.0)]),
+    ])
+    adv_arr = np.full((10, 2), 1_000_000.0, dtype=float)
+    atr_arr = np.column_stack([np.full(10, 1.0), np.full(10, 4.0)])
+    score_mat = np.zeros((10, 2), dtype=float)
+    score_mat[0, :] = [0.05, 0.05]
+
+    sim_eq = simulate_portfolio_from_panels(
+        np.arange(10), open_arr, close_arr, adv_arr, atr_arr, score_mat,
+        horizon_days=10, top_k=2, tca_multiplier=1.5, inv_vol_sizing=False, initial_capital=100_000.0,
+    )
+    sim_iv = simulate_portfolio_from_panels(
+        np.arange(10), open_arr, close_arr, adv_arr, atr_arr, score_mat,
+        horizon_days=10, top_k=2, tca_multiplier=1.5, inv_vol_sizing=True, initial_capital=100_000.0,
+    )
+    # Asset 0 gained +2% and Asset 1 lost -2%; inverse-vol (80% in Asset 0, 20% in Asset 1) must beat 50/50.
+    assert sim_iv["equity_curve"][-1] > sim_eq["equity_curve"][-1]
+
