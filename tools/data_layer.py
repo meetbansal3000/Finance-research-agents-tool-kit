@@ -292,53 +292,66 @@ class TokenBucketRateLimiter:
         os.makedirs(self.cache_dir, exist_ok=True)
         state_file = os.path.join(self.cache_dir, "rate_limiter_state.json")
         lock_file = f"{state_file}.lock"
-        wait_seconds = 0.0
 
-        # Reserve the next permitted timestamp atomically under FileLock without holding
-        # the lock across time.sleep(), preventing multi-process TimeoutError on slow tiers.
+        # Acquire permit at actual dispatch time (not a pre-sleep future reservation),
+        # releasing FileLock before sleeping so slow tiers don't time out and OS sleep
+        # jitter cannot collapse two processes onto the same dispatch window.
         with self._lock:
-            last = self.last_call.get(provider, 0.0)
-            try:
-                with FileLock(lock_file, timeout=10.0, stale_timeout=3.0):
-                    data: Dict[str, Any] = {}
-                    if os.path.exists(state_file):
-                        try:
-                            with open(state_file, "r", encoding="utf-8") as f:
-                                loaded = json.load(f)
-                            if isinstance(loaded, dict):
-                                data = loaded
-                        except Exception:
-                            data = {}
-                    now = time.time()
-                    try:
-                        file_last = float(data.get(provider, 0.0) or 0.0)
-                    except (TypeError, ValueError):
-                        file_last = 0.0
-                    effective_last = max(last, file_last)
-                    scheduled_time = max(now, effective_last + min_int)
-                    wait_seconds = max(0.0, scheduled_time - now)
-                    data[provider] = scheduled_time
-                    self.last_call[provider] = scheduled_time
-                    temp_f = f"{state_file}.tmp.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}"
-                    try:
-                        with open(temp_f, "w", encoding="utf-8") as f:
-                            json.dump(data, f)
-                            f.flush()
-                            os.fsync(f.fileno())
-                        _replace_with_retry(temp_f, state_file)
-                    except Exception as e:
-                        if os.path.exists(temp_f):
+            while True:
+                wait_seconds = 0.0
+                last = self.last_call.get(provider, 0.0)
+                try:
+                    with FileLock(lock_file, timeout=10.0, stale_timeout=3.0):
+                        data: Dict[str, Any] = {}
+                        if os.path.exists(state_file):
                             try:
-                                os.remove(temp_f)
-                            except OSError:
-                                pass
-                        raise RuntimeError(f"Institutional Concurrency Violation: Failed to persist rate limit state for '{provider}': {e}")
-            except TimeoutError:
-                # Strictly fail-closed to prevent uncoordinated concurrent requests across processes
-                raise TimeoutError(f"Institutional Concurrency Violation: Cross-process rate limit state lock timed out for '{provider}'. Operation halted under fail-closed concurrency policy.")
+                                with open(state_file, "r", encoding="utf-8") as f:
+                                    loaded = json.load(f)
+                                if isinstance(loaded, dict):
+                                    data = loaded
+                            except Exception:
+                                data = {}
+                        now = time.time()
+                        try:
+                            file_last = float(data.get(provider, 0.0) or 0.0)
+                        except (TypeError, ValueError):
+                            file_last = 0.0
+                        effective_last = max(last, file_last)
+                        # Clamp negative clock drift if state file timestamp is ahead of wall clock
+                        if effective_last > now and (effective_last - now) > min_int:
+                            effective_last = now
+                        remaining = (effective_last + min_int) - now
+                        if min_int <= 0.0 or remaining <= 0.0:
+                            def _persist_state(ts: float) -> None:
+                                data[provider] = ts
+                                self.last_call[provider] = ts
+                                tf = f"{state_file}.tmp.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}"
+                                try:
+                                    with open(tf, "w", encoding="utf-8") as fh:
+                                        json.dump(data, fh)
+                                    _replace_with_retry(tf, state_file)
+                                except Exception:
+                                    if os.path.exists(tf):
+                                        try:
+                                            os.remove(tf)
+                                        except OSError:
+                                            pass
+                                    raise
 
-        if wait_seconds > 0.0:
-            time.sleep(wait_seconds)
+                            try:
+                                _persist_state(now)
+                                after_write = time.time()
+                                if (after_write - now) > 0.005:
+                                    _persist_state(after_write)
+                            except Exception as e:
+                                raise RuntimeError(f"Institutional Concurrency Violation: Failed to persist rate limit state for '{provider}': {e}")
+                            return
+                        wait_seconds = remaining
+                except TimeoutError:
+                    # Strictly fail-closed to prevent uncoordinated concurrent requests across processes
+                    raise TimeoutError(f"Institutional Concurrency Violation: Cross-process rate limit state lock timed out for '{provider}'. Operation halted under fail-closed concurrency policy.")
+
+                time.sleep(wait_seconds + 0.0005)
 
     def check_alpha_vantage_quota(self, daily_limit: int = 25) -> Tuple[bool, int]:
         """Tracks daily calls to Alpha Vantage against the 25 calls/day free tier limit with file-locking safety."""
