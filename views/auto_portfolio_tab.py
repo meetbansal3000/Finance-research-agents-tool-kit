@@ -7,9 +7,12 @@ portfolio execution inside the Meridian Streamlit Terminal.
 from __future__ import annotations
 
 import datetime
+import hashlib
+import html
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from typing import Any, Dict, Optional, Tuple
 
 import pandas as pd
@@ -99,6 +102,150 @@ def _stop_fast_daemon() -> None:
     os.makedirs(os.path.dirname(_DAEMON_STOP_FLAG), exist_ok=True)
     with open(_DAEMON_STOP_FLAG, "w", encoding="utf-8") as f:
         f.write("stop\n")
+
+
+def resolve_alpaca_stream_status(
+    in_process_status: Optional[Dict[str, Any]],
+    daemon_status: Optional[Dict[str, Any]],
+    *,
+    daemon_alive: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """
+    Resolve Alpaca IEX WebSocket stream status across both the Streamlit process
+    and the decoupled Fast Risk Daemon (`daemon_status.alpaca_stream_connected`).
+    """
+    in_proc = in_process_status or {}
+    d_stat = daemon_status or {}
+    in_proc_live = bool(in_proc.get("authenticated"))
+
+    if daemon_alive is None:
+        pid_val = d_stat.get("pid")
+        if pid_val is not None:
+            daemon_alive_eff = bool(d_stat.get("running")) and _is_pid_alive(pid_val)
+        else:
+            daemon_alive_eff = bool(d_stat.get("running"))
+    else:
+        daemon_alive_eff = bool(daemon_alive)
+
+    daemon_stream_live = bool(d_stat.get("alpaca_stream_connected")) and daemon_alive_eff
+
+    if in_proc_live:
+        return {
+            "live": True,
+            "label": "LIVE",
+            "source": "IN_PROCESS",
+            "source_label": "In-Process Stream",
+            "in_process_live": True,
+            "daemon_live": daemon_stream_live,
+        }
+    if daemon_stream_live:
+        return {
+            "live": True,
+            "label": "LIVE",
+            "source": "DAEMON",
+            "source_label": "Fast Daemon Stream",
+            "in_process_live": False,
+            "daemon_live": True,
+        }
+    return {
+        "live": False,
+        "label": "STANDBY",
+        "source": "NONE",
+        "source_label": "Standby",
+        "in_process_live": False,
+        "daemon_live": False,
+    }
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def _cached_fetch_alpaca_desk_snapshot(
+    env_fingerprint: str,
+    timeout_seconds: float = 3.5,
+) -> Dict[str, Any]:
+    """Cached (30s TTL) Alpaca Paper account, positions, and open orders fetch with strict timeout."""
+    client = AlpacaBrokerClient(is_paper=True)
+    if not client.is_configured:
+        return {
+            "configured": False,
+            "connected": False,
+            "account": {"status": "NOT_CONFIGURED", "configured": False},
+            "positions": [],
+            "orders": [],
+            "error": "",
+        }
+
+    def _fetch() -> Dict[str, Any]:
+        acct = client.get_account()
+        status_u = str(acct.get("status") or "").upper()
+        if status_u in ("CONNECTION_ERROR", "SIMULATED_ACTIVE"):
+            return {"account": acct, "positions": [], "orders": []}
+        pos = client.get_positions()
+        orders = client.get_orders(status="open")
+        return {"account": acct, "positions": pos, "orders": orders}
+
+    pool = ThreadPoolExecutor(max_workers=1)
+    fut = pool.submit(_fetch)
+    try:
+        res = fut.result(timeout=max(0.5, float(timeout_seconds)))
+    except FuturesTimeoutError:
+        pool.shutdown(wait=False, cancel_futures=True)
+        return {
+            "configured": True,
+            "connected": False,
+            "account": {"status": "TIMEOUT", "configured": True, "equity_usd": 0.0, "cash_usd": 0.0, "buying_power_usd": 0.0},
+            "positions": [],
+            "orders": [],
+            "error": f"Timed out after {float(timeout_seconds):.1f}s",
+        }
+    except Exception as exc:
+        pool.shutdown(wait=False, cancel_futures=True)
+        return {
+            "configured": True,
+            "connected": False,
+            "account": {"status": "CONNECTION_ERROR", "configured": True, "equity_usd": 0.0, "cash_usd": 0.0, "buying_power_usd": 0.0},
+            "positions": [],
+            "orders": [],
+            "error": str(exc),
+        }
+    finally:
+        pool.shutdown(wait=False)
+
+    acct = res.get("account") or {}
+    raw_status = str(acct.get("status") or "").upper()
+    connected = bool(acct.get("configured", True)) and raw_status not in ("CONNECTION_ERROR", "SIMULATED_ACTIVE", "TIMEOUT")
+    return {
+        "configured": True,
+        "connected": connected,
+        "account": acct,
+        "positions": list(res.get("positions") or []),
+        "orders": list(res.get("orders") or []),
+        "error": str(acct.get("error") or ""),
+    }
+
+
+def get_alpaca_desk_snapshot(timeout_seconds: float = 3.5) -> Dict[str, Any]:
+    """Return cached live Alpaca Paper desk state without network calls when credentials are absent."""
+    client = AlpacaBrokerClient(is_paper=True)
+    if not client.is_configured:
+        return {
+            "configured": False,
+            "connected": False,
+            "account": {"status": "NOT_CONFIGURED", "configured": False},
+            "positions": [],
+            "orders": [],
+            "error": "",
+        }
+    sig_src = f"{client.api_key}:{client.secret_key}:{client.base_url}"
+    env_fp = hashlib.sha256(sig_src.encode("utf-8")).hexdigest()[:12]
+    return _cached_fetch_alpaca_desk_snapshot(env_fp, timeout_seconds=timeout_seconds)
+
+
+def clear_alpaca_desk_cache() -> None:
+    """Invalidate the 30s Alpaca Paper desk snapshot cache (e.g. after order submission/close)."""
+    try:
+        _cached_fetch_alpaca_desk_snapshot.clear()
+    except Exception:
+        pass
 
 
 _TRIGGER_BADGES = {
@@ -391,12 +538,25 @@ def _render_live_monitor_body(
     gs_lbl = "LOCAL TS" if GsQuantBridge().is_available() else "OFFLINE"
     mode_txt = "LIVE AUTO-PILOT ON" if cfg.enabled else "MONITOR ONLY (Auto-Exec Off)"
     mkt_txt = "US MARKET OPEN" if market_open else ("AFTER-HOURS PAPER ON" if cfg.allow_after_hours_paper else "US MARKET CLOSED")
+    ap_snap_banner = get_alpaca_desk_snapshot()
+    if ap_snap_banner.get("connected"):
+        ap_acct_b = ap_snap_banner.get("account") or {}
+        alpaca_banner_html = (
+            f"🦙 <b>Alpaca Paper:</b> <code style=\"color:#10B981;\">"
+            f"${float(ap_acct_b.get('equity_usd') or 0.0):,.2f} ({html.escape(str(ap_acct_b.get('status') or 'ACTIVE'))})"
+            f"</code>"
+        )
+    elif ap_snap_banner.get("configured"):
+        ap_st_b = html.escape(str((ap_snap_banner.get("account") or {}).get("status") or "OFFLINE"))
+        alpaca_banner_html = f"🦙 <b>Alpaca Paper:</b> <code style=\"color:#F59E0B;\">{ap_st_b}</code>"
+    else:
+        alpaca_banner_html = "🦙 <b>Alpaca Paper:</b> <code style=\"color:#94A3B8;\">NOT CONFIGURED</code>"
     st.markdown(
         f"""
         <div style="background:rgba(15,23,42,0.85); border:1px solid rgba(16,185,129,0.35); border-radius:8px; padding:8px 14px; margin-bottom:10px; display:flex; justify-content:space-between; flex-wrap:wrap; gap:10px; font-size:0.80rem;">
             <span>🤖 <b>{mode_txt}</b> · <code>{mkt_txt}</code> · 📘 <b>Day-Trader Skill:</b> <code style="color:#F59E0B;">{dts_lbl}</code> · 📐 <b>gs-quant:</b> <code style="color:#A78BFA;">{gs_lbl}</code></span>
             <span>⚡ <b>Cycle:</b> <code style="color:#10B981;">{latency_ms:,.0f} ms</code> · 🎲 <b>MC Kernel:</b> <code style="color:#38BDF8;">{mc_ms:.2f} ms ({cfg.mc_paths:,} paths)</code> · <b>TF:</b> <code>{cfg.chart_interval}</code></span>
-            <span>📊 <b>Equity:</b> <code>${float(res.get('total_equity', 0.0)):,.2f}</code> · <b>Cash:</b> <code>${float(res.get('cash_balance', 0.0)):,.2f}</code> · <b>Unrealized:</b> <code>${float(res.get('unrealized_pnl', 0.0)):+,.2f}</code></span>
+            <span>📊 <b>Equity:</b> <code>${float(res.get('total_equity', 0.0)):,.2f}</code> · <b>Cash:</b> <code>${float(res.get('cash_balance', 0.0)):,.2f}</code> · <b>Unrealized:</b> <code>${float(res.get('unrealized_pnl', 0.0)):+,.2f}</code> · {alpaca_banner_html}</span>
         </div>
         """,
         unsafe_allow_html=True,
@@ -679,11 +839,18 @@ def render_auto_portfolio_monitor() -> None:
         d1, d2, d3 = st.columns([3.2, 1.3, 1.3])
         with d1:
             if daemon_alive:
+                d_stream_info = resolve_alpaca_stream_status(
+                    get_alpaca_stream().get_status(),
+                    d_stat,
+                    daemon_alive=daemon_alive,
+                )
+                d_stream_txt = "🟢 LIVE" if d_stream_info["live"] else "⚪ STANDBY"
                 st.markdown(
                     f"🟢 **Fast Risk Daemon ACTIVE** (`PID {d_stat.get('pid')}` · "
                     f"`{d_stat.get('fast_tick_seconds', cfg.fast_tick_seconds)}s` tick · "
                     f"Last: `{float(d_stat.get('last_latency_ms', 0.0)):,.0f} ms` · "
-                    f"Ticks: `{d_stat.get('ticks', 0)}`)"
+                    f"Ticks: `{d_stat.get('ticks', 0)}` · "
+                    f"IEX Stream: **{d_stream_txt}**)"
                 )
             else:
                 st.markdown("⚪ **Fast Risk Daemon STOPPED** — start it to enforce stops & trailing locks every 2s even when the browser is closed.")
@@ -876,16 +1043,32 @@ def render_auto_portfolio_monitor() -> None:
         if not ap_client.is_configured:
             st.info("Alpaca Paper API credentials not configured (`APCA_API_KEY_ID` / `APCA_API_SECRET_KEY`).")
         else:
-            ap_acct = ap_client.get_account()
-            ap_pos = ap_client.get_positions()
-            ap_orders = ap_client.get_orders(status="open")
-            ap_stream_stat = get_alpaca_stream().get_status()
+            ap_snap = get_alpaca_desk_snapshot()
+            ap_acct = ap_snap.get("account") or {}
+            ap_pos = ap_snap.get("positions") or []
+            ap_orders = ap_snap.get("orders") or []
+            d_stat_now = load_fast_daemon_status()
+            daemon_alive_now = bool(d_stat_now.get("running")) and _is_pid_alive(d_stat_now.get("pid"))
+            ap_stream_info = resolve_alpaca_stream_status(
+                get_alpaca_stream().get_status(),
+                d_stat_now,
+                daemon_alive=daemon_alive_now,
+            )
+            if ap_snap.get("error"):
+                st.warning(f"Alpaca Paper API unavailable (graceful fallback): {html.escape(str(ap_snap['error']))}")
             ak1, ak2, ak3, ak4, ak5 = st.columns(5)
             ak1.metric("Alpaca Equity", f"${float(ap_acct.get('equity_usd') or 0.0):,.2f}", ap_acct.get("status", ""))
             ak2.metric("Alpaca Cash", f"${float(ap_acct.get('cash_usd') or 0.0):,.2f}")
             ak3.metric("Buying Power", f"${float(ap_acct.get('buying_power_usd') or 0.0):,.2f}")
             ak4.metric("Open Positions", len(ap_pos), f"{len(ap_orders)} open orders")
-            ak5.metric("IEX Stream", "LIVE" if ap_stream_stat.get("authenticated") else "STANDBY", f"Mirror: {'ON' if cfg.mirror_to_alpaca else 'OFF'}")
+            ak5.metric(
+                "IEX Stream",
+                ap_stream_info["label"],
+                f"{ap_stream_info['source_label']} · Mirror: {'ON' if cfg.mirror_to_alpaca else 'OFF'}",
+            )
+            if st.button("🔄 Refresh Alpaca Desk", key="ap_alpaca_refresh_btn"):
+                clear_alpaca_desk_cache()
+                st.rerun()
 
             oc1, oc2, oc3, oc4, oc5 = st.columns([1.2, 1.0, 1.0, 1.2, 1.4])
             with oc1:
@@ -927,6 +1110,7 @@ def render_auto_portfolio_monitor() -> None:
                             time_in_force="day",
                         )
                     if ok_ap:
+                        clear_alpaca_desk_cache()
                         st.toast(msg_ap, icon="🦙")
                         st.rerun()
                     else:
@@ -943,6 +1127,7 @@ def render_auto_portfolio_monitor() -> None:
                         if st.button(f"🔴 Close {p['symbol']}", key=f"ap_alpaca_close_{p['symbol']}", width="stretch"):
                             ok_cl, msg_cl, _ = ap_client.close_position(p["symbol"])
                             if ok_cl:
+                                clear_alpaca_desk_cache()
                                 st.toast(msg_cl, icon="🟢")
                                 st.rerun()
                             else:
