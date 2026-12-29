@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence as AbcSequence
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
@@ -148,6 +149,7 @@ class PortfolioRiskConfig(BaseModel):
 
     target_ann_vol: float = Field(default=0.11, gt=0.0, le=2.0)
     max_leverage: float = Field(default=1.0, gt=0.0, le=5.0)
+    max_net_exposure: Optional[float] = Field(default=None, gt=0.0, le=5.0)
     max_single_weight: float = Field(default=0.25, gt=0.0, le=1.0)
     max_sector_weight: float = Field(default=0.40, gt=0.0, le=1.0)
     min_beta: float = Field(default=-0.10, ge=-5.0, le=5.0)
@@ -402,6 +404,446 @@ class PortfolioRiskEngine:
         """Build read-only risk telemetry payload for DeskBridge."""
         return build_risk_telemetry(desk_state, macro_snapshot=macro_snapshot, config=self.config)
 
+    def _compute_portfolio_vol(
+        self,
+        weights: Dict[str, float],
+        asset_vols: Dict[str, float],
+        corr_matrix: Optional[Any] = None,
+    ) -> float:
+        """Compute annualized portfolio volatility using diagonal or correlated covariance."""
+        keys, w_vec, v_vec = _coerce_weights_and_vols(weights, asset_vols)
+        if not keys:
+            return 0.0
+        corr = _coerce_corr_matrix(corr_matrix, keys)
+        if corr is not None:
+            cov = np.outer(v_vec, v_vec) * corr
+            port_var = float(w_vec @ cov @ w_vec)
+        else:
+            port_var = float(np.sum((w_vec * v_vec) ** 2))
+        return math.sqrt(max(0.0, port_var))
+
+    def evaluate_pre_trade_gate(
+        self,
+        *,
+        symbol: str,
+        side: str,
+        proposed_notional_usd: float,
+        entry_price: float,
+        current_weights: Optional[Mapping[str, float]] = None,
+        positions: Optional[Sequence[Dict[str, Any]]] = None,
+        equity_usd: float = 100_000.0,
+        asset_vols: Optional[Mapping[str, float]] = None,
+        candidate_ann_vol: Optional[float] = None,
+        corr_matrix: Optional[Any] = None,
+        sector_map: Optional[Dict[str, str]] = None,
+        macro_snapshot: Optional[Dict[str, Any]] = None,
+        vix_t1: Optional[float] = None,
+        t10y2y_t1: Optional[float] = None,
+        equity_curve: Optional[Sequence[float]] = None,
+        min_order_usd: float = 0.0,
+        allow_scale_down: bool = True,
+        default_asset_vol: float = 0.22,
+    ) -> Dict[str, Any]:
+        """
+        Unified portfolio-level pre-trade risk gate enforcing:
+        1. Drawdown circuit breaker (1-day loss & peak-to-trough trailing DD)
+        2. Strictly t-1 lagged macro regime exposure throttle (VIXCLS & T10Y2Y)
+        3. Single-name and GICS sector exposure caps
+        4. Portfolio gross and net exposure caps
+        5. Portfolio volatility targeting (with optional asset correlation matrix)
+        """
+        sym = str(symbol or "").strip().upper()
+        clean_side = str(side or "BUY").strip().upper()
+        eq = _clean_float(equity_usd, 0.0)
+        px = _clean_float(entry_price, 0.0)
+        prop_notional = max(0.0, _clean_float(proposed_notional_usd, 0.0))
+
+        macro = macro_snapshot if isinstance(macro_snapshot, Mapping) else {}
+        eff_vix = _clean_optional_float(
+            vix_t1 if vix_t1 is not None else (macro.get("vix_t1") if "vix_t1" in macro else macro.get("VIXCLS", macro.get("vix")))
+        )
+        eff_curve = _clean_optional_float(
+            t10y2y_t1 if t10y2y_t1 is not None else (macro.get("t10y2y_t1") if "t10y2y_t1" in macro else macro.get("T10Y2Y", macro.get("t10y2y")))
+        )
+        macro_throttle = self.compute_macro_throttle(vix_t1=eff_vix, t10y2y_t1=eff_curve)
+        cb_res = self.evaluate_drawdown_circuit_breaker(equity_curve or [])
+
+        eff_target_vol = float(self.config.target_ann_vol)
+        base_net_cap = float(
+            self.config.max_net_exposure
+            if self.config.max_net_exposure is not None
+            else self.config.max_leverage
+        )
+        cb_scale = float(cb_res.get("target_exposure_scale", 1.0))
+        eff_gross_cap = float(self.config.max_leverage) * macro_throttle * cb_scale
+        eff_net_cap = base_net_cap * macro_throttle * cb_scale
+
+        def _reject(
+            rule: str,
+            reason: str,
+            *,
+            curr_gross: float = 0.0,
+            proj_gross: float = 0.0,
+            curr_net: float = 0.0,
+            proj_net: float = 0.0,
+            exist_vol: float = 0.0,
+            proj_vol: float = 0.0,
+        ) -> Dict[str, Any]:
+            return {
+                "allowed": False,
+                "scaled": False,
+                "scale_reasons": [],
+                "rule": rule,
+                "rejection_reason": reason,
+                "approved_shares": 0,
+                "approved_notional_usd": 0.0,
+                "proposed_notional_usd": round(prop_notional, 2),
+                "macro_throttle": macro_throttle,
+                "macro_as_of": str(macro.get("as_of") or macro.get("date") or ""),
+                "vix_t1": eff_vix,
+                "t10y2y_t1": eff_curve,
+                "drawdown_circuit_breaker": cb_res,
+                "current_gross_exposure": round(curr_gross, 4),
+                "projected_gross_exposure": round(proj_gross, 4),
+                "effective_gross_cap": round(eff_gross_cap, 4),
+                "current_net_exposure": round(curr_net, 4),
+                "projected_net_exposure": round(proj_net, 4),
+                "effective_net_cap": round(eff_net_cap, 4),
+                "existing_portfolio_vol": round(exist_vol, 4),
+                "projected_portfolio_vol": round(proj_vol, 4),
+                "target_ann_vol": round(eff_target_vol, 4),
+                "vol_targeted_weights": {},
+            }
+
+        if not sym or eq <= 0.0 or px <= 0.0 or prop_notional <= 0.0:
+            return _reject("PORTFOLIO_INVALID_ORDER", "Invalid symbol, equity, price, or order notional.")
+
+        existing_weights: Dict[str, float] = {}
+        if isinstance(current_weights, Mapping):
+            for k, v in current_weights.items():
+                sk = str(k).strip().upper()
+                wv = _clean_float(v, 0.0)
+                if sk and abs(wv) > 1e-12:
+                    existing_weights[sk] = existing_weights.get(sk, 0.0) + wv
+        else:
+            for pos in positions or ():
+                if not isinstance(pos, Mapping):
+                    continue
+                p_sym = str(pos.get("symbol") or "").strip().upper()
+                if not p_sym:
+                    continue
+                p_side = str(pos.get("side") or "BUY").strip().upper()
+                qty = abs(_clean_float(pos.get("quantity", pos.get("qty")), 0.0))
+                p_px = _clean_float(pos.get("current_price"), 0.0) or _clean_float(pos.get("entry_price"), 0.0)
+                mult = _clean_float(pos.get("multiplier"), 1.0) or 1.0
+                notional = qty * p_px * mult
+                if notional <= 0.0:
+                    notional = abs(_clean_float(pos.get("market_value"), 0.0))
+                if notional <= 0.0:
+                    continue
+                signed = -notional if p_side == "SELL" else notional
+                existing_weights[p_sym] = existing_weights.get(p_sym, 0.0) + (signed / eq)
+
+        current_gross = sum(abs(v) for v in existing_weights.values())
+        current_net = sum(existing_weights.values())
+
+        vols: Dict[str, float] = {}
+        fallback_v = max(0.01, _clean_float(default_asset_vol, 0.22))
+        if isinstance(asset_vols, Mapping):
+            for k, v in asset_vols.items():
+                fv = _clean_float(v, 0.0)
+                if fv > 0.0:
+                    vols[str(k).strip().upper()] = fv
+        for k in existing_weights:
+            if k not in vols:
+                vols[k] = fallback_v
+        cand_v = _clean_optional_float(candidate_ann_vol)
+        if cand_v is not None and cand_v > 0.0:
+            vols[sym] = cand_v
+        elif sym not in vols:
+            vols[sym] = fallback_v
+
+        exist_vol = self._compute_portfolio_vol(existing_weights, vols, corr_matrix=corr_matrix)
+
+        if cb_res.get("triggered"):
+            return _reject(
+                "PORTFOLIO_DRAWDOWN_CIRCUIT_BREAKER",
+                f"Portfolio drawdown circuit breaker active: {cb_res.get('reason')}",
+                curr_gross=current_gross,
+                proj_gross=current_gross,
+                curr_net=current_net,
+                proj_net=current_net,
+                exist_vol=exist_vol,
+                proj_vol=exist_vol,
+            )
+
+        direction = -1.0 if clean_side == "SELL" else 1.0
+        w_exist_sym = existing_weights.get(sym, 0.0)
+        cand_weight_abs = (prop_notional / eq) * macro_throttle
+        scale_reasons: List[str] = []
+        limiting_rule = "OK"
+
+        if macro_throttle < 1.0 - 1e-9:
+            scale_reasons.append(f"t-1 macro throttle {macro_throttle:.3f}x")
+            limiting_rule = "PORTFOLIO_MACRO_THROTTLE"
+
+        # 1. Single-name exposure cap (from PortfolioRiskConfig.max_single_weight)
+        projected_sym_w = w_exist_sym + direction * cand_weight_abs
+        if abs(projected_sym_w) > abs(w_exist_sym) + 1e-9 and abs(projected_sym_w) > self.config.max_single_weight + 1e-9:
+            single_headroom = max(0.0, self.config.max_single_weight - abs(w_exist_sym))
+            if (not allow_scale_down) or single_headroom <= 1e-9:
+                return _reject(
+                    "PORTFOLIO_SINGLE_NAME_CAP",
+                    f"{sym} projected weight {abs(projected_sym_w):.2%} exceeds {self.config.max_single_weight:.2%} single-name cap.",
+                    curr_gross=current_gross,
+                    proj_gross=current_gross - abs(w_exist_sym) + abs(projected_sym_w),
+                    curr_net=current_net,
+                    proj_net=current_net + direction * cand_weight_abs,
+                    exist_vol=exist_vol,
+                    proj_vol=exist_vol,
+                )
+            cand_weight_abs = min(cand_weight_abs, single_headroom)
+            scale_reasons.append(f"single-name cap {self.config.max_single_weight:.1%}")
+            limiting_rule = "PORTFOLIO_SINGLE_NAME_CAP"
+
+        # 2. GICS sector gross exposure cap (aligned with PortfolioRiskEngine.apply_exposure_caps)
+        sym_sec = get_gics_sector(sym, custom_sector_map=sector_map)
+        other_sec_gross = sum(
+            abs(w)
+            for k, w in existing_weights.items()
+            if k != sym and get_gics_sector(k, custom_sector_map=sector_map) == sym_sec
+        )
+        curr_sec_gross = other_sec_gross + abs(w_exist_sym)
+        proj_sec_gross = other_sec_gross + abs(w_exist_sym + direction * cand_weight_abs)
+        if proj_sec_gross > curr_sec_gross + 1e-9 and proj_sec_gross > self.config.max_sector_weight + 1e-9:
+            sec_headroom = max(0.0, self.config.max_sector_weight - curr_sec_gross)
+            if (not allow_scale_down) or sec_headroom <= 1e-9:
+                return _reject(
+                    "PORTFOLIO_SECTOR_CAP",
+                    f"{sym_sec} projected gross exposure {proj_sec_gross:.2%} exceeds {self.config.max_sector_weight:.2%} cap.",
+                    curr_gross=current_gross,
+                    proj_gross=current_gross - abs(w_exist_sym) + abs(w_exist_sym + direction * cand_weight_abs),
+                    curr_net=current_net,
+                    proj_net=current_net + direction * cand_weight_abs,
+                    exist_vol=exist_vol,
+                    proj_vol=exist_vol,
+                )
+            cand_weight_abs = min(cand_weight_abs, sec_headroom)
+            scale_reasons.append(f"{sym_sec} sector cap {self.config.max_sector_weight:.1%}")
+            limiting_rule = "PORTFOLIO_SECTOR_CAP"
+
+        # 3. Portfolio gross exposure cap (max_leverage * macro_throttle)
+        proj_gross = current_gross - abs(w_exist_sym) + abs(w_exist_sym + direction * cand_weight_abs)
+        if proj_gross > current_gross + 1e-9 and proj_gross > eff_gross_cap + 1e-9:
+            gross_headroom = max(0.0, eff_gross_cap - current_gross) if (w_exist_sym * direction >= 0.0) else max(
+                0.0, eff_gross_cap - (current_gross - abs(w_exist_sym))
+            )
+            if (not allow_scale_down) or gross_headroom <= 1e-9:
+                return _reject(
+                    "PORTFOLIO_GROSS_EXPOSURE_CAP",
+                    f"Projected gross exposure {proj_gross:.3f}x exceeds effective cap {eff_gross_cap:.3f}x (macro_throttle={macro_throttle:.3f}).",
+                    curr_gross=current_gross,
+                    proj_gross=proj_gross,
+                    curr_net=current_net,
+                    proj_net=current_net + direction * cand_weight_abs,
+                    exist_vol=exist_vol,
+                    proj_vol=exist_vol,
+                )
+            cand_weight_abs = min(cand_weight_abs, gross_headroom)
+            scale_reasons.append(f"gross cap {eff_gross_cap:.2f}x")
+            limiting_rule = "PORTFOLIO_GROSS_EXPOSURE_CAP"
+
+        # 4. Portfolio net exposure cap (max_net_exposure * macro_throttle)
+        proj_net = current_net + direction * cand_weight_abs
+        if abs(proj_net) > abs(current_net) + 1e-9 and abs(proj_net) > eff_net_cap + 1e-9:
+            net_headroom = max(0.0, eff_net_cap - current_net) if direction > 0.0 else max(0.0, eff_net_cap + current_net)
+            if (not allow_scale_down) or net_headroom <= 1e-9:
+                return _reject(
+                    "PORTFOLIO_NET_EXPOSURE_CAP",
+                    f"Projected net exposure {proj_net:+.3f}x exceeds effective cap ±{eff_net_cap:.3f}x (macro_throttle={macro_throttle:.3f}).",
+                    curr_gross=current_gross,
+                    proj_gross=current_gross - abs(w_exist_sym) + abs(w_exist_sym + direction * cand_weight_abs),
+                    curr_net=current_net,
+                    proj_net=proj_net,
+                    exist_vol=exist_vol,
+                    proj_vol=exist_vol,
+                )
+            cand_weight_abs = min(cand_weight_abs, net_headroom)
+            scale_reasons.append(f"net cap ±{eff_net_cap:.2f}x")
+            limiting_rule = "PORTFOLIO_NET_EXPOSURE_CAP"
+
+        # 5. Portfolio volatility target (apply_volatility_target upper-bound enforcement)
+        trial_weights = dict(existing_weights)
+        trial_weights[sym] = w_exist_sym + direction * cand_weight_abs
+        post_vol = self._compute_portfolio_vol(trial_weights, vols, corr_matrix=corr_matrix)
+        vol_targeted = self.apply_volatility_target(
+            trial_weights,
+            vols,
+            target_ann_vol=eff_target_vol,
+            max_leverage=eff_gross_cap if eff_gross_cap > 0.0 else self.config.max_leverage,
+            corr_matrix=corr_matrix,
+        )
+
+        if post_vol > eff_target_vol + 1e-9 and post_vol > exist_vol + 1e-9:
+            if exist_vol >= eff_target_vol - 1e-9:
+                return _reject(
+                    "PORTFOLIO_VOLATILITY_TARGET",
+                    f"Portfolio vol {exist_vol:.2%} already at/above target {eff_target_vol:.2%}; {sym} raises vol to {post_vol:.2%}.",
+                    curr_gross=current_gross,
+                    proj_gross=current_gross - abs(w_exist_sym) + abs(trial_weights[sym]),
+                    curr_net=current_net,
+                    proj_net=current_net + direction * cand_weight_abs,
+                    exist_vol=exist_vol,
+                    proj_vol=post_vol,
+                )
+            if not allow_scale_down:
+                return _reject(
+                    "PORTFOLIO_VOLATILITY_TARGET",
+                    f"Projected portfolio vol {post_vol:.2%} exceeds target {eff_target_vol:.2%}.",
+                    curr_gross=current_gross,
+                    proj_gross=current_gross - abs(w_exist_sym) + abs(trial_weights[sym]),
+                    curr_net=current_net,
+                    proj_net=current_net + direction * cand_weight_abs,
+                    exist_vol=exist_vol,
+                    proj_vol=post_vol,
+                )
+
+            lo_a, hi_a = 0.0, 1.0
+            for _ in range(32):
+                mid_a = 0.5 * (lo_a + hi_a)
+                w_test = dict(existing_weights)
+                w_test[sym] = w_exist_sym + direction * (cand_weight_abs * mid_a)
+                if self._compute_portfolio_vol(w_test, vols, corr_matrix=corr_matrix) <= eff_target_vol:
+                    lo_a = mid_a
+                else:
+                    hi_a = mid_a
+            cand_weight_abs = cand_weight_abs * lo_a
+            if cand_weight_abs <= 1e-9:
+                return _reject(
+                    "PORTFOLIO_VOLATILITY_TARGET",
+                    f"Projected portfolio vol {post_vol:.2%} leaves zero headroom under {eff_target_vol:.2%} target.",
+                    curr_gross=current_gross,
+                    proj_gross=current_gross,
+                    curr_net=current_net,
+                    proj_net=current_net,
+                    exist_vol=exist_vol,
+                    proj_vol=post_vol,
+                )
+            scale_reasons.append(f"vol target {eff_target_vol:.1%}")
+            limiting_rule = "PORTFOLIO_VOLATILITY_TARGET"
+
+        approved_notional = cand_weight_abs * eq
+        approved_shares = int(math.floor(approved_notional / px))
+        final_notional = round(approved_shares * px, 2)
+        final_w_delta = (final_notional / eq) if approved_shares > 0 else 0.0
+        final_weights = dict(existing_weights)
+        final_weights[sym] = w_exist_sym + direction * final_w_delta
+        final_gross = sum(abs(v) for v in final_weights.values())
+        final_net = sum(final_weights.values())
+        final_vol = self._compute_portfolio_vol(final_weights, vols, corr_matrix=corr_matrix)
+
+        if approved_shares < 1 or (float(min_order_usd or 0.0) > 0.0 and final_notional < float(min_order_usd)):
+            fail_rule = limiting_rule if limiting_rule != "OK" else "PORTFOLIO_RISK_CAP"
+            return _reject(
+                fail_rule,
+                (
+                    f"{sym} post-gate size ${final_notional:,.2f} ({approved_shares} sh) below minimum "
+                    f"${float(min_order_usd):,.2f} after {', '.join(scale_reasons) or 'portfolio risk caps'}."
+                ),
+                curr_gross=current_gross,
+                proj_gross=final_gross,
+                curr_net=current_net,
+                proj_net=final_net,
+                exist_vol=exist_vol,
+                proj_vol=final_vol,
+            )
+
+        return {
+            "allowed": True,
+            "scaled": bool(scale_reasons),
+            "scale_reasons": scale_reasons,
+            "rule": limiting_rule if scale_reasons else "OK",
+            "rejection_reason": None,
+            "approved_shares": approved_shares,
+            "approved_notional_usd": final_notional,
+            "proposed_notional_usd": round(prop_notional, 2),
+            "macro_throttle": macro_throttle,
+            "macro_as_of": str(macro.get("as_of") or macro.get("date") or ""),
+            "vix_t1": eff_vix,
+            "t10y2y_t1": eff_curve,
+            "drawdown_circuit_breaker": cb_res,
+            "current_gross_exposure": round(current_gross, 4),
+            "projected_gross_exposure": round(final_gross, 4),
+            "effective_gross_cap": round(eff_gross_cap, 4),
+            "current_net_exposure": round(current_net, 4),
+            "projected_net_exposure": round(final_net, 4),
+            "effective_net_cap": round(eff_net_cap, 4),
+            "existing_portfolio_vol": round(exist_vol, 4),
+            "projected_portfolio_vol": round(final_vol, 4),
+            "target_ann_vol": round(eff_target_vol, 4),
+            "vol_targeted_weights": vol_targeted,
+        }
+
+
+def load_t1_macro_snapshot(
+    macro_parquet_path: Union[str, Path],
+    as_of_date: Optional[Any] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Read strictly t-1 lagged VIXCLS and T10Y2Y from `macro_daily.parquet` in read-only mode.
+    Slices strictly before `t` BEFORE forward-filling so current/future rows never leak into t-1.
+    """
+    path = Path(macro_parquet_path)
+    if not path.is_file():
+        return None
+    try:
+        import pandas as pd
+
+        df = pd.read_parquet(path)
+        if df is None or df.empty:
+            return None
+        if "date" in df.columns:
+            df = df.copy()
+            df["date"] = pd.to_datetime(df["date"], errors="coerce").dt.tz_localize(None).dt.normalize()
+            df = df.dropna(subset=["date"]).sort_values("date")
+            if df.empty:
+                return None
+
+        if as_of_date is not None and "date" in df.columns:
+            cutoff = pd.Timestamp(as_of_date)
+            if cutoff.tzinfo is not None:
+                cutoff = cutoff.tz_localize(None)
+            cutoff = cutoff.normalize()
+            past_df = df[df["date"] < cutoff]
+            if past_df.empty:
+                return None
+            lag_df = past_df
+        else:
+            # Drop the latest (t) row before forward-filling when >= 2 rows exist (matches DeskBridge).
+            lag_df = df.iloc[:-1] if len(df) >= 2 else df
+
+        as_of_raw = lag_df["date"].iloc[-1] if "date" in lag_df.columns else ""
+        as_of = as_of_raw.strftime("%Y-%m-%d") if hasattr(as_of_raw, "strftime") else str(as_of_raw)[:10]
+
+        def _t1_val(col: str) -> Optional[float]:
+            if col not in lag_df.columns:
+                return None
+            series = pd.to_numeric(lag_df[col], errors="coerce").ffill()
+            val = series.iloc[-1]
+            if pd.isna(val):
+                return None
+            num = _clean_optional_float(val)
+            return round(num, 4) if num is not None else None
+
+        return {
+            "as_of": as_of,
+            "vix_t1": _t1_val("VIXCLS"),
+            "t10y2y_t1": _t1_val("T10Y2Y"),
+            "lag_mode": "t-1",
+        }
+    except Exception:
+        return None
+
 
 def build_risk_telemetry(
     desk_state: Dict[str, Any],
@@ -541,6 +983,7 @@ def build_risk_telemetry(
         "config": {
             "target_ann_vol": cfg.target_ann_vol,
             "max_leverage": cfg.max_leverage,
+            "max_net_exposure": cfg.max_net_exposure if cfg.max_net_exposure is not None else cfg.max_leverage,
             "max_single_weight": cfg.max_single_weight,
             "max_sector_weight": cfg.max_sector_weight,
             "min_beta": cfg.min_beta,

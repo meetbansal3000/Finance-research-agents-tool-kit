@@ -16,6 +16,7 @@ from __future__ import annotations
 import datetime
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -48,6 +49,11 @@ from tools.risk_budget import (
     evaluate_daily_circuit_breakers,
     is_eod_entry_cutoff_active,
     record_blocked_trade,
+)
+from tools.risk_engine import (
+    PortfolioRiskConfig,
+    PortfolioRiskEngine,
+    load_t1_macro_snapshot,
 )
 from tools.sleeve_tracker import DEFAULT_SHADOW_TRADES_LOG_PATH, ShadowSleeveEngine
 from tools.tca_model import TCAModelV2
@@ -85,6 +91,7 @@ DEFAULT_STATE_PATH = os.path.join(PROJECT_DIR, "journal", "auto_pilot_state.json
 DEFAULT_LOG_PATH = os.path.join(PROJECT_DIR, "journal", "auto_pilot_log.jsonl")
 DEFAULT_DAEMON_STATUS_PATH = os.path.join(PROJECT_DIR, "journal", "fast_daemon_status.json")
 DEFAULT_DYNAMIC_WATCHLIST_PATH = os.path.join(PROJECT_DIR, "journal", "dynamic_watchlist.json")
+DEFAULT_MACRO_PARQUET_PATH = os.path.join(PROJECT_DIR, "data", "lake", "macro_daily.parquet")
 SIDECAR_LOG_PATH = os.getenv("MERIDIAN_SIDECAR_LOG_PATH", "")
 
 CORE_BENCHMARK_SYMBOLS = {"SPY", "QQQ", "IWM", "GLD", "TLT"}
@@ -622,6 +629,8 @@ def migrate_auto_pilot_state(
     cleaned.setdefault("daily_circuit_breakers", {})
     cleaned.setdefault("symbol_exit_timestamps", {})
     cleaned.setdefault("symbol_daily_entries", {})
+    cleaned.setdefault("daily_equity_history", {})
+    cleaned.setdefault("peak_equity", 0.0)
     cleaned.setdefault("last_cycle_ts", 0.0)
     cleaned.setdefault("last_summary", None)
     return cleaned
@@ -659,6 +668,8 @@ def load_auto_pilot_state(state_path: str = DEFAULT_STATE_PATH) -> Dict[str, Any
         data.setdefault("daily_circuit_breakers", {})
         data.setdefault("symbol_exit_timestamps", {})
         data.setdefault("symbol_daily_entries", {})
+        data.setdefault("daily_equity_history", {})
+        data.setdefault("peak_equity", 0.0)
         return data
     return {
         "high_water_marks": {},
@@ -666,6 +677,8 @@ def load_auto_pilot_state(state_path: str = DEFAULT_STATE_PATH) -> Dict[str, Any
         "daily_circuit_breakers": {},
         "symbol_exit_timestamps": {},
         "symbol_daily_entries": {},
+        "daily_equity_history": {},
+        "peak_equity": 0.0,
         "last_cycle_ts": 0.0,
         "last_summary": None,
     }
@@ -1156,6 +1169,9 @@ class AutoPortfolioManager:
         blocked_trades_log_path: Optional[str] = None,
         shadow_trades_log_path: Optional[str] = None,
         alert_dispatcher: Any = None,
+        risk_engine: Optional[PortfolioRiskEngine] = None,
+        risk_config: Optional[PortfolioRiskConfig] = None,
+        macro_parquet_path: Optional[str] = None,
     ):
         self.engine = engine or get_paper_trading_engine()
         self.config_path = config_path
@@ -1188,6 +1204,29 @@ class AutoPortfolioManager:
         )
         self.alert_dispatcher = alert_dispatcher
         self._last_macro_signals: Dict[str, Dict[str, Any]] = {}
+        self.macro_parquet_path = macro_parquet_path or DEFAULT_MACRO_PARQUET_PATH
+        if risk_engine is not None:
+            self.risk_engine = risk_engine
+            self._explicit_risk_engine = True
+        elif risk_config is not None:
+            self.risk_engine = PortfolioRiskEngine(risk_config)
+            self._explicit_risk_engine = True
+        else:
+            init_cfg = self.get_config()
+            init_vol = max(0.01, min(2.0, float(getattr(init_cfg, "target_annual_vol_pct", 25.0) or 25.0) / 100.0))
+            init_lev = max(0.01, min(5.0, float(getattr(init_cfg, "max_leverage_ratio", 1.0) or 1.0)))
+            self.risk_engine = PortfolioRiskEngine(
+                PortfolioRiskConfig(
+                    target_ann_vol=init_vol,
+                    max_leverage=init_lev,
+                    max_net_exposure=init_lev,
+                )
+            )
+            self._explicit_risk_engine = False
+        self._managed_risk_engine = self.risk_engine
+        self._last_synced_vol = float(self.risk_engine.config.target_ann_vol)
+        self._last_synced_lev = float(self.risk_engine.config.max_leverage)
+        self._last_synced_net = self.risk_engine.config.max_net_exposure
 
         # Migrate auto-pilot state if already persisted on disk (prune stale bare POS_xxxx keys)
         if os.path.isfile(self.state_path):
@@ -1289,6 +1328,212 @@ class AutoPortfolioManager:
             config=self.get_desk_v2_config(),
             blocked_trades_log_path=self.blocked_trades_log_path,
         )
+
+    def get_portfolio_risk_engine(self, cfg: Optional[AutoPilotConfig] = None) -> PortfolioRiskEngine:
+        """Return the unified PortfolioRiskEngine, syncing AutoPilotConfig caps unless explicitly overridden."""
+        if self._explicit_risk_engine or self.risk_engine is not self._managed_risk_engine:
+            return self.risk_engine
+        if cfg is not None:
+            cfg_vol = max(0.01, min(2.0, float(getattr(cfg, "target_annual_vol_pct", 25.0) or 25.0) / 100.0))
+            cfg_lev = max(0.01, min(5.0, float(getattr(cfg, "max_leverage_ratio", 1.0) or 1.0)))
+            if abs(float(self.risk_engine.config.target_ann_vol) - self._last_synced_vol) < 1e-9:
+                self.risk_engine.config.target_ann_vol = cfg_vol
+                self._last_synced_vol = cfg_vol
+            if abs(float(self.risk_engine.config.max_leverage) - self._last_synced_lev) < 1e-9:
+                self.risk_engine.config.max_leverage = cfg_lev
+                self._last_synced_lev = cfg_lev
+            if self.risk_engine.config.max_net_exposure == self._last_synced_net:
+                self.risk_engine.config.max_net_exposure = cfg_lev
+                self._last_synced_net = cfg_lev
+        return self.risk_engine
+
+    def _load_t1_macro_snapshot(
+        self,
+        *,
+        now_et: Optional[datetime.datetime] = None,
+        use_as_of_cutoff: bool = False,
+        macro_snapshot_override: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Load strictly t-1 lagged VIXCLS / T10Y2Y snapshot from macro_daily.parquet (read-only)."""
+        if macro_snapshot_override is not None:
+            return dict(macro_snapshot_override)
+        as_of = now_et.date() if (use_as_of_cutoff and now_et is not None) else None
+        return load_t1_macro_snapshot(self.macro_parquet_path, as_of_date=as_of)
+
+    @staticmethod
+    def _update_and_build_equity_curve(
+        pf_state: Dict[str, Any],
+        ap_state: Optional[Dict[str, Any]],
+        now_et: datetime.datetime,
+    ) -> List[float]:
+        """Update daily equity history in ap_state (in-memory) and return curve for drawdown CB."""
+        total_eq = float(pf_state.get("total_equity") or 0.0)
+        initial_cash = float(pf_state.get("initial_cash") or total_eq or 0.0)
+        explicit_curve = pf_state.get("equity_curve")
+        if isinstance(explicit_curve, (list, tuple)) and len(explicit_curve) >= 2:
+            cleaned = [float(v) for v in explicit_curve if v is not None and float(v) > 0.0]
+            if len(cleaned) >= 2:
+                if total_eq > 0.0 and abs(cleaned[-1] - total_eq) > 0.01:
+                    cleaned.append(round(total_eq, 2))
+                return cleaned
+
+        today_key = now_et.date().isoformat()
+        if ap_state is not None:
+            raw_hist = dict(ap_state.get("daily_equity_history") or {})
+            if total_eq > 0.0:
+                raw_hist[today_key] = round(total_eq, 2)
+                if len(raw_hist) > 252:
+                    for old_k in sorted(raw_hist.keys())[:-252]:
+                        raw_hist.pop(old_k, None)
+            ap_state["daily_equity_history"] = raw_hist
+            prev_peak = float(ap_state.get("peak_equity") or 0.0)
+            peak_eq = max([prev_peak, initial_cash, total_eq] + [float(v) for v in raw_hist.values()])
+            ap_state["peak_equity"] = round(peak_eq, 2)
+        else:
+            raw_hist = {}
+            peak_eq = max(initial_cash, total_eq)
+
+        prior_pts = [
+            float(raw_hist[d])
+            for d in sorted(raw_hist.keys())
+            if d < today_key and float(raw_hist[d]) > 0.0
+        ]
+        if prior_pts:
+            if total_eq > 0.0:
+                curve = prior_pts + [round(total_eq, 2)]
+            else:
+                curve = prior_pts
+            if peak_eq > max(curve) + 0.01:
+                curve = [round(peak_eq, 2)] + curve
+            return curve
+
+        cb_store = (ap_state or {}).get("daily_circuit_breakers") or {}
+        day_start_eq = float(cb_store.get("start_equity") or initial_cash or total_eq or 0.0)
+        curve_pts: List[float] = []
+
+        def _append_unique(val: float) -> None:
+            rval = round(val, 2)
+            if rval > 0.0 and (not curve_pts or abs(curve_pts[-1] - rval) > 0.01):
+                curve_pts.append(rval)
+
+        if peak_eq > max(day_start_eq, total_eq) + 0.01:
+            _append_unique(peak_eq)
+        if initial_cash > 0.0 and abs(day_start_eq - initial_cash) > 0.01:
+            _append_unique(initial_cash)
+        if day_start_eq > 0.0:
+            _append_unique(day_start_eq)
+        if total_eq > 0.0:
+            _append_unique(total_eq)
+        return curve_pts
+
+    @staticmethod
+    def _collect_asset_vols_and_corr(
+        positions: Sequence[Dict[str, Any]],
+        ap_state: Optional[Dict[str, Any]],
+        *,
+        candidate_op: Optional[Dict[str, Any]] = None,
+        daily_ohlcv_map: Optional[Dict[str, pd.DataFrame]] = None,
+    ) -> Tuple[Dict[str, float], Optional[float], Optional[pd.DataFrame]]:
+        """Collect annualized volatilities and optional empirical return correlation matrix."""
+        vols: Dict[str, float] = {}
+        mc_cache = (ap_state or {}).get("mc_stats_cache") or {}
+
+        def _vol_from_df(df: Optional[pd.DataFrame]) -> Optional[float]:
+            if isinstance(df, pd.DataFrame) and len(df) >= 15 and "Close" in df.columns:
+                rets = pd.to_numeric(df["Close"], errors="coerce").dropna().pct_change().dropna()
+                if len(rets) >= 10:
+                    std_d = float(rets.tail(60).std(ddof=1))
+                    if np.isfinite(std_d) and std_d > 0.0:
+                        return float(std_d * math.sqrt(252.0))
+            return None
+
+        for pos in positions:
+            p_sym = str(pos.get("symbol") or "").strip().upper()
+            if not p_sym or p_sym in vols:
+                continue
+            p_vol = float(pos.get("volatility") or (pos.get("option_meta") or {}).get("volatility") or 0.0)
+            if p_vol > 0.0:
+                vols[p_sym] = p_vol
+                continue
+            if daily_ohlcv_map and p_sym in daily_ohlcv_map:
+                df_v = _vol_from_df(daily_ohlcv_map.get(p_sym))
+                if df_v is not None:
+                    vols[p_sym] = df_v
+                    continue
+            with _CACHE_LOCK:
+                sig_cached = dict(_LAST_SIGNAL_CACHE.get(p_sym) or {})
+            if float(sig_cached.get("gs_vol_pct") or 0.0) > 0.0:
+                vols[p_sym] = float(sig_cached["gs_vol_pct"]) / 100.0
+                continue
+            if float(sig_cached.get("atr14") or 0.0) > 0.0 and float(sig_cached.get("last_close") or 0.0) > 0.0:
+                vols[p_sym] = (float(sig_cached["atr14"]) / float(sig_cached["last_close"])) * math.sqrt(252.0)
+                continue
+            sig_d = float((mc_cache.get(p_sym) or {}).get("sigma_daily") or 0.0)
+            if sig_d > 0.0:
+                vols[p_sym] = sig_d * math.sqrt(252.0)
+
+        cand_vol: Optional[float] = None
+        cand_sym = ""
+        if isinstance(candidate_op, dict):
+            cand_sym = str(candidate_op.get("ticker") or "").strip().upper()
+            if float(candidate_op.get("gs_vol_pct") or 0.0) > 0.0:
+                cand_vol = float(candidate_op["gs_vol_pct"]) / 100.0
+            elif float(candidate_op.get("atr14") or 0.0) > 0.0 and float(candidate_op.get("spot_price") or 0.0) > 0.0:
+                cand_vol = (float(candidate_op["atr14"]) / float(candidate_op["spot_price"])) * math.sqrt(252.0)
+            elif cand_sym and float((mc_cache.get(cand_sym) or {}).get("sigma_daily") or 0.0) > 0.0:
+                cand_vol = float(mc_cache[cand_sym]["sigma_daily"]) * math.sqrt(252.0)
+            elif cand_sym and daily_ohlcv_map and cand_sym in daily_ohlcv_map:
+                cand_vol = _vol_from_df(daily_ohlcv_map.get(cand_sym))
+            if cand_sym and cand_vol is not None and cand_vol > 0.0:
+                vols[cand_sym] = cand_vol
+
+        corr_df: Optional[pd.DataFrame] = None
+        if daily_ohlcv_map:
+            syms = sorted({str(p.get("symbol") or "").strip().upper() for p in positions if p.get("symbol")} | ({cand_sym} if cand_sym else set()))
+            ret_series: Dict[str, pd.Series] = {}
+            for s in syms:
+                df_s = daily_ohlcv_map.get(s)
+                if isinstance(df_s, pd.DataFrame) and len(df_s) >= 20 and "Close" in df_s.columns:
+                    r_s = pd.to_numeric(df_s["Close"], errors="coerce").dropna().pct_change().dropna().tail(60)
+                    if len(r_s) >= 15:
+                        ret_series[s] = r_s
+            if len(ret_series) >= 2:
+                aligned = pd.DataFrame(ret_series).dropna()
+                if len(aligned) >= 15:
+                    corr_df = aligned.corr().fillna(0.0)
+
+        return vols, cand_vol, corr_df
+
+    def build_portfolio_risk_telemetry(
+        self,
+        pf_state: Optional[Dict[str, Any]] = None,
+        *,
+        ap_state: Optional[Dict[str, Any]] = None,
+        cfg: Optional[AutoPilotConfig] = None,
+        now_et: Optional[datetime.datetime] = None,
+        use_as_of_cutoff: bool = False,
+        macro_snapshot_override: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Build PortfolioRiskEngine telemetry for the current portfolio & t-1 macro regime."""
+        eff_cfg = cfg or self.get_config()
+        port_engine = self.get_portfolio_risk_engine(eff_cfg)
+        state = pf_state if pf_state is not None else self.engine.load_portfolio()
+        eff_now = (now_et or datetime.datetime.now(ZoneInfo("America/New_York"))).astimezone(ZoneInfo("America/New_York"))
+        eff_ap = ap_state if ap_state is not None else load_auto_pilot_state(self.state_path)
+        eq_curve = self._update_and_build_equity_curve(state, eff_ap, eff_now)
+        macro_snap = self._load_t1_macro_snapshot(
+            now_et=eff_now,
+            use_as_of_cutoff=use_as_of_cutoff,
+            macro_snapshot_override=macro_snapshot_override,
+        )
+        desk_payload = {
+            "equity": float(state.get("total_equity") or 0.0),
+            "cash": float(state.get("cash_balance") or 0.0),
+            "initial_cash": float(state.get("initial_cash") or 0.0),
+            "equity_curve": eq_curve,
+            "positions": list(state.get("positions") or []),
+        }
+        return port_engine.build_risk_telemetry(desk_payload, macro_snapshot=macro_snap)
 
     def get_active_candidate_universe(self, cfg: Optional[AutoPilotConfig] = None) -> Tuple[List[str], List[str], Dict[str, Any]]:
         """
@@ -1940,6 +2185,9 @@ class AutoPortfolioManager:
         regime_override: Optional[Dict[str, Any]] = None,
         macro_signals: Optional[Dict[str, Dict[str, Any]]] = None,
         allow_alpaca_mirror: Optional[bool] = None,
+        macro_snapshot_override: Optional[Dict[str, Any]] = None,
+        use_as_of_cutoff: bool = False,
+        daily_ohlcv_map: Optional[Dict[str, pd.DataFrame]] = None,
     ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
         """Evaluate MC + Committee rules and execute top market entry if deployable cash/margin permits."""
         acts, pf_state = self._execute_mc_auto_deploy_batch(
@@ -1959,6 +2207,9 @@ class AutoPortfolioManager:
             regime_override=regime_override,
             macro_signals=macro_signals,
             allow_alpaca_mirror=allow_alpaca_mirror,
+            macro_snapshot_override=macro_snapshot_override,
+            use_as_of_cutoff=use_as_of_cutoff,
+            daily_ohlcv_map=daily_ohlcv_map,
         )
         return (acts[0] if acts else None), pf_state
 
@@ -1980,6 +2231,9 @@ class AutoPortfolioManager:
         regime_override: Optional[Dict[str, Any]] = None,
         macro_signals: Optional[Dict[str, Dict[str, Any]]] = None,
         allow_alpaca_mirror: Optional[bool] = None,
+        macro_snapshot_override: Optional[Dict[str, Any]] = None,
+        use_as_of_cutoff: bool = False,
+        daily_ohlcv_map: Optional[Dict[str, pd.DataFrame]] = None,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """Execute up to max_entries eligible equity/leveraged-ETF setups using cash or margin buying power."""
         if not (allow_exec and cfg.auto_deploy_cash):
@@ -1988,6 +2242,13 @@ class AutoPortfolioManager:
         eff_now_et = (now_et or datetime.datetime.now(ZoneInfo("America/New_York"))).astimezone(ZoneInfo("America/New_York"))
         desk_cfg = self.get_desk_v2_config()
         risk_engine = self.get_risk_budget_engine()
+        port_risk_engine = self.get_portfolio_risk_engine(cfg)
+        macro_snapshot = self._load_t1_macro_snapshot(
+            now_et=eff_now_et,
+            use_as_of_cutoff=use_as_of_cutoff,
+            macro_snapshot_override=macro_snapshot_override,
+        )
+        equity_curve = self._update_and_build_equity_curve(pf_state, ap_state, eff_now_et)
 
         # Hard EOD entry cutoff (15:25 ET) and intraday circuit-breaker halt block all new entries
         eod_blocked, eod_reason = is_eod_entry_cutoff_active(
@@ -2023,6 +2284,30 @@ class AutoPortfolioManager:
                 log_path=self.blocked_trades_log_path,
             )
             return [{"action": "CIRCUIT_BREAKER_HALT", "symbol": "PORTFOLIO", "qty": 0, "ok": False, "msg": halt_msg}], pf_state
+
+        portfolio_cb = port_risk_engine.evaluate_drawdown_circuit_breaker(equity_curve)
+        if portfolio_cb.get("triggered"):
+            cb_msg = f"Portfolio drawdown circuit breaker active: {portfolio_cb.get('reason')}"
+            record_blocked_trade(
+                {
+                    "symbol": "PORTFOLIO",
+                    "side": "ENTRY",
+                    "signal_source": "Meridian Auto-Pilot",
+                    "rule": "PORTFOLIO_DRAWDOWN_CIRCUIT_BREAKER",
+                    "rejection_reason": cb_msg,
+                    "action": "BLOCKED",
+                    "details": portfolio_cb,
+                },
+                log_path=self.blocked_trades_log_path,
+            )
+            return [{
+                "action": "PORTFOLIO_CIRCUIT_BREAKER_HALT",
+                "symbol": "PORTFOLIO",
+                "qty": 0,
+                "ok": False,
+                "msg": cb_msg,
+                "drawdown_circuit_breaker": portfolio_cb,
+            }], pf_state
 
         if precomputed_audits is not None:
             eligible_pairs = precomputed_audits
@@ -2241,6 +2526,97 @@ class AutoPortfolioManager:
                         if rec_qty >= 1:
                             qty = min(qty, rec_qty)
 
+            asset_vols, cand_vol, corr_mat = self._collect_asset_vols_and_corr(
+                pf_state.get("positions", []),
+                ap_state,
+                candidate_op=pick,
+                daily_ohlcv_map=daily_ohlcv_map,
+            )
+            port_gate = port_risk_engine.evaluate_pre_trade_gate(
+                symbol=pick["ticker"],
+                side=exec_side,
+                proposed_notional_usd=qty * px,
+                entry_price=px,
+                positions=pf_state.get("positions", []),
+                equity_usd=total_eq,
+                asset_vols=asset_vols,
+                candidate_ann_vol=cand_vol,
+                corr_matrix=corr_mat,
+                macro_snapshot=macro_snapshot,
+                equity_curve=equity_curve,
+                min_order_usd=eff_min_order,
+                allow_scale_down=True,
+            )
+            if not port_gate["allowed"]:
+                record_blocked_trade(
+                    {
+                        "symbol": pick["ticker"],
+                        "side": exec_side,
+                        "signal_source": cand_signal_source,
+                        "rule": port_gate["rule"],
+                        "rejection_reason": port_gate["rejection_reason"],
+                        "action": "BLOCKED",
+                        "details": {
+                            "macro_throttle": port_gate.get("macro_throttle"),
+                            "projected_gross_exposure": port_gate.get("projected_gross_exposure"),
+                            "projected_net_exposure": port_gate.get("projected_net_exposure"),
+                            "projected_portfolio_vol": port_gate.get("projected_portfolio_vol"),
+                            "target_ann_vol": port_gate.get("target_ann_vol"),
+                        },
+                    },
+                    log_path=self.blocked_trades_log_path,
+                )
+                actions_out.append({
+                    "action": f"PORTFOLIO_RISK_BLOCK_{port_gate['rule']}",
+                    "symbol": pick["ticker"],
+                    "qty": 0,
+                    "price": px,
+                    "rule": port_gate["rule"],
+                    "portfolio_risk": port_gate,
+                    "ok": False,
+                    "msg": port_gate["rejection_reason"],
+                })
+                continue
+            if port_gate.get("scaled") and int(port_gate.get("approved_shares") or 0) < qty:
+                qty = int(port_gate["approved_shares"])
+                if qty < 1:
+                    continue
+                record_blocked_trade(
+                    {
+                        "symbol": pick["ticker"],
+                        "side": exec_side,
+                        "signal_source": cand_signal_source,
+                        "rule": port_gate["rule"],
+                        "rejection_reason": (
+                            f"Scaled {pick['ticker']} to {qty} sh (${qty * px:,.2f}) by PortfolioRiskEngine "
+                            f"({', '.join(port_gate.get('scale_reasons') or [])})."
+                        ),
+                        "action": "SCALED_DOWN",
+                        "details": {
+                            "approved_shares": qty,
+                            "macro_throttle": port_gate.get("macro_throttle"),
+                            "projected_gross_exposure": port_gate.get("projected_gross_exposure"),
+                            "projected_net_exposure": port_gate.get("projected_net_exposure"),
+                            "projected_portfolio_vol": port_gate.get("projected_portfolio_vol"),
+                        },
+                    },
+                    log_path=self.blocked_trades_log_path,
+                )
+
+            port_risk_summary = {
+                "rule": port_gate.get("rule"),
+                "scaled": bool(port_gate.get("scaled")),
+                "scale_reasons": list(port_gate.get("scale_reasons") or []),
+                "macro_throttle": port_gate.get("macro_throttle"),
+                "macro_as_of": port_gate.get("macro_as_of"),
+                "projected_gross_exposure": port_gate.get("projected_gross_exposure"),
+                "effective_gross_cap": port_gate.get("effective_gross_cap"),
+                "projected_net_exposure": port_gate.get("projected_net_exposure"),
+                "effective_net_cap": port_gate.get("effective_net_cap"),
+                "projected_portfolio_vol": port_gate.get("projected_portfolio_vol"),
+                "target_ann_vol": port_gate.get("target_ann_vol"),
+            }
+
             thesis_str = (
                 f"AutoPilot {pick.get('mc_verdict', 'APPROVED')} (MC Win={pick.get('mc_prob_profit_pct', pick.get('pop_cf_pct'))}%, "
                 f"MC EV=${pick.get('mc_expected_pnl_usd', pick.get('expected_pnl_usd')):,.2f}, CVaR95={pick.get('mc_cvar_95_pct', 0):.1f}%, "
@@ -2320,6 +2696,7 @@ class AutoPortfolioManager:
                     "projected_net_beta": (risk_eval.get("beta_check") or {}).get("projected_net_beta"),
                     "macro_regime": (risk_eval.get("macro_check") or {}).get("regime"),
                 },
+                "portfolio_risk": port_risk_summary,
                 "atr_exit_bands": atr_bands,
                 "ok": ok,
                 "msg": msg,
@@ -2359,6 +2736,10 @@ class AutoPortfolioManager:
         allow_exec: bool,
         eff_after_hours: bool,
         quotes_override: Optional[Dict[str, float]] = None,
+        now_et: Optional[datetime.datetime] = None,
+        use_as_of_cutoff: bool = False,
+        macro_snapshot_override: Optional[Dict[str, Any]] = None,
+        ap_state: Optional[Dict[str, Any]] = None,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """
         Deploy excess cash/margin into APPROVED high-convexity Derivatives setups:
@@ -2373,6 +2754,18 @@ class AutoPortfolioManager:
 
         max_pos = int(getattr(cfg, "max_open_positions", 24))
         if len(pf_state.get("positions", [])) >= max_pos:
+            return [], pf_state
+
+        eff_now_et = (now_et or datetime.datetime.now(ZoneInfo("America/New_York"))).astimezone(ZoneInfo("America/New_York"))
+        port_risk_engine = self.get_portfolio_risk_engine(cfg)
+        macro_snapshot = self._load_t1_macro_snapshot(
+            now_et=eff_now_et,
+            use_as_of_cutoff=use_as_of_cutoff,
+            macro_snapshot_override=macro_snapshot_override,
+        )
+        equity_curve = self._update_and_build_equity_curve(pf_state, ap_state, eff_now_et)
+        portfolio_cb = port_risk_engine.evaluate_drawdown_circuit_breaker(equity_curve)
+        if portfolio_cb.get("triggered"):
             return [], pf_state
 
         actions_out: List[Dict[str, Any]] = []
@@ -2477,6 +2870,39 @@ class AutoPortfolioManager:
                         if contracts_qty < 1:
                             continue
                         contracts_qty = min(contracts_qty, 50)
+                        opt_vols, opt_cand_vol, _ = self._collect_asset_vols_and_corr(
+                            pf_state.get("positions", []),
+                            ap_state,
+                            candidate_op=op,
+                        )
+                        opt_gate = port_risk_engine.evaluate_pre_trade_gate(
+                            symbol=sym,
+                            side="BUY",
+                            proposed_notional_usd=contracts_qty * mid_px * 100.0,
+                            entry_price=mid_px * 100.0,
+                            positions=pf_state.get("positions", []),
+                            equity_usd=total_eq,
+                            asset_vols=opt_vols,
+                            candidate_ann_vol=opt_cand_vol,
+                            macro_snapshot=macro_snapshot,
+                            equity_curve=equity_curve,
+                            allow_scale_down=True,
+                        )
+                        if not opt_gate["allowed"]:
+                            actions_out.append({
+                                "action": f"PORTFOLIO_RISK_BLOCK_{opt_gate['rule']}",
+                                "symbol": sym,
+                                "asset_class": "Options",
+                                "qty": 0,
+                                "rule": opt_gate["rule"],
+                                "ok": False,
+                                "msg": opt_gate["rejection_reason"],
+                            })
+                            continue
+                        if opt_gate.get("scaled") and int(opt_gate.get("approved_shares") or 0) < contracts_qty:
+                            contracts_qty = int(opt_gate["approved_shares"])
+                            if contracts_qty < 1:
+                                continue
                         sl_opt = round(mid_px * (1.0 - abs(cfg.options_stop_loss_pct) / 100.0), 2)
                         tp_opt = round(mid_px * (1.0 + abs(cfg.options_take_profit_pct) / 100.0), 2)
                         gr = picked_greeks["greeks"]
@@ -2627,6 +3053,38 @@ class AutoPortfolioManager:
                         fut_budget = min(buying_power - cfg.cash_reserve_usd, total_eq * float(fut_limit_info["derivatives_limit_pct"]))
                         n_contracts = int(fut_budget // init_mgn)
                         n_contracts = max(0, min(n_contracts, 3))
+                        if n_contracts >= 1 and last_px > 0:
+                            fut_vols, fut_cand_vol, _ = self._collect_asset_vols_and_corr(
+                                pf_state.get("positions", []),
+                                ap_state,
+                                candidate_op=fut_op,
+                            )
+                            fut_gate = port_risk_engine.evaluate_pre_trade_gate(
+                                symbol=sym,
+                                side=side,
+                                proposed_notional_usd=n_contracts * last_px * mult,
+                                entry_price=last_px * mult,
+                                positions=pf_state.get("positions", []),
+                                equity_usd=total_eq,
+                                asset_vols=fut_vols,
+                                candidate_ann_vol=fut_cand_vol,
+                                macro_snapshot=macro_snapshot,
+                                equity_curve=equity_curve,
+                                allow_scale_down=True,
+                            )
+                            if not fut_gate["allowed"]:
+                                actions_out.append({
+                                    "action": f"PORTFOLIO_RISK_BLOCK_{fut_gate['rule']}",
+                                    "symbol": sym,
+                                    "asset_class": "Futures",
+                                    "qty": 0,
+                                    "rule": fut_gate["rule"],
+                                    "ok": False,
+                                    "msg": fut_gate["rejection_reason"],
+                                })
+                                n_contracts = 0
+                            elif fut_gate.get("scaled") and int(fut_gate.get("approved_shares") or 0) < n_contracts:
+                                n_contracts = int(fut_gate["approved_shares"])
                         if n_contracts >= 1 and last_px > 0:
                             lev = float(fq.get("leverage_ratio") or 10.0)
                             px_sl_pct = min(0.05, (abs(getattr(cfg, "futures_stop_loss_pct", 25.0)) / 100.0) / max(1.0, lev))
@@ -2896,6 +3354,7 @@ class AutoPortfolioManager:
         macro_signals_override: Optional[Dict[str, Dict[str, Any]]] = None,
         long_candidates: Optional[List[str]] = None,
         short_candidates: Optional[List[str]] = None,
+        macro_snapshot_override: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Run a full mark-to-market -> chart risk evaluation -> exit -> deploy cycle.
@@ -2916,6 +3375,17 @@ class AutoPortfolioManager:
             now_et = (now_et_override or datetime.datetime.now(ZoneInfo("America/New_York"))).astimezone(
                 ZoneInfo("America/New_York")
             )
+            today_key = now_et.date().isoformat()
+            if (ap_state.get("daily_circuit_breakers") or {}).get("date") != today_key:
+                pre_mtm_state = self.engine.load_portfolio()
+                pre_start_eq = float(pre_mtm_state.get("total_equity") or pre_mtm_state.get("initial_cash") or 100_000.0)
+                ap_state["daily_circuit_breakers"] = {
+                    "date": today_key,
+                    "start_equity": pre_start_eq,
+                    "tripped": False,
+                    "triggers": [],
+                    "alert_dispatched": False,
+                }
             market_open = is_us_market_open(now_et)
             eff_after_hours = bool(force_after_hours if force_after_hours is not None else cfg.allow_after_hours_paper)
             allow_exec = execute_trades and (market_open or eff_after_hours)
@@ -3120,6 +3590,9 @@ class AutoPortfolioManager:
                         now_et=now_et,
                         regime_override=regime_override,
                         macro_signals=macro_signals_override,
+                        macro_snapshot_override=macro_snapshot_override,
+                        use_as_of_cutoff=(now_et_override is not None),
+                        daily_ohlcv_map=daily_ohlcv_override,
                     )
                     if deploy_acts:
                         actions.extend(deploy_acts)
@@ -3130,7 +3603,10 @@ class AutoPortfolioManager:
                         exc=exc,
                     ))
 
-                if not cb_state.get("tripped") and not eod_blocked:
+                portfolio_cb_pre = self.get_portfolio_risk_engine(cfg).evaluate_drawdown_circuit_breaker(
+                    self._update_and_build_equity_curve(pf_state, ap_state, now_et)
+                )
+                if not cb_state.get("tripped") and not portfolio_cb_pre.get("triggered") and not eod_blocked:
                     try:
                         deriv_acts, pf_state = self._deploy_derivatives_setups(
                             pf_state=pf_state,
@@ -3139,6 +3615,10 @@ class AutoPortfolioManager:
                             allow_exec=allow_exec,
                             eff_after_hours=eff_after_hours,
                             quotes_override=quotes_override,
+                            now_et=now_et,
+                            use_as_of_cutoff=(now_et_override is not None),
+                            macro_snapshot_override=macro_snapshot_override,
+                            ap_state=ap_state,
                         )
                         if deriv_acts:
                             actions.extend(deriv_acts)
@@ -3162,14 +3642,30 @@ class AutoPortfolioManager:
             if quotes_override is None and getattr(cfg, "enable_dynamic_watchlist", True):
                 watchlist_summary = self.revise_dynamic_watchlist(opportunities, portfolio_state=pf_state, cfg=cfg)
 
+            portfolio_risk_telemetry = self.build_portfolio_risk_telemetry(
+                pf_state,
+                ap_state=ap_state,
+                cfg=cfg,
+                now_et=now_et,
+                use_as_of_cutoff=(now_et_override is not None),
+                macro_snapshot_override=macro_snapshot_override,
+            )
+            portfolio_cb_tripped = bool((portfolio_risk_telemetry.get("drawdown_circuit_breaker") or {}).get("triggered"))
+            cb_triggers = list(cb_state.get("triggers") or [])
+            if portfolio_cb_tripped:
+                cb_reason = str((portfolio_risk_telemetry.get("drawdown_circuit_breaker") or {}).get("reason") or "")
+                if cb_reason and cb_reason not in cb_triggers:
+                    cb_triggers.append(cb_reason)
+
             mc_compute_ms = max([float(op.get("mc_compute_ms") or 0.0) for op in opportunities] or [0.0])
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             summary = {
                 "timestamp_et": now_et.isoformat(),
                 "market_open": market_open,
                 "execution_enabled": allow_exec,
-                "circuit_breaker_tripped": bool(cb_state.get("tripped")),
-                "circuit_breaker_triggers": list(cb_state.get("triggers") or []),
+                "circuit_breaker_tripped": bool(cb_state.get("tripped")) or portfolio_cb_tripped,
+                "circuit_breaker_triggers": cb_triggers,
+                "portfolio_risk_telemetry": portfolio_risk_telemetry,
                 "eod_cutoff_blocked": bool(eod_blocked),
                 "latency_ms": elapsed_ms,
                 "mc_compute_ms": mc_compute_ms,
@@ -3208,6 +3704,17 @@ class AutoPortfolioManager:
                 latest_state["symbol_daily_entries"] = day_map
 
                 _merge_cb_records(latest_state, ap_state)
+                hist_cur = dict(latest_state.get("daily_equity_history") or {})
+                for d_k, eq_v in (ap_state.get("daily_equity_history") or {}).items():
+                    hist_cur[d_k] = eq_v
+                if len(hist_cur) > 252:
+                    for old_k in sorted(hist_cur.keys())[:-252]:
+                        hist_cur.pop(old_k, None)
+                latest_state["daily_equity_history"] = hist_cur
+                latest_state["peak_equity"] = round(
+                    max(float(latest_state.get("peak_equity") or 0.0), float(ap_state.get("peak_equity") or 0.0)),
+                    2,
+                )
                 latest_state["last_cycle_ts"] = now_epoch
                 latest_state["last_summary"] = compact_summary
 
@@ -3377,6 +3884,7 @@ class AutoPortfolioManager:
         macro_signals_override: Optional[Dict[str, Dict[str, Any]]] = None,
         long_candidates: Optional[List[str]] = None,
         short_candidates: Optional[List[str]] = None,
+        macro_snapshot_override: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Ultra-low-latency Fast Risk Tick (<500ms warm):
@@ -3404,6 +3912,15 @@ class AutoPortfolioManager:
             load_auto_pilot_state(self.state_path),
             open_positions=positions,
         )
+        if (ap_state.get("daily_circuit_breakers") or {}).get("date") != today_key:
+            pre_start_eq = float(pre_state.get("total_equity") or pre_state.get("initial_cash") or 100_000.0)
+            ap_state["daily_circuit_breakers"] = {
+                "date": today_key,
+                "start_equity": pre_start_eq,
+                "tripped": False,
+                "triggers": [],
+                "alert_dispatched": False,
+            }
 
         if quotes_override is not None:
             fast_quotes = dict(quotes_override)
@@ -3572,6 +4089,8 @@ class AutoPortfolioManager:
                         regime_override=regime_override,
                         macro_signals=(macro_signals_override if macro_signals_override is not None else self._last_macro_signals),
                         allow_alpaca_mirror=(quotes_override is None),
+                        macro_snapshot_override=macro_snapshot_override,
+                        use_as_of_cutoff=(now_et_override is not None),
                     )
                     if deploy_act:
                         actions.append(deploy_act)
@@ -3611,6 +4130,27 @@ class AutoPortfolioManager:
                 latest_state["symbol_daily_entries"] = day_map
 
             _merge_cb_records(latest_state, ap_state)
+            hist_cur = dict(latest_state.get("daily_equity_history") or {})
+            for d_k, eq_v in (ap_state.get("daily_equity_history") or {}).items():
+                hist_cur[d_k] = eq_v
+            if len(hist_cur) > 252:
+                for old_k in sorted(hist_cur.keys())[:-252]:
+                    hist_cur.pop(old_k, None)
+            latest_state["daily_equity_history"] = hist_cur
+            latest_state["peak_equity"] = round(
+                max(float(latest_state.get("peak_equity") or 0.0), float(ap_state.get("peak_equity") or 0.0)),
+                2,
+            )
+
+        portfolio_risk_telemetry = self.build_portfolio_risk_telemetry(
+            pf_state,
+            ap_state=ap_state,
+            cfg=cfg,
+            now_et=now_et,
+            use_as_of_cutoff=(now_et_override is not None),
+            macro_snapshot_override=macro_snapshot_override,
+        )
+        portfolio_cb_tripped = bool((portfolio_risk_telemetry.get("drawdown_circuit_breaker") or {}).get("triggered"))
 
         self._mutate_state_atomic(
             _merge_fast_state,
@@ -3624,7 +4164,8 @@ class AutoPortfolioManager:
             "timestamp_et": now_et.isoformat(),
             "market_open": market_open,
             "execution_enabled": allow_exec,
-            "circuit_breaker_tripped": bool(cb_state.get("tripped")),
+            "circuit_breaker_tripped": bool(cb_state.get("tripped")) or portfolio_cb_tripped,
+            "portfolio_risk_telemetry": portfolio_risk_telemetry,
             "latency_ms": elapsed_ms,
             "mc_compute_ms": mc_compute_ms,
             "mc_top_candidates": mc_opps[:5],
