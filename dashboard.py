@@ -970,6 +970,7 @@ if "pending_page" in st.session_state:
 # Terminal Navigation Hierarchy (Exact replica of media_1792025956452_a11213e0.png)
 NAV_CHOICES = [
     "Executive Summary",
+    "Live Terminal (V3)",
     "My Portfolio & Positions",
     "Desk Risk & Attribution (V2)",
     "Coverage & Screening",
@@ -1297,6 +1298,9 @@ _VIEW_CTX = {
 if "Executive Summary" in nav_choice:
     from views.market_overview_views import render_executive_summary
     render_executive_summary(_VIEW_CTX)
+elif "Live Terminal (V3)" in nav_choice:
+    from views.live_terminal_tab import render_live_terminal_tab
+    render_live_terminal_tab(active_ticker=st.session_state.get("active_ticker", "SPY"))
 elif "My Portfolio & Positions" in nav_choice:
     from views.market_overview_views import render_my_portfolio
     render_my_portfolio(_VIEW_CTX)
