@@ -1,0 +1,443 @@
+"""Offline tests for Alpaca, Finnhub, SEC EDGAR (edgartools), and FRED providers."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+import httpx
+import pandas as pd
+
+from terminal.cache import AsyncTokenBucket, SQLiteTTLCache
+from terminal.config import TerminalConfig
+from terminal.providers import edgar_provider as edgar_mod
+from terminal.providers.alpaca_feed import AlpacaMarketProvider, AlpacaStreamClient
+from terminal.providers.edgar_provider import EdgarProvider
+from terminal.providers.finnhub_feed import FinnhubProvider
+from terminal.providers.fred_provider import FredProvider
+
+
+def _make_config(tmp_path: Path, **overrides) -> TerminalConfig:
+    defaults = dict(
+        cache_db=tmp_path / "provider_cache.db",
+        alpaca_api_key="test-alpaca-key",
+        alpaca_secret_key="test-alpaca-secret",
+        finnhub_api_key="",
+        fred_api_key="",
+        alpaca_rpm=6000,
+        alpaca_burst=50,
+        finnhub_rpm=6000,
+        finnhub_burst=50,
+        edgar_rpm=6000,
+        edgar_burst=50,
+        fred_rpm=6000,
+        fred_burst=50,
+    )
+    defaults.update(overrides)
+    return TerminalConfig(**defaults)
+
+
+def test_alpaca_provider_equity_crypto_bars_news_and_cache(tmp_path):
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.url.path, dict(request.url.params)))
+        if request.url.path == "/v2/stocks/SPY/bars":
+            return httpx.Response(
+                200,
+                json={
+                    "bars": [
+                        {
+                            "t": "2026-12-22T14:30:00Z",
+                            "o": 590.0,
+                            "h": 593.5,
+                            "l": 589.2,
+                            "c": 592.1,
+                            "v": 1500000,
+                        },
+                        {
+                            "t": "2026-12-23T14:30:00Z",
+                            "o": 592.5,
+                            "h": 595.0,
+                            "l": 591.8,
+                            "c": 594.4,
+                            "v": 1750000,
+                        },
+                    ]
+                },
+            )
+        if request.url.path == "/v1beta3/crypto/us/bars":
+            return httpx.Response(
+                200,
+                json={
+                    "bars": {
+                        "BTC/USD": [
+                            {
+                                "t": "2026-12-23T00:00:00Z",
+                                "o": 94000.0,
+                                "h": 95200.0,
+                                "l": 93500.0,
+                                "c": 94800.0,
+                                "v": 12.4,
+                            }
+                        ]
+                    }
+                },
+            )
+        if request.url.path == "/v1beta1/news":
+            return httpx.Response(
+                200,
+                json={
+                    "news": [
+                        {
+                            "id": 9001,
+                            "headline": "SPY closes at record high on strong volume",
+                            "summary": "Broad market rally led by tech.",
+                            "source": "benzinga",
+                            "url": "https://example.local/news/9001",
+                            "created_at": "2026-12-23T21:00:00Z",
+                            "symbols": ["SPY"],
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404, json={"message": "not found"})
+
+    async def _run():
+        cfg = _make_config(tmp_path)
+        cache = SQLiteTTLCache(cfg.cache_db)
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            provider = AlpacaMarketProvider(config=cfg, cache=cache, client=client)
+
+            eq = await provider.get_bars("SPY", timeframe="1D", limit=10)
+            assert eq["symbol"] == "SPY"
+            assert eq["source"] == "alpaca"
+            assert len(eq["bars"]) == 2
+            assert eq["bars"][0].close == 592.1
+            assert eq["bars"][1].close == 594.4
+
+            # Second call hits SQLite cache (no additional HTTP call)
+            eq_cached = await provider.get_bars("SPY", timeframe="1D", limit=10)
+            assert len(eq_cached["bars"]) == 2
+
+            crypto = await provider.get_bars("BTC/USD", timeframe="1h", limit=10)
+            assert crypto["symbol"] == "BTC/USD"
+            assert len(crypto["bars"]) == 1
+            assert crypto["bars"][0].close == 94800.0
+
+            news = await provider.get_news("SPY", limit=5)
+            assert news["enabled"] is True
+            assert len(news["items"]) == 1
+            assert news["items"][0].headline == "SPY closes at record high on strong volume"
+
+            # Verify stream parser handles trade + quote frames offline
+            stream = AlpacaStreamClient(config=cfg)
+            ticks = stream.parse_messages(
+                '[{"T":"t","S":"BTC/USD","p":95100.5,"s":0.25,"t":"2026-12-23T21:05:00Z"}]',
+                asset_class="crypto",
+            )
+            assert len(ticks) == 1
+            assert ticks[0].symbol == "BTC/USD"
+            assert ticks[0].price == 95100.5
+        cache.close()
+
+    asyncio.run(_run())
+    # Exactly 3 HTTP calls: SPY bars (cached on 2nd), BTC/USD bars, SPY news
+    assert len(calls) == 3
+
+
+def test_alpaca_provider_missing_keys_graceful(tmp_path):
+    async def _run():
+        cfg = _make_config(tmp_path, alpaca_api_key="", alpaca_secret_key="")
+        cache = SQLiteTTLCache(cfg.cache_db)
+        provider = AlpacaMarketProvider(config=cfg, cache=cache)
+        bars_res = await provider.get_bars("SPY", timeframe="1D", limit=5)
+        news_res = await provider.get_news("SPY", limit=5)
+        assert bars_res["bars"] == []
+        assert len(bars_res["warnings"]) == 1
+        assert news_res["enabled"] is False
+        assert news_res["items"] == []
+        cache.close()
+
+    asyncio.run(_run())
+
+
+def test_finnhub_graceful_degradation_and_mocked_bundle(tmp_path):
+    async def _run_disabled():
+        cfg = _make_config(tmp_path, finnhub_api_key="")
+        cache = SQLiteTTLCache(cfg.cache_db)
+        provider = FinnhubProvider(config=cfg, cache=cache)
+        news = await provider.get_news("AAPL")
+        bundle = await provider.get_company_bundle("AAPL")
+        assert news["enabled"] is False
+        assert news["items"] == []
+        assert any("FINNHUB_API_KEY" in w for w in news["warnings"])
+
+        assert bundle["enabled"] is False
+        assert bundle["news"] == []
+        assert bundle["insider_transactions"] == []
+        assert bundle["eps_surprises"] == []
+        assert bundle["recommendations"] == []
+        assert any("FINNHUB_API_KEY" in w for w in bundle["warnings"])
+        cache.close()
+
+    asyncio.run(_run_disabled())
+
+    # Enabled + mocked responses
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/company-news"):
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 101,
+                        "headline": "Apple launches next-gen silicon",
+                        "summary": "New chips announced.",
+                        "source": "Reuters",
+                        "url": "https://example.local/101",
+                        "datetime": 1766500000,
+                    }
+                ],
+            )
+        if path.endswith("/stock/insider-transactions"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "name": "Tim Cook",
+                            "share": 100000,
+                            "change": -5000,
+                            "filingDate": "2026-11-01",
+                            "transactionDate": "2026-10-30",
+                            "transactionCode": "S",
+                            "transactionPrice": 225.0,
+                        }
+                    ]
+                },
+            )
+        if path.endswith("/stock/earnings"):
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "period": "2026-09-30",
+                        "quarter": 4,
+                        "year": 2026,
+                        "actual": 1.64,
+                        "estimate": 1.60,
+                        "surprise": 0.04,
+                        "surprisePercent": 2.5,
+                    }
+                ],
+            )
+        if path.endswith("/stock/recommendation"):
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "period": "2026-12-01",
+                        "strongBuy": 18,
+                        "buy": 15,
+                        "hold": 8,
+                        "sell": 2,
+                        "strongSell": 0,
+                    }
+                ],
+            )
+        return httpx.Response(404, json={})
+
+    async def _run_enabled():
+        cfg = _make_config(tmp_path, finnhub_api_key="test-finnhub-key")
+        cache = SQLiteTTLCache(cfg.cache_db)
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            provider = FinnhubProvider(config=cfg, cache=cache, client=client)
+            bundle = await provider.get_company_bundle("AAPL", news_limit=5)
+            assert bundle["enabled"] is True
+            assert len(bundle["news"]) == 1
+            assert bundle["news"][0].headline == "Apple launches next-gen silicon"
+            assert len(bundle["insider_transactions"]) == 1
+            assert len(bundle["eps_surprises"]) == 1
+            assert bundle["eps_surprises"][0]["actual"] == 1.64
+            assert len(bundle["recommendations"]) == 1
+            assert bundle["recommendations"][0]["strong_buy"] == 18
+        cache.close()
+
+    asyncio.run(_run_enabled())
+
+
+def test_edgar_provider_mocked_parsing_and_sqlite_caching(tmp_path, monkeypatch):
+    company_calls = []
+
+    class FakeTenKObj:
+        risk_factors = "Item 1A Risk Factors: Supply chain concentration and regulatory risks."
+        management_discussion = "Item 7 MD&A: Services revenue expanded strongly year-over-year."
+
+    class FakeFiling:
+        def __init__(self, form, acc, fdate, desc):
+            self.form = form
+            self.accession_number = acc
+            self.filing_date = fdate
+            self.primary_doc_description = desc
+            self.filing_url = f"https://www.sec.gov/Archives/{acc}"
+
+        def obj(self):
+            return FakeTenKObj()
+
+    class FakeCompany:
+        def __init__(self, ticker):
+            company_calls.append(ticker)
+            self.cik = "0000320193"
+            self.name = "Apple Inc."
+            self.not_found = False
+
+        def income_statement(self, periods=4, period="annual", as_dataframe=True):
+            return pd.DataFrame(
+                [
+                    {"label": "Total Revenue", "concept": "us-gaap_Revenues", "2024": 391000, "2025": 430100},
+                    {"label": "Gross Profit", "concept": "us-gaap_GrossProfit", "2024": 180000, "2025": 202147},
+                    {"label": "Operating Income", "concept": "us-gaap_OperatingIncomeLoss", "2024": 123000, "2025": 137632},
+                    {"label": "Net Income", "concept": "us-gaap_NetIncomeLoss", "2024": 93700, "2025": 107525},
+                ]
+            )
+
+        def balance_sheet(self, periods=4, period="annual", as_dataframe=True):
+            return pd.DataFrame(
+                [{"label": "Total Assets", "concept": "us-gaap_Assets", "2024": 364980, "2025": 380000}]
+            )
+
+        def cash_flow_statement(self, periods=4, period="annual", as_dataframe=True):
+            return pd.DataFrame(
+                [{"label": "Operating Cash Flow", "concept": "us-gaap_NetCashProvidedByUsedInOperatingActivities", "2024": 118000, "2025": 126000}]
+            )
+
+        def get_filings(self, form=None):
+            return [
+                FakeFiling("10-K", "0000320193-25-000079", "2025-11-01", "Annual Report"),
+                FakeFiling("8-K", "0000320193-25-000080", "2025-12-01", "Current Report"),
+            ]
+
+    monkeypatch.setattr(edgar_mod, "Company", FakeCompany)
+    monkeypatch.setattr(edgar_mod, "set_identity", lambda ident: None)
+
+    async def _run():
+        cfg = _make_config(tmp_path)
+        cache = SQLiteTTLCache(cfg.cache_db)
+        provider = EdgarProvider(
+            config=cfg,
+            cache=cache,
+            rate_limiter=AsyncTokenBucket(6000, 50),
+        )
+
+        fin = await provider.get_financials("AAPL")
+        assert fin["symbol"] == "AAPL"
+        assert fin["company_name"] == "Apple Inc."
+        assert len(fin["statements"]["income"]["rows"]) == 4
+        assert fin["margins"]["2025"]["operating_margin_pct"] == 32.0
+        assert fin["yoy_growth"]["2025"]["revenue_yoy_pct"] == 10.0
+
+        # Second call served strictly from SQLiteTTLCache
+        fin2 = await provider.get_financials("AAPL")
+        assert fin2["margins"]["2025"]["net_margin_pct"] == 25.0
+
+        filings = await provider.get_filings("AAPL", limit=5)
+        assert len(filings["filings"]) == 2
+        ten_k = filings["filings"][0]
+        assert ten_k["form"] == "10-K"
+        assert "Supply chain concentration" in ten_k["item_1a"]
+        assert "Services revenue expanded" in ten_k["item_7"]
+
+        # Second filings call served from SQLite cache
+        filings2 = await provider.get_filings("AAPL", limit=5)
+        assert len(filings2["filings"]) == 2
+
+        # Crypto gracefully returns empty with warning
+        crypto_fin = await provider.get_financials("BTC/USD")
+        assert crypto_fin["statements"]["income"]["rows"] == []
+        assert len(crypto_fin["warnings"]) == 1
+        cache.close()
+
+    asyncio.run(_run())
+    # Only 2 Company instantiations total: 1 for financials + 1 for filings (cached repeats skipped)
+    assert len(company_calls) == 2
+
+
+def test_fred_provider_parquet_and_optional_api_mock(tmp_path):
+    # 1. Test against real data/lake/macro_daily.parquet with no FRED_API_KEY
+    async def _run_local_parquet():
+        cfg = _make_config(tmp_path, fred_api_key="")
+        cache = SQLiteTTLCache(cfg.cache_db)
+        provider = FredProvider(config=cfg, cache=cache)
+        snap = await provider.get_macro_snapshot(days=30)
+        assert snap.as_of != ""
+        assert len(snap.history) > 0
+        assert snap.dgs3mo is not None
+        assert snap.vix is not None
+        assert snap.t10y2y is not None
+        assert any("FRED_API_KEY" in w for w in snap.warnings)
+        cache.close()
+
+    asyncio.run(_run_local_parquet())
+
+    # 2. Test with temp parquet + mocked FRED API enrichment + caching
+    temp_parquet = tmp_path / "macro_daily.parquet"
+    pd.DataFrame(
+        [
+            {"date": pd.Timestamp("2026-12-22"), "DGS3MO": 4.45, "VIXCLS": 17.35, "T10Y2Y": 0.17},
+            {"date": pd.Timestamp("2026-12-23"), "DGS3MO": 4.42, "VIXCLS": 15.68, "T10Y2Y": 0.19},
+        ]
+    ).to_parquet(temp_parquet, index=False)
+
+    mock_rates = {
+        "DGS1MO": "4.35",
+        "DGS3MO": "4.40",
+        "DGS6MO": "4.32",
+        "DGS1": "4.20",
+        "DGS2": "4.15",
+        "DGS5": "4.25",
+        "DGS10": "4.45",
+        "DGS20": "4.70",
+        "DGS30": "4.65",
+        "FEDFUNDS": "4.33",
+    }
+    fred_calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sid = request.url.params.get("series_id", "")
+        fred_calls.append(sid)
+        val = mock_rates.get(sid, ".")
+        return httpx.Response(
+            200,
+            json={"observations": [{"date": "2026-12-24", "value": val}]},
+        )
+
+    async def _run_api_enriched():
+        cfg = _make_config(tmp_path, fred_api_key="test-fred-key")
+        cache = SQLiteTTLCache(cfg.cache_db)
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            provider = FredProvider(
+                config=cfg,
+                cache=cache,
+                parquet_path=temp_parquet,
+                client=client,
+            )
+            snap = await provider.get_macro_snapshot(days=10)
+            assert snap.as_of == "2026-12-24"
+            assert len(snap.yield_curve) == 9
+            assert snap.dgs3mo == 4.4
+            assert snap.fed_funds == 4.33
+            assert snap.t10y2y == 0.3  # 4.45 - 4.15
+            assert snap.vix == 15.68
+            assert snap.warnings == []
+
+            # Second call hits SQLite cache for all 10 FRED series (no extra HTTP calls)
+            snap2 = await provider.get_macro_snapshot(days=10)
+            assert len(snap2.yield_curve) == 9
+        cache.close()
+
+    asyncio.run(_run_api_enriched())
+    assert len(fred_calls) == 10
