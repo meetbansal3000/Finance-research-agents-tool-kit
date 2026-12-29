@@ -1740,6 +1740,9 @@ class AutoPortfolioManager:
             if float(sig_cached.get("gs_vol_pct") or 0.0) > 0.0:
                 vols[p_sym] = float(sig_cached["gs_vol_pct"]) / 100.0
                 continue
+            if float(sig_cached.get("realized_ann_vol") or 0.0) > 0.0:
+                vols[p_sym] = float(sig_cached["realized_ann_vol"])
+                continue
             if float(sig_cached.get("atr14") or 0.0) > 0.0 and float(sig_cached.get("last_close") or 0.0) > 0.0:
                 vols[p_sym] = (float(sig_cached["atr14"]) / float(sig_cached["last_close"])) * math.sqrt(252.0)
                 continue
@@ -2038,6 +2041,9 @@ class AutoPortfolioManager:
                         sig["gs_max_dd_pct"] = gs_m.get("max_drawdown_pct", 0.0)
                     except Exception:
                         pass
+                if not float(sig.get("gs_vol_pct") or 0.0) and float(cal.get("sigma_daily") or 0.0) > 0.0:
+                    # Keep portfolio vol consistent across environments when gs_quant is unavailable.
+                    sig["realized_ann_vol"] = float(cal["sigma_daily"]) * math.sqrt(252.0)
 
         mc_pos_map: Dict[str, Dict[str, Any]] = {}
         if mc_pos_specs and cfg.enable_mc_decision_engine:

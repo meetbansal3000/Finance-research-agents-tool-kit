@@ -559,3 +559,70 @@ def test_fast_tick_enforces_portfolio_risk_gate_and_persists_equity_history(tmp_
     saved_state = load_auto_pilot_state(str(state_path))
     assert saved_state.get("daily_equity_history")
     assert saved_state.get("peak_equity", 0.0) >= 250_000.0
+
+
+def test_leveraged_batch_deploy_uses_realized_vol_without_gs_quant(tmp_path, monkeypatch):
+    """Ensure CI environments without gs_quant do not inflate position vol via ATR proxy."""
+    from unittest.mock import patch
+
+    import tools.auto_portfolio_manager as apm_mod
+
+    apm_mod._LAST_SIGNAL_CACHE.clear()
+    pf = tmp_path / "no_gs_pf.json"
+    cfg_path = tmp_path / "no_gs_cfg.json"
+    state_path = tmp_path / "no_gs_state.json"
+    log_path = tmp_path / "no_gs_log.jsonl"
+    macro_pq = tmp_path / "macro.parquet"
+    _write_macro_parquet(
+        macro_pq,
+        [
+            {"date": "2026-12-23", "VIXCLS": 15.0, "T10Y2Y": 0.5, "DGS3MO": 4.2},
+            {"date": "2026-12-24", "VIXCLS": 15.0, "T10Y2Y": 0.5, "DGS3MO": 4.2},
+        ],
+    )
+
+    pe = PaperTradingEngine(portfolio_file=str(pf), initial_capital=500_000.0, enforce_journal_gate=False)
+    ok0, _, _ = pe.execute_trade("SPY", "Equities", "BUY", quantity=920.0, price=500.0)
+    assert ok0 is True
+
+    mgr = AutoPortfolioManager(
+        engine=pe,
+        config_path=str(cfg_path),
+        state_path=str(state_path),
+        log_path=str(log_path),
+        macro_parquet_path=macro_pq,
+    )
+    mgr.update_config(
+        AutoPilotConfig(
+            enabled=True,
+            allow_after_hours_paper=True,
+            auto_deploy_cash=True,
+            enable_day_trading_mode=True,
+            enable_leveraged_etfs=True,
+            max_leverage_ratio=2.5,
+            max_new_entries_per_cycle=2,
+            enforce_day_trader_skill=True,
+            day_trader_min_rr=1.5,
+            intraday_stop_loss_pct=4.0,
+            intraday_take_profit_pct=10.0,
+            cash_reserve_usd=25_000.0,
+            min_deploy_buffer_usd=10_000.0,
+            max_deploy_equity_pct=0.12,
+        )
+    )
+    bull_tqqq = _make_ohlcv(90, start=40.0, drift=0.008, vol=0.007, seed=31)
+    bull_soxl = _make_ohlcv(90, start=35.0, drift=0.006, vol=0.008, seed=11)
+    with patch.object(mgr.gs_quant, "is_available", return_value=False):
+        res = mgr.run_cycle(
+            execute_trades=True,
+            force_after_hours=True,
+            quotes_override={
+                "SPY": 500.0,
+                "TQQQ": float(bull_tqqq["Close"].iloc[-1]),
+                "SOXL": float(bull_soxl["Close"].iloc[-1]),
+            },
+            intraday_ohlcv_override={"SPY": bull_tqqq, "TQQQ": bull_tqqq, "SOXL": bull_soxl},
+            daily_ohlcv_override={"TQQQ": bull_tqqq, "SOXL": bull_soxl},
+        )
+    opens = [a for a in res["actions_taken"] if a.get("action") == "OPEN_LONG" and a.get("ok")]
+    assert len(opens) == 2
