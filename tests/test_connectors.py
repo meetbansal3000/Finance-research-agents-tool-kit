@@ -34,13 +34,19 @@ EXPECTED_TOOL_NAMES = [
     "close_paper_position",
     "run_multi_asset_committee",
     "run_markowitz_optimization",
-    "run_ma_crossover_backtest"
+    "run_ma_crossover_backtest",
+    "meridian_get_desk_risk_state",
+    "meridian_get_market_bars",
+    "meridian_get_sec_financials",
+    "meridian_get_macro_snapshot",
+    "meridian_get_research_signal",
+    "meridian_get_promotion_scorecard",
 ]
 
 
 def test_mcp_tools_list_specifications():
-    """Verify that all 12 institutional tools are correctly registered with valid MCP schemas."""
-    assert len(MCP_TOOLS) == 12
+    """Verify that all 18 institutional tools are correctly registered with valid MCP schemas."""
+    assert len(MCP_TOOLS) == 18
     names = [t["name"] for t in MCP_TOOLS]
     for expected in EXPECTED_TOOL_NAMES:
         assert expected in names
@@ -56,7 +62,7 @@ def test_mcp_tools_list_specifications():
 
 def test_openai_groq_schema_specifications():
     """Verify that FINANCIAL_TOOLS_SCHEMA conforms to OpenAI & Groq tool calling specification."""
-    assert len(FINANCIAL_TOOLS_SCHEMA) == 12
+    assert len(FINANCIAL_TOOLS_SCHEMA) == 18
     for tool_entry in FINANCIAL_TOOLS_SCHEMA:
         assert tool_entry["type"] == "function"
         fn = tool_entry["function"]
@@ -86,7 +92,7 @@ def test_mcp_protocol_handshake_lifecycle():
     # 4. Tools list
     list_res = process_message({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}})
     assert list_res["id"] == 3
-    assert len(list_res["result"]["tools"]) == 12
+    assert len(list_res["result"]["tools"]) == 18
 
     # 5. Method not found error
     err_res = process_message({"jsonrpc": "2.0", "id": 4, "method": "unsupported_method"})

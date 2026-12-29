@@ -24,11 +24,13 @@ from tools.desk_data_loader import (
     _empty_portfolio_state,
     validate_runtime_payload,
 )
+from tools.risk_engine import build_risk_telemetry
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_WATCHLIST_FILE = PROJECT_ROOT / "trader" / "watchlist.json"
 DEFAULT_DYNAMIC_WATCHLIST_FILE = DEFAULT_JOURNAL_DIR / "dynamic_watchlist.json"
+DEFAULT_MACRO_PARQUET_FILE = PROJECT_ROOT / "data" / "lake" / "macro_daily.parquet"
 DEFAULT_CORE_WATCHLIST: tuple[str, ...] = (
     "SPY",
     "QQQ",
@@ -190,6 +192,7 @@ class DeskBridge:
         self,
         portfolio_file: Optional[Union[str, Path]] = None,
         watchlist_file: Optional[Union[str, Path]] = None,
+        macro_parquet_path: Optional[Union[str, Path]] = None,
     ):
         self.portfolio_file: Path = (
             Path(portfolio_file) if portfolio_file is not None else _resolve_default_portfolio_file()
@@ -198,6 +201,45 @@ class DeskBridge:
             Path(watchlist_file) if watchlist_file is not None else DEFAULT_WATCHLIST_FILE
         )
         self.dynamic_watchlist_file: Path = DEFAULT_DYNAMIC_WATCHLIST_FILE
+        self.macro_parquet_path: Path = (
+            Path(macro_parquet_path) if macro_parquet_path is not None else DEFAULT_MACRO_PARQUET_FILE
+        )
+
+    def _read_t1_macro_snapshot(self) -> Optional[Dict[str, Any]]:
+        """Read latest t-1 lagged VIXCLS and T10Y2Y from macro_daily.parquet (strictly read-only)."""
+        if not self.macro_parquet_path.is_file():
+            return None
+        try:
+            import pandas as pd
+
+            df = pd.read_parquet(self.macro_parquet_path)
+            if df is None or df.empty:
+                return None
+            if "date" in df.columns:
+                df = df.sort_values("date")
+
+            idx = -2 if len(df) >= 2 else -1
+            as_of_raw = df["date"].iloc[idx] if "date" in df.columns else ""
+            as_of = as_of_raw.strftime("%Y-%m-%d") if hasattr(as_of_raw, "strftime") else str(as_of_raw)[:10]
+
+            def _t1_val(col: str) -> Optional[float]:
+                if col not in df.columns:
+                    return None
+                series = pd.to_numeric(df[col], errors="coerce").ffill()
+                val = series.iloc[idx]
+                if pd.isna(val):
+                    return None
+                num = float(val)
+                return round(num, 4) if num == num else None
+
+            return {
+                "as_of": as_of,
+                "vix_t1": _t1_val("VIXCLS"),
+                "t10y2y_t1": _t1_val("T10Y2Y"),
+            }
+        except Exception as exc:
+            logger.debug("Read-only macro parquet load skipped: %s", exc)
+            return None
 
     def _normalize_position(self, raw: Dict[str, Any]) -> Dict[str, Any]:
         symbol = _normalize_symbol(raw.get("symbol"))
@@ -385,7 +427,7 @@ class DeskBridge:
 
         watchlist = self._build_watchlist(positions)
 
-        return {
+        desk_state: Dict[str, Any] = {
             "equity": round(_safe_float(raw_state.get("total_equity"), 0.0), 2),
             "cash": round(_safe_float(raw_state.get("cash_balance"), 0.0), 2),
             "initial_cash": round(_safe_float(raw_state.get("initial_cash"), 0.0), 2),
@@ -399,6 +441,9 @@ class DeskBridge:
             "portfolio_exists": portfolio_exists,
             "warnings": warnings,
         }
+        macro_snapshot = self._read_t1_macro_snapshot()
+        desk_state["risk_telemetry"] = build_risk_telemetry(desk_state, macro_snapshot=macro_snapshot)
+        return desk_state
 
     def get_symbol_overlays(self, symbol: str) -> List[Dict[str, Any]]:
         """

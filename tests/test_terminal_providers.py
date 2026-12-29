@@ -441,3 +441,175 @@ def test_fred_provider_parquet_and_optional_api_mock(tmp_path):
 
     asyncio.run(_run_api_enriched())
     assert len(fred_calls) == 10
+
+
+def test_alpaca_provider_equity_adjustment_all_and_crypto_clean(tmp_path):
+    captured = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append((request.url.path, dict(request.url.params)))
+        if request.url.path == "/v2/stocks/NVDA/bars":
+            return httpx.Response(
+                200,
+                json={
+                    "bars": [
+                        {
+                            "t": "2026-12-23T14:30:00Z",
+                            "o": 138.0,
+                            "h": 141.0,
+                            "l": 137.5,
+                            "c": 140.2,
+                            "v": 2500000,
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/v1beta3/crypto/us/bars":
+            return httpx.Response(
+                200,
+                json={
+                    "bars": {
+                        "ETH/USD": [
+                            {
+                                "t": "2026-12-23T00:00:00Z",
+                                "o": 3400.0,
+                                "h": 3450.0,
+                                "l": 3380.0,
+                                "c": 3425.0,
+                                "v": 42.0,
+                            }
+                        ]
+                    }
+                },
+            )
+        return httpx.Response(404, json={})
+
+    async def _run():
+        cfg = _make_config(tmp_path)
+        cache = SQLiteTTLCache(cfg.cache_db)
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            provider = AlpacaMarketProvider(config=cfg, cache=cache, client=client)
+            eq = await provider.get_bars("NVDA", timeframe="1D", limit=5)
+            cr = await provider.get_bars("ETH/USD", timeframe="1h", limit=5)
+            assert len(eq["bars"]) == 1
+            assert len(cr["bars"]) == 1
+        cache.close()
+
+    asyncio.run(_run())
+    assert len(captured) == 2
+    eq_path, eq_params = captured[0]
+    cr_path, cr_params = captured[1]
+    assert eq_path == "/v2/stocks/NVDA/bars"
+    assert eq_params.get("adjustment") == "all"
+    assert cr_path == "/v1beta3/crypto/us/bars"
+    assert "adjustment" not in cr_params
+
+
+def test_alpaca_provider_next_page_token_stitching_and_page_guards(tmp_path):
+    # 1. Multi-page bar stitching (3 pages) + caching
+    pages = {
+        None: {
+            "bars": [
+                {"t": "2026-12-19T14:30:00Z", "o": 100.0, "h": 102.0, "l": 99.0, "c": 101.0, "v": 100},
+                {"t": "2026-12-20T14:30:00Z", "o": 101.0, "h": 103.0, "l": 100.0, "c": 102.0, "v": 110},
+            ],
+            "next_page_token": "tok-page-2",
+        },
+        "tok-page-2": {
+            "bars": [
+                {"t": "2026-12-21T14:30:00Z", "o": 102.0, "h": 104.0, "l": 101.0, "c": 103.0, "v": 120},
+                {"t": "2026-12-22T14:30:00Z", "o": 103.0, "h": 105.0, "l": 102.0, "c": 104.0, "v": 130},
+            ],
+            "next_page_token": "tok-page-3",
+        },
+        "tok-page-3": {
+            "bars": [
+                {"t": "2026-12-23T14:30:00Z", "o": 104.0, "h": 106.0, "l": 103.0, "c": 105.0, "v": 140},
+            ],
+            "next_page_token": None,
+        },
+    }
+    page_requests = []
+
+    def paged_handler(request: httpx.Request) -> httpx.Response:
+        tok = request.url.params.get("page_token")
+        page_requests.append((tok, request.url.params.get("limit"), request.url.params.get("adjustment")))
+        return httpx.Response(200, json=pages[tok])
+
+    async def _run_paged():
+        cfg = _make_config(tmp_path)
+        cache = SQLiteTTLCache(cfg.cache_db)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(paged_handler)) as client:
+            provider = AlpacaMarketProvider(config=cfg, cache=cache, client=client)
+            res = await provider.get_bars("AAPL", timeframe="1D", limit=10)
+            assert len(res["bars"]) == 5
+            assert [b.close for b in res["bars"]] == [101.0, 102.0, 103.0, 104.0, 105.0]
+            assert all(res["bars"][i].time < res["bars"][i + 1].time for i in range(4))
+
+            # Cached second call performs zero additional HTTP requests
+            res2 = await provider.get_bars("AAPL", timeframe="1D", limit=10)
+            assert len(res2["bars"]) == 5
+        cache.close()
+
+    asyncio.run(_run_paged())
+    assert page_requests == [
+        (None, "10", "all"),
+        ("tok-page-2", "8", "all"),
+        ("tok-page-3", "6", "all"),
+    ]
+
+    # 2. Repeated-token guard and max_pages=20 safety bound
+    loop_calls = []
+
+    def repeat_token_handler(request: httpx.Request) -> httpx.Response:
+        loop_calls.append(request.url.params.get("page_token"))
+        return httpx.Response(
+            200,
+            json={
+                "bars": [
+                    {"t": "2026-12-23T14:30:00Z", "o": 50.0, "h": 51.0, "l": 49.0, "c": 50.5, "v": 10}
+                ],
+                "next_page_token": "stuck-token",
+            },
+        )
+
+    max_page_calls = []
+
+    def endless_token_handler(request: httpx.Request) -> httpx.Response:
+        idx = len(max_page_calls)
+        max_page_calls.append(request.url.params.get("page_token"))
+        return httpx.Response(
+            200,
+            json={
+                "bars": [
+                    {
+                        "t": f"2026-12-{(idx % 28) + 1:02d}T14:30:00Z",
+                        "o": 100.0 + idx,
+                        "h": 101.0 + idx,
+                        "l": 99.0 + idx,
+                        "c": 100.5 + idx,
+                        "v": 100,
+                    }
+                ],
+                "next_page_token": f"tok-{idx + 1}",
+            },
+        )
+
+    async def _run_guards():
+        cfg = _make_config(tmp_path)
+        cache = SQLiteTTLCache(cfg.cache_db)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(repeat_token_handler)) as c1:
+            p1 = AlpacaMarketProvider(config=cfg, cache=cache, client=c1)
+            r1 = await p1.get_bars("MSFT", timeframe="1D", limit=50)
+            assert len(r1["bars"]) == 2  # initial page + 1 repeat before breaking
+        async with httpx.AsyncClient(transport=httpx.MockTransport(endless_token_handler)) as c2:
+            p2 = AlpacaMarketProvider(config=cfg, cache=cache, client=c2)
+            r2 = await p2.get_bars("META", timeframe="1D", limit=500)
+            assert len(r2["bars"]) == 20
+        cache.close()
+
+    asyncio.run(_run_guards())
+    assert len(loop_calls) == 2
+    assert len(max_page_calls) == 20
+

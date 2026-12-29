@@ -16,10 +16,12 @@ import pytest
 from tools.calc.local_alpha_model import (
     FEATURE_NAMES,
     ElasticNetAlphaModel,
+    EnsembleAlphaModel,
     ModelCandidate,
     RidgeAlphaModel,
     ShallowTreeAlphaModel,
     ZeroParamMomentumAlphaModel,
+    build_model,
     build_training_panel,
     compute_lagged_exec_inputs,
     compute_lagged_features,
@@ -515,5 +517,122 @@ def test_evaluate_candidates_cpcv_credits_idle_cash_tbill_yield() -> None:
         inv_vol_sizing=True,
     )
     assert res_high["best_summary"]["mean_oos_sharpe"] > res_zero["best_summary"]["mean_oos_sharpe"]
+
+
+def test_ensemble_alpha_model_orthogonalization_per_date_zscore_and_artifact_roundtrip(tmp_path) -> None:
+    rng = np.random.default_rng(2026)
+    feat_names_with_vol = list(FEATURE_NAMES) + ["atr_pct_14d"]
+    n_dates = 40
+    n_syms = 6
+    n_rows = n_dates * n_syms
+    dates = np.repeat(np.arange(n_dates), n_syms)
+
+    x = rng.normal(0.0, 1.0, size=(n_rows, len(feat_names_with_vol)))
+    true_w = np.array([0.03, 0.05, -0.01, 0.02, 0.01, 0.015, 0.02, 0.50])
+    y = x @ true_w + rng.normal(0.0, 0.01, size=n_rows)
+
+    ens = EnsembleAlphaModel(
+        momentum_weight=0.5,
+        ridge_weight=0.5,
+        momentum_feature="xs_mom_60d",
+        ridge_alpha=500.0,
+        feature_names=feat_names_with_vol,
+    )
+    ens.fit(x, y)
+
+    # Volatility column atr_pct_14d must be excluded from orthogonalized Ridge fit
+    vol_idx = feat_names_with_vol.index("atr_pct_14d")
+    assert ens.ridge_col_indices_ is not None
+    assert vol_idx not in ens.ridge_col_indices_
+
+    preds_base = ens.predict(x, dates=dates)
+    assert preds_base.shape == (n_rows,)
+    assert np.all(np.isfinite(preds_base))
+
+    # Mutating atr_pct_14d at inference must leave predictions bit-for-bit identical
+    x_mut_vol = x.copy()
+    x_mut_vol[:, vol_idx] = 999.0
+    np.testing.assert_array_equal(preds_base, ens.predict(x_mut_vol, dates=dates))
+
+    # Per-date cross-sectional standardization: mutating future dates must NOT affect date 0
+    x_mut_future = x.copy()
+    x_mut_future[dates > 0, :] *= -15.0
+    preds_mut_future = ens.predict(x_mut_future, dates=dates)
+    np.testing.assert_array_equal(preds_base[dates == 0], preds_mut_future[dates == 0])
+
+    # Artifact export/load SHA-256 determinism & build_model("ensemble") compatibility
+    art_path = tmp_path / "ensemble_alpha_weights.json"
+    export_model_artifact(
+        ens,
+        art_path,
+        feature_names=feat_names_with_vol,
+        horizon_days=60,
+        train_window={"start": "2016-01-04", "end": "2024-12-31", "n_rows": n_rows, "n_dates": n_dates},
+        validation_summary={"pbo": 0.73},
+        holdout_gate={"passed": False},
+        holdout_locked=True,
+        macro_t10y2y_available=True,
+    )
+    loaded, meta = load_model_artifact(art_path, verify_hash=True)
+    assert meta["model_type"] == "ensemble"
+    np.testing.assert_array_equal(preds_base, loaded.predict(x, dates=dates))
+
+    built = build_model("ensemble", {"ridge_alpha": 500.0}, feature_names=FEATURE_NAMES)
+    assert isinstance(built, EnsembleAlphaModel)
+
+
+def test_ensemble_cpcv_and_cash_daily_rates_alias_parity() -> None:
+    etf_df, macro_df, ff_df = _make_synthetic_market(n_days=240, n_syms=6, seed=77)
+    panel, _ = build_training_panel(etf_df, macro_df, ff_df, horizon_days=10)
+
+    cands = [
+        ModelCandidate("xs_momentum_rule", {"feature_name": "xs_mom_60d"}),
+        ModelCandidate("ensemble", {"momentum_weight": 0.5, "ridge_weight": 0.5, "ridge_alpha": 500.0}),
+    ]
+    res = evaluate_candidates_cpcv(
+        panel,
+        candidates=cands,
+        horizon_days=10,
+        n_groups=5,
+        k_test_groups=1,
+        purge_bars=10,
+        embargo_bars=10,
+        etf_df=etf_df,
+        macro_df=macro_df,
+        ff_factors_df=ff_df,
+        tca_multiplier=1.5,
+        trend_dist50_min=0.0,
+        inv_vol_sizing=True,
+    )
+    assert res["n_splits"] == math.comb(5, 1)
+    assert any(s["model_type"] == "ensemble" for s in res["candidate_summaries"])
+
+    # Verify cash_daily_rates and rf_cash_yield aliases match rf_daily_arr bit-for-bit
+    dates = pd.bdate_range("2024-01-02", periods=6)
+    rf_arr = compute_lagged_rf_daily(
+        dates,
+        macro_df=pd.DataFrame({"date": dates, "DGS3MO": [5.04] * 6}),
+    )
+    open_arr = np.full((6, 2), 100.0, dtype=float)
+    close_arr = np.full((6, 2), 100.0, dtype=float)
+    adv_arr = np.full((6, 2), 1_000_000.0, dtype=float)
+    atr_arr = np.full((6, 2), 1.5, dtype=float)
+    score_cash = np.full((6, 2), -1.0, dtype=float)
+
+    sim_rf = simulate_portfolio_from_panels(
+        np.arange(6), open_arr, close_arr, adv_arr, atr_arr, score_cash,
+        rf_daily_arr=rf_arr, horizon_days=10, top_k=2, tca_multiplier=0.0, initial_capital=100_000.0,
+    )
+    sim_alias1 = simulate_portfolio_from_panels(
+        np.arange(6), open_arr, close_arr, adv_arr, atr_arr, score_cash,
+        cash_daily_rates=rf_arr, horizon_days=10, top_k=2, tca_multiplier=0.0, initial_capital=100_000.0,
+    )
+    sim_alias2 = simulate_portfolio_from_panels(
+        np.arange(6), open_arr, close_arr, adv_arr, atr_arr, score_cash,
+        rf_cash_yield=rf_arr, horizon_days=10, top_k=2, tca_multiplier=0.0, initial_capital=100_000.0,
+    )
+    np.testing.assert_array_equal(sim_rf["equity_curve"], sim_alias1["equity_curve"])
+    np.testing.assert_array_equal(sim_rf["equity_curve"], sim_alias2["equity_curve"])
+
 
 
