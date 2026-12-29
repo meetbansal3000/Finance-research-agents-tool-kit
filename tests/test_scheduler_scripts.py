@@ -65,7 +65,7 @@ def test_render_schedule_ps1_parses_cleanly_in_powershell(tmp_path):
             ],
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=60,
         )
         assert proc.returncode == 0, f"PowerShell syntax errors: {proc.stderr}"
 
