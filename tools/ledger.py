@@ -24,22 +24,33 @@ _SESSION_HMAC_KEY: Optional[bytes] = None
 KEY_FILE_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".provenance_key.sec")
 DEFAULT_HMAC_KEY = b"antigravity-finance-hmac-key-v1"
 
+_PRODUCTION_ENV_NAMES = ("ENV", "APP_ENV", "ENVIRONMENT", "MERIDIAN_ENV")
+_PRODUCTION_ENV_VALUES = ("production", "prod")
+
+
+def _is_production_env() -> bool:
+    for var in _PRODUCTION_ENV_NAMES:
+        if os.getenv(var, "").strip().lower() in _PRODUCTION_ENV_VALUES:
+            return True
+    return False
+
+
 def get_hmac_key() -> bytes:
     """Load HMAC signing key from environment or persistent workspace key file, enforcing cryptographic security."""
     global _SESSION_HMAC_KEY
     key_str = os.getenv("LEDGER_HMAC_KEY")
-    if key_str:
+    if key_str is not None and key_str.strip():
         return key_str.encode("utf-8")
 
-    if os.getenv("ENV", "").strip().lower() == "production":
+    if _is_production_env():
         raise ValueError("LEDGER_HMAC_KEY environment variable is required when ENV=production.")
 
-    strict = os.getenv("LEDGER_HMAC_STRICT", "").lower() in ("1", "true", "yes")
-    if strict:
+    strict_raw = os.getenv("LEDGER_HMAC_STRICT", "").strip().lower()
+    if strict_raw in ("1", "true", "yes"):
         raise ValueError("LEDGER_HMAC_KEY environment variable is required in strict mode.")
 
-    # Explicit test/legacy override mode
-    if os.getenv("LEDGER_HMAC_STRICT") == "0":
+    # Explicit test/legacy override mode (never permitted in production)
+    if strict_raw == "0":
         msg = (
             "LEDGER_HMAC_KEY is unset and LEDGER_HMAC_STRICT=0; using insecure fallback HMAC key "
             "for dev/test compatibility. Set LEDGER_HMAC_KEY in production."
@@ -48,61 +59,90 @@ def get_hmac_key() -> bytes:
         warnings.warn(msg, RuntimeWarning, stacklevel=2)
         return DEFAULT_HMAC_KEY
 
-    # Persistent workspace key ensures cross-process verifier consistency
-    with _HMAC_KEY_LOCK:
-        if os.path.exists(KEY_FILE_PATH):
-            try:
-                with open(KEY_FILE_PATH, "rb") as f:
-                    content = f.read()
-                if len(content) < 32:
-                    raise ValueError(f"Workspace HMAC key at '{KEY_FILE_PATH}' is undersized ({len(content)} bytes < 32 bytes required).")
-                return content
-            except Exception as e:
-                raise RuntimeError(f"Institutional Key Security Violation: Existing key file at '{KEY_FILE_PATH}' is corrupted or unreadable: {e}. Cannot silently rotate signing key.")
+    if strict_raw:
+        raise ValueError(
+            f"Invalid LEDGER_HMAC_STRICT value {strict_raw!r}; set LEDGER_HMAC_KEY or use '1'/'0'."
+        )
 
-        # Generate and persist a cryptographic 256-bit key for this workspace
-        if _SESSION_HMAC_KEY is None:
-            new_key = secrets.token_bytes(32)
-            temp_key_file = f"{KEY_FILE_PATH}.tmp.{os.getpid()}.{threading.get_ident()}"
+    # Persistent workspace key ensures cross-process verifier consistency in local dev/tests.
+    # Guard creation with an exclusive lock file so concurrent processes never overwrite each other's key.
+    with _HMAC_KEY_LOCK:
+        abs_key_path = os.path.abspath(KEY_FILE_PATH)
+        key_dir = os.path.dirname(abs_key_path)
+        os.makedirs(key_dir, exist_ok=True)
+        lock_file = f"{abs_key_path}.lock"
+        lock_fd: Optional[int] = None
+        deadline = time.monotonic() + 5.0
+        while True:
             try:
-                os.makedirs(os.path.dirname(os.path.abspath(KEY_FILE_PATH)), exist_ok=True)
-                with open(temp_key_file, "wb") as f:
-                    f.write(new_key)
-                    f.flush()
-                    os.fsync(f.fileno())
-                if os.name != "nt" and hasattr(os, "chmod"):
-                    os.chmod(temp_key_file, 0o600)
-                last_err: Optional[Exception] = None
-                for attempt in range(8):
-                    try:
-                        os.replace(temp_key_file, KEY_FILE_PATH)
-                        last_err = None
-                        break
-                    except (PermissionError, OSError) as exc:
-                        last_err = exc
-                        if os.path.exists(KEY_FILE_PATH):
-                            try:
-                                with open(KEY_FILE_PATH, "rb") as f:
-                                    existing = f.read()
-                                if len(existing) >= 32:
-                                    _SESSION_HMAC_KEY = existing
-                                    last_err = None
-                                    break
-                            except OSError:
-                                pass
-                        time.sleep(min(0.15, 0.02 * (attempt + 1)))
-                if last_err is not None:
-                    raise last_err
-                if _SESSION_HMAC_KEY is None:
+                lock_fd = os.open(lock_file, os.O_CREAT | os.O_EXCL | os.O_RDWR)
+                break
+            except (FileExistsError, OSError):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        f"Institutional Key Concurrency Violation: Timed out waiting for key lock '{lock_file}'."
+                    )
+                time.sleep(0.02)
+
+        try:
+            if os.path.exists(abs_key_path):
+                try:
+                    with open(abs_key_path, "rb") as f:
+                        content = f.read()
+                    if len(content) < 32:
+                        raise ValueError(
+                            f"Workspace HMAC key at '{KEY_FILE_PATH}' is undersized ({len(content)} bytes < 32 bytes required)."
+                        )
+                    _SESSION_HMAC_KEY = content
+                    return content
+                except Exception as e:
+                    raise RuntimeError(
+                        f"Institutional Key Security Violation: Existing key file at '{KEY_FILE_PATH}' is corrupted or unreadable: {e}. Cannot silently rotate signing key."
+                    )
+
+            if _SESSION_HMAC_KEY is None:
+                new_key = secrets.token_bytes(32)
+                temp_key_file = f"{abs_key_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+                try:
+                    with open(temp_key_file, "wb") as f:
+                        f.write(new_key)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    if os.name != "nt" and hasattr(os, "chmod"):
+                        os.chmod(temp_key_file, 0o600)
+                    last_err: Optional[Exception] = None
+                    for attempt in range(8):
+                        try:
+                            os.replace(temp_key_file, abs_key_path)
+                            last_err = None
+                            break
+                        except (PermissionError, OSError) as exc:
+                            last_err = exc
+                            time.sleep(min(0.15, 0.02 * (attempt + 1)))
+                    if last_err is not None:
+                        raise last_err
                     _SESSION_HMAC_KEY = new_key
-            except Exception as e:
-                if os.path.exists(temp_key_file):
-                    try:
-                        os.remove(temp_key_file)
-                    except OSError:
-                        pass
-                raise RuntimeError(f"Institutional Key Persistence Failure: Failed to securely write workspace HMAC key: {e}")
-        return _SESSION_HMAC_KEY
+                except Exception as e:
+                    if os.path.exists(temp_key_file):
+                        try:
+                            os.remove(temp_key_file)
+                        except OSError:
+                            pass
+                    raise RuntimeError(
+                        f"Institutional Key Persistence Failure: Failed to securely write workspace HMAC key: {e}"
+                    )
+            return _SESSION_HMAC_KEY
+        finally:
+            if lock_fd is not None:
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
+                try:
+                    if os.path.exists(lock_file):
+                        os.remove(lock_file)
+                except OSError:
+                    pass
 
 def compute_entry_hash(
     ledger_id: str,
@@ -132,6 +172,7 @@ class ProvenanceLedger:
         self.run_id = run_id or datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         self.entries: Dict[str, Dict[str, Any]] = {}
         self._counter = 1
+        self._lock = threading.RLock()
 
     def format_citation(self, ledger_id: str, run_scoped: bool = False) -> str:
         """Format a citation token, optionally scoped by the unique execution run ID."""
@@ -162,8 +203,9 @@ class ProvenanceLedger:
         """Record a data extraction or calculation in the provenance ledger.
         Generates a unique ledger ID and cryptographic integrity signature.
         """
-        ledger_id = f"LEDGER_{self._counter:04d}"
-        self._counter += 1
+        with self._lock:
+            ledger_id = f"LEDGER_{self._counter:04d}"
+            self._counter += 1
 
         val = raw_value if raw_value is not None else output
         ts = datetime.datetime.now().isoformat()
@@ -257,50 +299,54 @@ class ProvenanceLedger:
             "timestamp": ts,
             "integrity_hash": entry_hash
         }
-        self.entries[ledger_id] = entry
+        with self._lock:
+            self.entries[ledger_id] = entry
         return ledger_id
 
     def verify_entry_integrity(self, ledger_id: str) -> bool:
         """Verify that a ledger entry has not been modified after creation."""
-        entry = self.entries.get(ledger_id)
-        if not entry or "integrity_hash" not in entry:
-            return False
+        with self._lock:
+            entry = self.entries.get(ledger_id)
+            if not entry or not isinstance(entry.get("integrity_hash"), str):
+                return False
 
-        expected_hash = compute_entry_hash(
-            ledger_id=entry["ledger_id"],
-            tool=entry["tool"],
-            inputs=entry["inputs"],
-            raw_value=entry["raw_value"],
-            source=entry["source"],
-            timestamp=entry["timestamp"],
-            currency=entry.get("currency"),
-            unit=entry.get("unit"),
-            period_end=entry.get("period_end"),
-            fiscal_year=entry.get("fiscal_year"),
-            run_id=entry.get("run_id"),
-            accession=entry.get("accession"),
-            url=entry.get("url"),
-            notes=entry.get("notes"),
-            source_tag=entry.get("source_tag"),
-            form=entry.get("form")
-        )
-        if hmac.compare_digest(entry["integrity_hash"], expected_hash):
-            return True
+            expected_hash = compute_entry_hash(
+                ledger_id=entry["ledger_id"],
+                tool=entry["tool"],
+                inputs=entry["inputs"],
+                raw_value=entry["raw_value"],
+                source=entry["source"],
+                timestamp=entry["timestamp"],
+                currency=entry.get("currency"),
+                unit=entry.get("unit"),
+                period_end=entry.get("period_end"),
+                fiscal_year=entry.get("fiscal_year"),
+                run_id=entry.get("run_id"),
+                accession=entry.get("accession"),
+                url=entry.get("url"),
+                notes=entry.get("notes"),
+                source_tag=entry.get("source_tag"),
+                form=entry.get("form")
+            )
+            if hmac.compare_digest(entry["integrity_hash"], expected_hash):
+                return True
 
-        strict = os.getenv("LEDGER_HMAC_STRICT", "1").lower() in ("1", "true", "yes")
-        if strict:
-            return False
+            strict = _is_production_env() or os.getenv("LEDGER_HMAC_STRICT", "1").strip().lower() in ("1", "true", "yes")
+            if strict:
+                return False
 
-        # Backwards compatibility check only for legacy unmigrated entries
-        legacy_payload = f"{entry['ledger_id']}|{entry['tool']}|{json.dumps(entry['inputs'], sort_keys=True)}|{entry['raw_value']}|{entry['source']}|{entry['timestamp']}|{entry.get('currency') or ''}|{entry.get('unit') or ''}|{entry.get('period_end') or ''}|{entry.get('fiscal_year') or ''}"
-        legacy_hash = hmac.new(get_hmac_key(), legacy_payload.encode("utf-8"), hashlib.sha256).hexdigest()
-        return hmac.compare_digest(entry["integrity_hash"], legacy_hash)
+            # Backwards compatibility check only for legacy unmigrated entries
+            legacy_payload = f"{entry['ledger_id']}|{entry['tool']}|{json.dumps(entry['inputs'], sort_keys=True)}|{entry['raw_value']}|{entry['source']}|{entry['timestamp']}|{entry.get('currency') or ''}|{entry.get('unit') or ''}|{entry.get('period_end') or ''}|{entry.get('fiscal_year') or ''}"
+            legacy_hash = hmac.new(get_hmac_key(), legacy_payload.encode("utf-8"), hashlib.sha256).hexdigest()
+            return hmac.compare_digest(entry["integrity_hash"], legacy_hash)
 
     def get(self, ledger_id: str) -> Optional[Dict[str, Any]]:
-        return self.entries.get(ledger_id)
+        with self._lock:
+            return self.entries.get(ledger_id)
 
     def get_entry(self, ledger_id: str) -> Optional[Dict[str, Any]]:
-        return self.entries.get(ledger_id)
+        with self._lock:
+            return self.entries.get(ledger_id)
 
     @staticmethod
     def _sanitize_sidecar_filename(filepath: str) -> str:
@@ -317,13 +363,28 @@ class ProvenanceLedger:
         sidecar_path = os.path.realpath(os.path.join(base, sidecar_name))
         if not (sidecar_path == base or sidecar_path.startswith(base + os.sep)):
             raise ValueError(f"Path traversal detected for sidecar path: {filepath!r}")
-        with open(sidecar_path, "w", encoding="utf-8") as f:
-            json.dump({
+        with self._lock:
+            payload = {
                 "run_id": self.run_id,
                 "saved_at": datetime.datetime.now().isoformat(),
                 "total_records": len(self.entries),
-                "entries": self.entries
-            }, f, indent=2)
+                "entries": dict(self.entries),
+            }
+        os.makedirs(os.path.dirname(sidecar_path), exist_ok=True)
+        temp_path = f"{sidecar_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            with open(temp_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp_path, sidecar_path)
+        except Exception:
+            if os.path.exists(temp_path):
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
+            raise
         return sidecar_path
 
     @classmethod

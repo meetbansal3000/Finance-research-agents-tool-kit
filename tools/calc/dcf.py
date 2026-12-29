@@ -5,6 +5,33 @@ Calculation Toolkit: DCF & Reverse DCF Modeling
 from typing import Dict, Any, List, Optional
 import math
 
+CURRENCY_SYMBOLS: Dict[str, str] = {
+    "USD": "$",
+    "EUR": "€",
+    "GBP": "£",
+    "JPY": "¥",
+    "CAD": "CA$",
+    "AUD": "A$",
+    "CHF": "CHF ",
+    "INR": "₹",
+    "CNY": "¥",
+    "HKD": "HK$",
+    "TWD": "NT$",
+}
+
+
+def resolve_currency_symbol(currency: str = "USD", currency_symbol: Optional[str] = None) -> str:
+    """Resolve display symbol from ISO-4217 currency code unless an explicit symbol is supplied."""
+    if currency_symbol is not None:
+        return currency_symbol
+    code = (currency or "USD").strip().upper()
+    return CURRENCY_SYMBOLS.get(code, f"{code} ")
+
+
+def _is_finite_number(val: Any) -> bool:
+    return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(val)
+
+
 def dcf(
     base_fcf: float,
     growth_rates: List[float],
@@ -15,7 +42,7 @@ def dcf(
     cash_flow_type: str = "FCFF",
     mid_year: bool = False,
     currency: str = "USD",
-    currency_symbol: str = "$",
+    currency_symbol: Optional[str] = None,
     ticker: Optional[str] = None,
     period: Optional[str] = None,
     period_end: Optional[str] = None,
@@ -34,17 +61,17 @@ def dcf(
         cash_flow_type: 'FCFF' (Unlevered Enterprise) or 'FCFE' (Levered Equity). Default: 'FCFF'.
         mid_year: Whether to apply mid-year discounting convention (t - 0.5). Default: False.
         currency: ISO-4217 Currency Code (default: 'USD').
-        currency_symbol: Currency symbol for formatting (default: '$').
+        currency_symbol: Optional currency symbol override for formatting (resolved from `currency` when None).
         ticker: Optional company ticker for provenance tracking.
         period: Optional fiscal period (e.g. 'FY2025') for provenance tracking.
         period_end: Optional period end date (e.g. '2025-09-27').
         source_filing: Optional accession or primary filing URL.
         ledger: Optional ProvenanceLedger instance to record calculation.
     """
-    if cash_flow_type not in ("FCFF", "FCFE"):
+    if not isinstance(cash_flow_type, str) or cash_flow_type not in ("FCFF", "FCFE"):
         raise ValueError(f"cash_flow_type must be either 'FCFF' or 'FCFE', got '{cash_flow_type}'.")
 
-    if not growth_rates or len(growth_rates) == 0:
+    if not isinstance(growth_rates, (list, tuple)) or len(growth_rates) == 0:
         raise ValueError("Growth rates projection list cannot be empty.")
     if len(growth_rates) > 30:
         raise ValueError("Projection horizon exceeds practical modeling limits (max 30 years).")
@@ -57,22 +84,25 @@ def dcf(
         ("shares_outstanding", shares_outstanding),
         ("net_debt", net_debt),
     ]:
-        if not isinstance(val, (int, float)) or not math.isfinite(val):
+        if not _is_finite_number(val):
             raise ValueError(f"Input '{val_name}' must be a finite numerical value, got {val}.")
 
     if not isinstance(mid_year, bool):
         raise ValueError(f"mid_year must be a boolean, got {type(mid_year).__name__}.")
 
+    if not isinstance(currency, str) or not currency.strip():
+        raise ValueError("currency must be a non-empty string.")
+    currency_code = currency.strip().upper()
+    resolved_symbol = resolve_currency_symbol(currency_code, currency_symbol)
+
     for idx, g in enumerate(growth_rates):
-        if not isinstance(g, (int, float)) or not math.isfinite(g):
+        if not _is_finite_number(g):
             raise ValueError(f"Growth rate at period {idx + 1} must be finite, got {g}.")
         if g <= -1.0:
             raise ValueError(f"Growth rate at period {idx + 1} must be strictly greater than -100% (-1.0), got {g}.")
         if g < -0.90 or g > 5.0:
             raise ValueError(f"Growth rate at period {idx + 1} ({g}) must be within realistic modeling bounds (-90% to +500%).")
 
-    if not isinstance(cash_flow_type, str) or cash_flow_type not in ("FCFF", "FCFE"):
-        raise ValueError(f"cash_flow_type must be 'FCFF' or 'FCFE', got {cash_flow_type}.")
     if discount_rate <= 0.0 or discount_rate > 0.50:
         raise ValueError(f"Discount rate {discount_rate} must be strictly positive and <= 50% (0.50).")
     if terminal_growth_rate < -0.10 or terminal_growth_rate > 0.10:
@@ -140,33 +170,35 @@ def dcf(
             "projected_fcf": projected_fcf,
             "cash_flow_type": cash_flow_type,
             "mid_year": mid_year,
-            "currency": currency,
-            "currency_symbol": currency_symbol,
+            "currency": currency_code,
+            "currency_symbol": resolved_symbol,
             "warnings": warnings,
-            "negative_fcf_risk": negative_fcf_risk
+            "negative_fcf_risk": negative_fcf_risk,
+            "model_scope": "Constant terminal-growth DCF with fixed share count (excludes dilution and non-controlling interests)."
         },
         "formula": formula_desc,
         "inputs": {
             "base_fcf": base_fcf,
-            "growth_rates": growth_rates,
+            "growth_rates": list(growth_rates),
             "discount_rate": discount_rate,
             "terminal_growth_rate": terminal_growth_rate,
             "shares_outstanding": shares_outstanding,
             "net_debt": net_debt,
             "cash_flow_type": cash_flow_type,
             "mid_year": mid_year,
-            "currency": currency,
+            "currency": currency_code,
+            "currency_symbol": resolved_symbol,
             "ticker": ticker,
             "period": period,
             "period_end": period_end,
             "source_filing": source_filing
         },
-        "formatted": f"Fair Value: {currency_symbol}{fair_value_per_share:.2f}/share ({currency}) [{cash_flow_type}{', Mid-Year' if mid_year else ''}] (Equity Val: {currency_symbol}{equity_value:,.2f}, EV: {currency_symbol}{enterprise_value:,.2f})"
+        "formatted": f"Fair Value: {resolved_symbol}{fair_value_per_share:.2f}/share ({currency_code}) [{cash_flow_type}{', Mid-Year' if mid_year else ''}] (Equity Val: {resolved_symbol}{equity_value:,.2f}, EV: {resolved_symbol}{enterprise_value:,.2f})"
     }
     if ledger:
         inputs_dict = {
             "base_fcf": base_fcf,
-            "growth_rates": growth_rates,
+            "growth_rates": list(growth_rates),
             "discount_rate": discount_rate,
             "terminal_growth_rate": terminal_growth_rate,
             "shares_outstanding": shares_outstanding,
@@ -192,8 +224,8 @@ def dcf(
             output=fair_value_per_share,
             raw_value=fair_value_per_share,
             source=source_filing or f"DCF Valuation Model ({cash_flow_type}{', Mid-Year' if mid_year else ''})",
-            currency=currency,
-            notes=f"DCF Fair Value: {currency_symbol}{fair_value_per_share:.2f} per share" + (" [NEGATIVE_FCF_ALERT]" if negative_fcf_risk else ""),
+            currency=currency_code,
+            notes=f"DCF Fair Value: {resolved_symbol}{fair_value_per_share:.2f} per share" + (" [NEGATIVE_FCF_ALERT]" if negative_fcf_risk else ""),
             source_tag="DCF_CALC"
         )
     return res
@@ -207,7 +239,7 @@ def reverse_dcf(
     projection_years: int = 5,
     net_debt: float = 0.0,
     currency: str = "USD",
-    currency_symbol: str = "$",
+    currency_symbol: Optional[str] = None,
     ticker: Optional[str] = None,
     period: Optional[str] = None,
     period_end: Optional[str] = None,
@@ -225,7 +257,7 @@ def reverse_dcf(
         ("terminal_growth_rate", terminal_growth_rate),
         ("net_debt", net_debt),
     ]:
-        if not isinstance(val, (int, float)) or not math.isfinite(val):
+        if not _is_finite_number(val):
             raise ValueError(f"Input '{val_name}' must be a finite numerical value, got {val}.")
 
     if discount_rate <= 0.0 or discount_rate > 0.50:
@@ -238,8 +270,12 @@ def reverse_dcf(
         raise ValueError("Current price and shares outstanding must be positive.")
     if not isinstance(projection_years, int) or isinstance(projection_years, bool) or projection_years < 1 or projection_years > 30:
         raise ValueError("Projection horizon must be an integer between 1 and 30 years.")
+    if not isinstance(currency, str) or not currency.strip():
+        raise ValueError("currency must be a non-empty string.")
+    currency_code = currency.strip().upper()
+    resolved_symbol = resolve_currency_symbol(currency_code, currency_symbol)
 
-    target_equity_value = (current_price * shares_outstanding)
+    target_equity_value = current_price * shares_outstanding
 
     def price_diff(g: float) -> float:
         # DCF valuation with constant growth rate g for projection_years
@@ -251,66 +287,87 @@ def reverse_dcf(
             terminal_growth_rate=terminal_growth_rate,
             shares_outstanding=shares_outstanding,
             net_debt=net_debt,
-            currency=currency,
-            currency_symbol=currency_symbol
+            currency=currency_code,
+            currency_symbol=resolved_symbol
         )
         return res["result"]["equity_value"] - target_equity_value
 
     # Initial search range for growth rate
     low = -0.50
     high = 2.00
-
-    diff_low = price_diff(low)
-    diff_high = price_diff(high)
-
-    # Adaptive dynamic bound expansion (elasticity)
-    expand_iter = 0
-    while diff_high < 0 and high < 20.0 and expand_iter < 10:
-        high = min(20.0, high * 2.0)
-        diff_high = price_diff(high)
-        expand_iter += 1
-
-    expand_iter = 0
-    while diff_low > 0 and low > -0.99 and expand_iter < 10:
-        low = max(-0.99, low - 0.20)
-        diff_low = price_diff(low)
-        expand_iter += 1
-
+    warnings: List[str] = []
     iterations_performed = 0
-    if diff_low > 0:
-        implied_g = low
-        solver_status = "BOUND_SATURATED_MIN"
-        residual = diff_low
-    elif diff_high < 0:
-        implied_g = high
-        solver_status = "BOUND_SATURATED_MAX"
-        residual = diff_high
+
+    if base_fcf <= 0:
+        implied_g = 0.0
+        solver_status = "NON_POSITIVE_BASE_FCF"
+        residual = price_diff(0.0)
+        warnings.append("NON_POSITIVE_BASE_FCF: Constant-growth reverse DCF cannot uniquely solve implied growth when base_fcf <= 0.")
     else:
-        # Bisection root finding
-        solver_status = "UNCONVERGED"
-        for i in range(120):
-            iterations_performed = i + 1
+        diff_low = price_diff(low)
+        diff_high = price_diff(high)
+
+        # Adaptive dynamic bound expansion (elasticity) while keeping dcf() growth_rate bounds valid (<= 5.0)
+        expand_iter = 0
+        while diff_high < 0 and high < 5.0 and expand_iter < 10:
+            high = min(5.0, high * 2.0)
+            diff_high = price_diff(high)
+            expand_iter += 1
+
+        expand_iter = 0
+        while diff_low > 0 and low > -0.90 and expand_iter < 10:
+            low = max(-0.90, low - 0.20)
+            diff_low = price_diff(low)
+            expand_iter += 1
+
+        if diff_low > 0 and diff_high > 0:
+            implied_g = low
+            solver_status = "BOUND_SATURATED_MIN"
+            residual = diff_low
+            warnings.append(
+                f"BOUND_SATURATED_MIN: Target price {resolved_symbol}{current_price:.2f} implies growth below {low * 100:.1f}%."
+            )
+        elif diff_low < 0 and diff_high < 0:
+            implied_g = high
+            solver_status = "BOUND_SATURATED_MAX"
+            residual = diff_high
+            warnings.append(
+                f"BOUND_SATURATED_MAX: Target price {resolved_symbol}{current_price:.2f} implies growth above {high * 100:.1f}%."
+            )
+        else:
+            # Bisection root finding
+            solver_status = "UNCONVERGED"
             mid = (low + high) / 2.0
             diff_mid = price_diff(mid)
-            if abs(diff_mid) < 1e-4 or (high - low) < 1e-6:
-                solver_status = "CONVERGED"
-                break
-            if (diff_low * diff_mid) <= 0:
-                high = mid
-                diff_high = diff_mid
-            else:
-                low = mid
-                diff_low = diff_mid
-        implied_g = mid
-        residual = diff_mid
-        if solver_status == "UNCONVERGED":
-            solver_status = "MAX_ITERATIONS_REACHED"
+            for i in range(120):
+                iterations_performed = i + 1
+                mid = (low + high) / 2.0
+                diff_mid = price_diff(mid)
+                if abs(diff_mid) < 1e-4 or (high - low) < 1e-6:
+                    solver_status = "CONVERGED"
+                    break
+                if (diff_low * diff_mid) <= 0:
+                    high = mid
+                    diff_high = diff_mid
+                else:
+                    low = mid
+                    diff_low = diff_mid
+            implied_g = mid
+            residual = diff_mid
+            if solver_status == "UNCONVERGED":
+                solver_status = "MAX_ITERATIONS_REACHED"
+                warnings.append("MAX_ITERATIONS_REACHED: Bisection solver hit iteration cap before meeting tolerance.")
 
+    converged = solver_status == "CONVERGED"
+    saturated = solver_status in ("BOUND_SATURATED_MIN", "BOUND_SATURATED_MAX")
     implied_g_pct = implied_g * 100.0
     res = {
         "result": {
             "implied_growth_rate_pct": implied_g_pct,
             "solver_status": solver_status,
+            "converged": converged,
+            "saturated": saturated,
+            "warnings": warnings,
             "residual": residual,
             "iterations": iterations_performed,
             "search_bounds": [low, high],
@@ -319,8 +376,9 @@ def reverse_dcf(
             "projection_years": projection_years,
             "discount_rate": discount_rate,
             "terminal_growth_rate": terminal_growth_rate,
-            "currency": currency,
-            "currency_symbol": currency_symbol
+            "currency": currency_code,
+            "currency_symbol": resolved_symbol,
+            "model_scope": "Constant-CAGR reverse DCF over explicit projection horizon with fixed share count."
         },
         "formula": "Solves for constant CAGR g such that DCF(g, base_fcf, WACC, g_term) == Market Cap + Net Debt",
         "inputs": {
@@ -331,13 +389,14 @@ def reverse_dcf(
             "terminal_growth_rate": terminal_growth_rate,
             "projection_years": projection_years,
             "net_debt": net_debt,
-            "currency": currency,
+            "currency": currency_code,
+            "currency_symbol": resolved_symbol,
             "ticker": ticker,
             "period": period,
             "period_end": period_end,
             "source_filing": source_filing
         },
-        "formatted": f"Implied {projection_years}-Year FCF CAGR: {implied_g_pct:.2f}% [{solver_status}] (at {currency_symbol}{current_price:.2f}/share {currency}, WACC {discount_rate*100:.1f}%, Terminal g {terminal_growth_rate*100:.1f}%)"
+        "formatted": f"Implied {projection_years}-Year FCF CAGR: {implied_g_pct:.2f}% [{solver_status}] (at {resolved_symbol}{current_price:.2f}/share {currency_code}, WACC {discount_rate*100:.1f}%, Terminal g {terminal_growth_rate*100:.1f}%)"
     }
     if ledger:
         inputs_dict = {
@@ -367,8 +426,8 @@ def reverse_dcf(
             output=implied_g_pct,
             raw_value=implied_g_pct,
             source=source_filing or f"Reverse DCF Solver ({solver_status})",
-            currency=currency,
-            notes=f"Implied FCF CAGR: {implied_g_pct:.2f}%",
+            currency=currency_code,
+            notes=f"Implied FCF CAGR: {implied_g_pct:.2f}% ({solver_status})",
             source_tag="DCF_CALC"
         )
     return res
@@ -383,7 +442,7 @@ def dcf_sensitivity_matrix(
     cash_flow_type: str = "FCFF",
     mid_year: bool = False,
     currency: str = "USD",
-    currency_symbol: str = "$"
+    currency_symbol: Optional[str] = None
 ) -> Dict[str, Any]:
     """Generates a 2D valuation sensitivity grid (WACC / Discount Rate vs Perpetual Terminal Growth).
 
@@ -393,7 +452,7 @@ def dcf_sensitivity_matrix(
     Strictly validates all financial inputs, prevents key collisions, and surfaces non-singularity errors.
     """
     for name, val in [("base_fcf", base_fcf), ("shares_outstanding", shares_outstanding), ("net_debt", net_debt)]:
-        if not isinstance(val, (int, float)) or not math.isfinite(val):
+        if not _is_finite_number(val):
             raise ValueError(f"Input '{name}' must be a finite numerical value, got {val}.")
     if shares_outstanding <= 0:
         raise ValueError("shares_outstanding must be a strictly positive finite number.")
@@ -401,23 +460,28 @@ def dcf_sensitivity_matrix(
     if not growth_rates or not isinstance(growth_rates, list):
         raise ValueError("growth_rates projection list cannot be empty and must be a list.")
     for idx, g in enumerate(growth_rates):
-        if not isinstance(g, (int, float)) or not math.isfinite(g):
+        if not _is_finite_number(g):
             raise ValueError(f"growth_rates[{idx}] must be a finite numerical value, got {g}.")
 
     if not discount_rates or not isinstance(discount_rates, list):
         raise ValueError("discount_rates cannot be empty and must be a list.")
     for idx, r in enumerate(discount_rates):
-        if not isinstance(r, (int, float)) or not math.isfinite(r) or r <= -1.0:
+        if not _is_finite_number(r) or r <= -1.0:
             raise ValueError(f"discount_rates[{idx}] must be a finite number > -1.0, got {r}.")
 
     if not terminal_growth_rates or not isinstance(terminal_growth_rates, list):
         raise ValueError("terminal_growth_rates cannot be empty and must be a list.")
     for idx, g in enumerate(terminal_growth_rates):
-        if not isinstance(g, (int, float)) or not math.isfinite(g) or g <= -1.0:
+        if not _is_finite_number(g) or g <= -1.0:
             raise ValueError(f"terminal_growth_rates[{idx}] must be a finite number > -1.0, got {g}.")
 
     if not isinstance(cash_flow_type, str) or cash_flow_type not in ("FCFF", "FCFE"):
         raise ValueError(f"cash_flow_type must be 'FCFF' or 'FCFE', got {cash_flow_type}.")
+
+    if not isinstance(currency, str) or not currency.strip():
+        raise ValueError("currency must be a non-empty string.")
+    currency_code = currency.strip().upper()
+    resolved_symbol = resolve_currency_symbol(currency_code, currency_symbol)
 
     if len(discount_rates) != len(set(discount_rates)):
         raise ValueError("discount_rates must not contain duplicate values.")
@@ -437,8 +501,8 @@ def dcf_sensitivity_matrix(
             net_debt=net_debt,
             cash_flow_type=cash_flow_type,
             mid_year=mid_year,
-            currency=currency,
-            currency_symbol=currency_symbol
+            currency=currency_code,
+            currency_symbol=resolved_symbol
         )
 
     # Format labels with full collision safety and exact single percent signs
@@ -476,8 +540,8 @@ def dcf_sensitivity_matrix(
                     net_debt=net_debt,
                     cash_flow_type=cash_flow_type,
                     mid_year=mid_year,
-                    currency=currency,
-                    currency_symbol=currency_symbol
+                    currency=currency_code,
+                    currency_symbol=resolved_symbol
                 )
                 matrix[r_label][g_label] = round(res["result"]["fair_value_per_share"], 2)
 
@@ -487,6 +551,6 @@ def dcf_sensitivity_matrix(
         "terminal_growth_rates": sorted(terminal_growth_rates),
         "cash_flow_type": cash_flow_type,
         "mid_year": mid_year,
-        "currency": currency,
-        "currency_symbol": currency_symbol
+        "currency": currency_code,
+        "currency_symbol": resolved_symbol
     }
