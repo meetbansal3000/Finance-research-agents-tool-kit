@@ -31,6 +31,11 @@ ALPACA_TIMEFRAMES: Dict[str, str] = {
     "15m": "15Min",
     "1h": "1Hour",
     "1D": "1Day",
+    "1W": "1Week",
+    "1M": "1Day",
+    "3M": "1Day",
+    "6M": "1Day",
+    "ALL": "1Month",
 }
 
 _TIMEFRAME_ALIASES: Dict[str, str] = {
@@ -45,6 +50,20 @@ _TIMEFRAME_ALIASES: Dict[str, str] = {
     "1d": "1D",
     "1day": "1D",
     "d": "1D",
+    "1w": "1W",
+    "1wk": "1W",
+    "1week": "1W",
+    "w": "1W",
+    "1mo": "1M",
+    "1month": "1M",
+    "3m": "3M",
+    "3mo": "3M",
+    "3month": "3M",
+    "6m": "6M",
+    "6mo": "6M",
+    "6month": "6M",
+    "all": "ALL",
+    "max": "ALL",
 }
 
 _CRYPTO_SYMBOLS = {"BTCUSD", "ETHUSD", "SOLUSD", "DOGEUSD", "AVAXUSD", "LINKUSD", "LTCUSD", "BCHUSD", "UNIUSD"}
@@ -140,7 +159,17 @@ def _parse_timestamp_float(value: Any) -> float:
 
 def _compute_lookback_start(tf: str, limit: int) -> str:
     now = dt.datetime.now(dt.timezone.utc)
-    if tf == "1D":
+    if tf == "ALL":
+        days = 365 * 20
+    elif tf == "1W":
+        days = max(365, int(limit * 7) + 14)
+    elif tf == "6M":
+        days = 186
+    elif tf == "3M":
+        days = 95
+    elif tf == "1M":
+        days = 32
+    elif tf == "1D":
         days = max(14, int(limit * 1.7) + 7)
     elif tf == "1h":
         days = max(7, int(limit / 6) + 5)
@@ -323,7 +352,7 @@ class AlpacaMarketProvider(MarketDataProvider, NewsProvider):
                 bars = bars[-limit:]
 
             if not http_error:
-                ttl = 60 if tf == "1D" else 15
+                ttl = 300 if tf in {"1W", "ALL"} else (60 if tf in {"1D", "1M", "3M", "6M"} else 15)
                 self.cache.set(
                     cache_key,
                     {"bars": [b.model_dump() for b in bars], "warnings": warnings},

@@ -11,10 +11,16 @@ import pandas as pd
 from terminal.cache import AsyncTokenBucket, SQLiteTTLCache
 from terminal.config import TerminalConfig
 from terminal.providers import edgar_provider as edgar_mod
-from terminal.providers.alpaca_feed import AlpacaMarketProvider, AlpacaStreamClient
+from terminal.providers.alpaca_feed import (
+    ALPACA_TIMEFRAMES,
+    AlpacaMarketProvider,
+    AlpacaStreamClient,
+    normalize_timeframe,
+)
 from terminal.providers.edgar_provider import EdgarProvider
 from terminal.providers.finnhub_feed import FinnhubProvider
 from terminal.providers.fred_provider import FredProvider
+from terminal.providers.multi_news import MultiSourceNewsProvider
 
 
 def _make_config(tmp_path: Path, **overrides) -> TerminalConfig:
@@ -612,4 +618,201 @@ def test_alpaca_provider_next_page_token_stitching_and_page_guards(tmp_path):
     asyncio.run(_run_guards())
     assert len(loop_calls) == 2
     assert len(max_page_calls) == 20
+
+
+def test_alpaca_timeframes_extended_ranges_and_aliases(tmp_path):
+    assert normalize_timeframe("1m") == "1m"
+    assert normalize_timeframe("1M") == "1M"
+    assert normalize_timeframe("1w") == "1W"
+    assert normalize_timeframe("1week") == "1W"
+    assert normalize_timeframe("3mo") == "3M"
+    assert normalize_timeframe("6mo") == "6M"
+    assert normalize_timeframe("all") == "ALL"
+    assert ALPACA_TIMEFRAMES["1W"] == "1Week"
+    assert ALPACA_TIMEFRAMES["ALL"] == "1Month"
+    assert ALPACA_TIMEFRAMES["3M"] == "1Day"
+
+    captured_tfs = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_tfs.append((request.url.params.get("timeframe"), request.url.params.get("start")))
+        return httpx.Response(
+            200,
+            json={
+                "bars": [
+                    {
+                        "t": "2026-12-23T00:00:00Z",
+                        "o": 130.0,
+                        "h": 136.0,
+                        "l": 129.0,
+                        "c": 135.0,
+                        "v": 500000,
+                    }
+                ]
+            },
+        )
+
+    async def _run():
+        cfg = _make_config(tmp_path)
+        cache = SQLiteTTLCache(cfg.cache_db)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            provider = AlpacaMarketProvider(config=cfg, cache=cache, client=client)
+            for tf in ("1W", "1M", "3M", "6M", "ALL"):
+                res = await provider.get_bars("NVDA", timeframe=tf, limit=100)
+                assert res["timeframe"] == tf
+                assert len(res["bars"]) == 1
+        cache.close()
+
+    asyncio.run(_run())
+    assert [tf for tf, _ in captured_tfs] == ["1Week", "1Day", "1Day", "1Day", "1Month"]
+
+
+def test_edgar_fast_filings_metadata_on_demand_items_and_fa_meta_filter(tmp_path, monkeypatch):
+    obj_calls = []
+
+    class FakeTenKObj:
+        risk_factors = "Item 1A Risk Factors: Fab capacity concentration."
+        management_discussion = "Item 7 MD&A: Data center revenue surged."
+
+    class FakeEntityFiling:
+        def __init__(self, form, acc, fdate, desc, primary_doc):
+            self.form = form
+            self.accession_number = acc
+            self.filing_date = fdate
+            self.primary_doc_description = desc
+            self.primary_document = primary_doc
+            self.base_dir = f"https://www.sec.gov/Archives/edgar/data/1045810/{acc.replace('-', '')}"
+
+        @property
+        def filing_url(self):
+            raise AssertionError("filing_url should not be accessed when primary_document + base_dir exist")
+
+        def obj(self):
+            obj_calls.append(self.accession_number)
+            return FakeTenKObj()
+
+    class FakeCompany:
+        def __init__(self, ticker):
+            self.cik = "0001045810"
+            self.name = "NVIDIA CORP"
+            self.not_found = False
+
+        def income_statement(self, periods=4, period="annual", as_dataframe=True):
+            return pd.DataFrame(
+                [
+                    {
+                        "label": "Total Revenue",
+                        "concept": "us-gaap_Revenues",
+                        "depth": 1,
+                        "is_abstract": False,
+                        "is_total": True,
+                        "section": "Income",
+                        "confidence": 1.0,
+                        "FY 2025": 130497000000,
+                        "FY 2026": 200000000000,
+                    }
+                ]
+            )
+
+        def balance_sheet(self, periods=4, period="annual", as_dataframe=True):
+            return pd.DataFrame()
+
+        def cash_flow_statement(self, periods=4, period="annual", as_dataframe=True):
+            return pd.DataFrame()
+
+        def get_filings(self, form=None, accession_number=None, trigger_full_load=True):
+            all_rows = [
+                FakeEntityFiling("10-K", "0001045810-26-000010", "2026-02-25", "10-K", "nvda-20260125.htm"),
+                FakeEntityFiling("8-K", "0001045810-26-000015", "2026-03-01", "8-K", "nvda-8k.htm"),
+            ]
+            if accession_number:
+                return [r for r in all_rows if r.accession_number == accession_number]
+            return all_rows
+
+    monkeypatch.setattr(edgar_mod, "Company", FakeCompany)
+    monkeypatch.setattr(edgar_mod, "set_identity", lambda ident: None)
+
+    async def _run():
+        cfg = _make_config(tmp_path)
+        cache = SQLiteTTLCache(cfg.cache_db)
+        provider = EdgarProvider(config=cfg, cache=cache, rate_limiter=AsyncTokenBucket(6000, 50))
+
+        # Verify internal XBRL metadata columns are stripped from FA columns
+        fin = await provider.get_financials("NVDA")
+        cols = fin["statements"]["income"]["columns"]
+        assert cols == ["FY 2025", "FY 2026"]
+
+        # Fast metadata listing skips .obj() and builds direct SEC URL from base_dir + primary_document
+        fast = await provider.get_filings("NVDA", limit=5, extract_items=False)
+        assert len(fast["filings"]) == 2
+        assert fast["filings"][0]["item_1a"] is None
+        assert fast["filings"][0]["item_7"] is None
+        assert fast["filings"][0]["url"].endswith("/nvda-20260125.htm")
+        assert obj_calls == []
+
+        # On-demand item extraction fetches single filing and caches in SQLite
+        items = await provider.get_filing_items("NVDA", "0001045810-26-000010")
+        assert "Fab capacity concentration" in items["item_1a"]
+        assert "Data center revenue surged" in items["item_7"]
+        items_cached = await provider.get_filing_items("NVDA", "0001045810-26-000010")
+        assert items_cached["item_1a"] == items["item_1a"]
+        cache.close()
+
+    asyncio.run(_run())
+    assert obj_calls == ["0001045810-26-000010"]
+
+
+def test_multi_source_news_provider_google_and_yahoo_rss(tmp_path):
+    google_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>NVIDIA expands AI cluster footprint - Reuters</title>
+        <link>https://news.google.com/articles/nvda-1</link>
+        <pubDate>Wed, 23 Dec 2026 19:00:00 GMT</pubDate>
+        <source url="https://reuters.com">Reuters</source>
+        <description>&lt;p&gt;New GPU deployments announced.&lt;/p&gt;</description>
+      </item>
+    </channel></rss>"""
+
+    yahoo_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>NVDA supply outlook strengthens for Q4</title>
+        <link>https://finance.yahoo.com/news/nvda-q4.html</link>
+        <pubDate>Wed, 23 Dec 2026 18:00:00 GMT</pubDate>
+        <description>Analysts cite strong Blackwell ramp.</description>
+      </item>
+    </channel></rss>"""
+
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        if "news.google.com" in str(request.url):
+            return httpx.Response(200, text=google_xml)
+        if "feeds.finance.yahoo.com" in str(request.url):
+            return httpx.Response(200, text=yahoo_xml)
+        return httpx.Response(404, text="")
+
+    async def _run():
+        cfg = _make_config(tmp_path)
+        cache = SQLiteTTLCache(cfg.cache_db)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            prov = MultiSourceNewsProvider(config=cfg, cache=cache, client=client)
+            res = await prov.get_rss_news("NVDA", limit=10)
+            assert res["symbol"] == "NVDA"
+            assert set(res["sources_used"]) == {"Google News", "Yahoo Finance"}
+            assert len(res["items"]) == 2
+            g_item = next(it for it in res["items"] if it["provider"] == "Google News")
+            assert g_item["headline"] == "NVIDIA expands AI cluster footprint"
+            assert g_item["source"] == "Google News (Reuters)"
+            assert g_item["published_at"] == "2026-12-23T19:00:00Z"
+
+            # Second call served strictly from SQLite cache
+            res2 = await prov.get_rss_news("NVDA", limit=10)
+            assert len(res2["items"]) == 2
+        cache.close()
+
+    asyncio.run(_run())
+    assert len(calls) == 2
 

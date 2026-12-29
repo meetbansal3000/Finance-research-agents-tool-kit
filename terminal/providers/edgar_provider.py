@@ -87,7 +87,27 @@ def _extract_statement_table(
         )
 
     # Identify period columns (skip metadata/label columns)
-    meta_cols = {"concept", "label", "standard_concept", "level", "abstract", "dimension", "unit", "point_in_time"}
+    meta_cols = {
+        "concept",
+        "label",
+        "standard_concept",
+        "level",
+        "depth",
+        "abstract",
+        "is_abstract",
+        "is_total",
+        "section",
+        "confidence",
+        "dimension",
+        "dimension_metadata",
+        "unit",
+        "point_in_time",
+        "balance",
+        "weight",
+        "preferred_sign",
+        "parent_concept",
+        "parent_abstract_concept",
+    }
     raw_cols = [str(c) for c in df.columns]
     period_cols = [c for c in raw_cols if c.lower() not in meta_cols]
 
@@ -111,7 +131,7 @@ def _extract_statement_table(
                 has_numeric = True
             values[col] = val
 
-        if not has_numeric and bool(series.get("abstract", False)):
+        if not has_numeric and bool(series.get("abstract", False) or series.get("is_abstract", False)):
             continue
 
         row_dict: Dict[str, Any] = {"label": label}
@@ -202,6 +222,31 @@ def _compute_margins_and_growth(income: FinancialStatement) -> Dict[str, Any]:
         yoy_growth[curr_col] = period_growth
 
     return {"margins": margins, "yoy_growth": yoy_growth}
+
+
+def _build_filing_url(filing: Any) -> str:
+    """Build direct SEC EDGAR URL from metadata without triggering SGML downloads."""
+    primary_doc = getattr(filing, "primary_document", None)
+    base_dir = getattr(filing, "base_dir", None)
+    if primary_doc and base_dir:
+        return f"{str(base_dir).rstrip('/')}/{str(primary_doc).lstrip('/')}"
+    for attr in ("homepage_url", "url", "filing_url"):
+        val = getattr(filing, attr, None)
+        if val:
+            return str(val)
+    return ""
+
+
+def _slice_filings(entity_filings: Any, limit: int) -> List[Any]:
+    """Slice an edgartools EntityFilings or sequence without materializing all history."""
+    if entity_filings is None:
+        return []
+    if hasattr(entity_filings, "head"):
+        try:
+            return list(entity_filings.head(limit))
+        except Exception:
+            pass
+    return list(entity_filings)[:limit]
 
 
 def _extract_filing_items(filing: Any) -> Dict[str, Optional[str]]:
@@ -427,11 +472,14 @@ class EdgarProvider(FundamentalsProvider):
                 "source": "edgartools",
             }
 
-        entity_filings = company.get_filings(form=forms)
+        try:
+            entity_filings = company.get_filings(form=forms, trigger_full_load=False)
+        except TypeError:
+            entity_filings = company.get_filings(form=forms)
         filings_out: List[Dict[str, Any]] = []
         extracted_forms: set[str] = set()
 
-        for filing in list(entity_filings)[:limit]:
+        for filing in _slice_filings(entity_filings, limit):
             form = str(getattr(filing, "form", "") or "")
             acc = str(getattr(filing, "accession_number", "") or getattr(filing, "accession_no", "") or "")
             fdate = str(getattr(filing, "filing_date", "") or "")
@@ -440,7 +488,7 @@ class EdgarProvider(FundamentalsProvider):
                 or getattr(filing, "description", "")
                 or form
             )
-            url = str(getattr(filing, "filing_url", "") or getattr(filing, "homepage_url", "") or getattr(filing, "url", "") or "")
+            url = _build_filing_url(filing)
 
             item_1a: Optional[str] = None
             item_7: Optional[str] = None
@@ -471,16 +519,139 @@ class EdgarProvider(FundamentalsProvider):
             "source": "edgartools",
         }
 
+    def _fetch_filing_items_sync(self, symbol: str, accession_no: str) -> Dict[str, Any]:
+        set_identity(self.config.sec_edgar_identity)
+        warnings: List[str] = []
+        company = Company(symbol)
+        if getattr(company, "not_found", False):
+            return {
+                "symbol": symbol,
+                "accession_no": accession_no,
+                "form": "",
+                "filing_date": "",
+                "url": "",
+                "item_1a": None,
+                "item_7": None,
+                "warnings": [f"Ticker '{symbol}' not found on SEC EDGAR"],
+                "source": "edgartools",
+            }
+
+        target = None
+        try:
+            matches = company.get_filings(accession_number=accession_no, trigger_full_load=False)
+            sliced = _slice_filings(matches, 5)
+            if sliced:
+                target = sliced[0]
+        except TypeError:
+            pass
+
+        if target is None:
+            try:
+                all_recent = company.get_filings(form=DEFAULT_FILING_FORMS, trigger_full_load=False)
+            except TypeError:
+                all_recent = company.get_filings(form=DEFAULT_FILING_FORMS)
+            for candidate in _slice_filings(all_recent, 40):
+                acc = str(
+                    getattr(candidate, "accession_number", "")
+                    or getattr(candidate, "accession_no", "")
+                    or ""
+                )
+                if acc == accession_no:
+                    target = candidate
+                    break
+
+        if target is None:
+            return {
+                "symbol": symbol,
+                "accession_no": accession_no,
+                "form": "",
+                "filing_date": "",
+                "url": "",
+                "item_1a": None,
+                "item_7": None,
+                "warnings": [f"Filing '{accession_no}' not found for {symbol}"],
+                "source": "edgartools",
+            }
+
+        items = _extract_filing_items(target)
+        return {
+            "symbol": symbol,
+            "accession_no": accession_no,
+            "form": str(getattr(target, "form", "") or ""),
+            "filing_date": str(getattr(target, "filing_date", "") or ""),
+            "url": _build_filing_url(target),
+            "item_1a": items["item_1a"],
+            "item_7": items["item_7"],
+            "warnings": warnings,
+            "source": "edgartools",
+        }
+
+    async def get_filing_items(self, symbol: str, accession_no: str) -> Dict[str, Any]:
+        """Extract Item 1A and Item 7 excerpts on demand for a single SEC filing."""
+        sym = (symbol or "").strip().upper()
+        acc = (accession_no or "").strip()
+        if not acc:
+            return {
+                "symbol": sym,
+                "accession_no": "",
+                "form": "",
+                "filing_date": "",
+                "url": "",
+                "item_1a": None,
+                "item_7": None,
+                "warnings": ["Accession number is required"],
+                "source": "edgartools",
+            }
+        if "/" in sym or sym.endswith("-USD"):
+            return {
+                "symbol": sym,
+                "accession_no": acc,
+                "form": "",
+                "filing_date": "",
+                "url": "",
+                "item_1a": None,
+                "item_7": None,
+                "warnings": [f"SEC EDGAR filings are not applicable to crypto/FX symbol {sym}"],
+                "source": "edgartools",
+            }
+
+        cache_key = f"edgar:filing_items:{sym}:{acc}"
+        cached = self.cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        await self.rate_limiter.acquire()
+        try:
+            result = await asyncio.to_thread(self._fetch_filing_items_sync, sym, acc)
+            self.cache.set(cache_key, result, ttl_seconds=self.config.edgar_filings_ttl)
+            return result
+        except Exception as exc:
+            logger.warning("EdgarProvider get_filing_items failed for %s (%s): %s", sym, acc, exc)
+            return {
+                "symbol": sym,
+                "accession_no": acc,
+                "form": "",
+                "filing_date": "",
+                "url": "",
+                "item_1a": None,
+                "item_7": None,
+                "warnings": [f"SEC EDGAR item extraction failed for {sym} {acc}: {exc}"],
+                "source": "edgartools",
+            }
+
     async def get_filings(
         self,
         symbol: str,
         forms: Optional[List[str]] = None,
         limit: int = 12,
         extract_items: bool = True,
+        include_items: Optional[bool] = None,
     ) -> Dict[str, Any]:
         sym = (symbol or "").strip().upper()
         target_forms = list(forms or DEFAULT_FILING_FORMS)
         limit = max(1, min(int(limit), 40))
+        if include_items is not None:
+            extract_items = bool(include_items)
 
         if "/" in sym or sym.endswith("-USD"):
             return {

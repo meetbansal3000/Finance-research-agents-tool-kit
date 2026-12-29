@@ -21,7 +21,47 @@
     PORTFOLIO: "DESK",
     POSITIONS: "DESK",
   };
-  const VALID_TIMEFRAMES = new Set(["1m", "5m", "15m", "1h", "1D"]);
+  const VALID_TIMEFRAMES = new Set(["1m", "5m", "15m", "1h", "1D", "1W", "1M", "3M", "6M", "ALL"]);
+  const INTRADAY_TIMEFRAMES = new Set(["1m", "5m", "15m", "1h"]);
+  const DAILY_BAR_TIMEFRAMES = new Set(["1D", "1M", "3M", "6M"]);
+  const TIMEFRAME_LIMITS = {
+    "1m": 300,
+    "5m": 300,
+    "15m": 300,
+    "1h": 300,
+    "1D": 300,
+    "1W": 260,
+    "1M": 31,
+    "3M": 92,
+    "6M": 185,
+    "ALL": 240,
+  };
+  const STATEMENT_META_COLS = new Set([
+    "label",
+    "metric",
+    "concept",
+    "name",
+    "unit",
+    "item",
+    "line_item",
+    "values",
+    "standard_concept",
+    "level",
+    "depth",
+    "abstract",
+    "is_abstract",
+    "is_total",
+    "section",
+    "confidence",
+    "dimension",
+    "dimension_metadata",
+    "point_in_time",
+    "balance",
+    "weight",
+    "preferred_sign",
+    "parent_concept",
+    "parent_abstract_concept",
+  ]);
 
   const state = {
     activeSymbol: "SPY",
@@ -31,7 +71,7 @@
     sma20Enabled: false,
     sma50Enabled: false,
     watchlist: [...CORE_WATCHLIST],
-    quotes: new Map(), // symbol -> { price, openPrice, prevPrice, changePct, lastTs }
+    quotes: new Map(), // symbol -> { price, openPrice, dailyPrevClose, prevPrice, changePct, lastTs }
     bars: [], // current chart OHLCVBar[]
     deskState: null,
     faStatementFilter: "all",
@@ -40,6 +80,11 @@
     filingsData: null,
     aiData: null,
     aiSelectedIndex: 0,
+    aiAutoAttempted: new Set(),
+    aiRunning: false,
+    newsRequestSeq: 0,
+    newsData: null,
+    newsSourceFilter: "ALL",
     ws: null,
     wsReconnectTimer: null,
     wsReconnectAttempt: 0,
@@ -239,14 +284,49 @@
   // =========================================================================
   // COMMAND BAR PARSER (<TICKER> <VIEW> | MACRO | DESK)
   // =========================================================================
-  function parseCommand(raw) {
-    const cleaned = String(raw || "")
-      .trim()
-      .toUpperCase()
-      .replace(/\s+/g, " ");
-    if (!cleaned) return null;
+  function normalizeTimeframeToken(rawTok) {
+    const trimmed = String(rawTok || "").trim();
+    if (!trimmed) return null;
+    if (VALID_TIMEFRAMES.has(trimmed)) return trimmed;
+    const lower = trimmed.toLowerCase();
+    const aliases = {
+      "1min": "1m",
+      "5m": "5m",
+      "5min": "5m",
+      "15m": "15m",
+      "15min": "15m",
+      "1h": "1h",
+      "1hour": "1h",
+      "1d": "1D",
+      "1day": "1D",
+      d: "1D",
+      "1w": "1W",
+      "1wk": "1W",
+      "1week": "1W",
+      w: "1W",
+      "1mo": "1M",
+      "1month": "1M",
+      "3m": "3M",
+      "3mo": "3M",
+      "3month": "3M",
+      "6m": "6M",
+      "6mo": "6M",
+      "6month": "6M",
+      all: "ALL",
+      max: "ALL",
+    };
+    return aliases[lower] || null;
+  }
 
-    const parts = cleaned.split(" ");
+  function parseCommand(raw) {
+    const rawParts = String(raw || "")
+      .trim()
+      .replace(/\s+/g, " ")
+      .split(" ")
+      .filter(Boolean);
+    if (!rawParts.length) return null;
+
+    const parts = rawParts.map((p) => p.toUpperCase());
     const first = parts[0];
     const resolvedFirst = VIEW_ALIASES[first] || first;
 
@@ -255,18 +335,29 @@
       if (VALID_VIEWS.has(resolvedFirst)) {
         return { symbol: state.activeSymbol, view: resolvedFirst };
       }
+      const tfOnly = normalizeTimeframeToken(rawParts[0]);
+      if (tfOnly) {
+        return { symbol: state.activeSymbol, view: "GP", timeframe: tfOnly };
+      }
       // Treat single token as a ticker -> GP (or keep current ticker-scoped view)
       const targetView =
         state.activeView === "MACRO" || state.activeView === "DESK" ? "GP" : state.activeView;
       return { symbol: first, view: targetView };
     }
 
+    // Check <TICKER> <TIMEFRAME>
+    const secondTf = normalizeTimeframeToken(rawParts[1]);
+    if (secondTf && parts.length === 2) {
+      return { symbol: first, view: "GP", timeframe: secondTf };
+    }
+
     // Two+ tokens: <TICKER> <VIEW> [optional timeframe]
     const second = VIEW_ALIASES[parts[1]] || parts[1];
     if (VALID_VIEWS.has(second)) {
       const result = { symbol: first, view: second };
-      if (parts[2] && VALID_TIMEFRAMES.has(parts[2])) {
-        result.timeframe = parts[2];
+      const thirdTf = normalizeTimeframeToken(rawParts[2]);
+      if (thirdTf) {
+        result.timeframe = thirdTf;
       }
       return result;
     }
@@ -303,7 +394,9 @@
     if (!state.watchlist.includes(norm)) {
       state.watchlist.unshift(norm);
       renderWatchlist();
+      syncAiTickerSelect();
       sendWsSubscribe();
+      seedSymbolQuote1D(norm);
     }
   }
 
@@ -321,6 +414,7 @@
       }
     }
     state.watchlist = merged;
+    syncAiTickerSelect();
   }
 
   function getHeldSymbolsSet() {
@@ -367,22 +461,28 @@
       .join("");
   }
 
-  function updateQuote(symbol, price, explicitOpen = null) {
+  function updateQuote(symbol, price, explicitPrevClose = null, isDailyRef = false) {
     const sym = String(symbol || "").trim().toUpperCase();
     const numPrice = Number(price);
     if (!sym || Number.isNaN(numPrice) || numPrice <= 0) return;
 
     const existing = state.quotes.get(sym) || {};
     const prevPrice = existing.price;
-    const openPrice =
-      explicitOpen !== null && Number(explicitOpen) > 0
-        ? Number(explicitOpen)
-        : existing.openPrice || numPrice;
+    const hasExplicit = explicitPrevClose !== null && Number(explicitPrevClose) > 0;
+    let dailyPrevClose = existing.dailyPrevClose || null;
+    if (isDailyRef && hasExplicit) {
+      dailyPrevClose = Number(explicitPrevClose);
+    }
+
+    const openPrice = isDailyRef && hasExplicit
+      ? Number(explicitPrevClose)
+      : dailyPrevClose || (hasExplicit ? Number(explicitPrevClose) : existing.openPrice || numPrice);
     const changePct = openPrice > 0 ? ((numPrice - openPrice) / openPrice) * 100 : 0;
 
     state.quotes.set(sym, {
       price: numPrice,
       openPrice,
+      dailyPrevClose,
       prevPrice,
       changePct,
       lastTs: Date.now(),
@@ -397,6 +497,7 @@
       if (chgEl) {
         chgEl.textContent = formatPct(changePct, true);
         chgEl.className = `watch-chg tabular-nums ${changePct > 0 ? "pos" : changePct < 0 ? "neg" : "muted"}`;
+        chgEl.title = "1-Day % change vs. previous session close";
       }
       if (prevPrice !== undefined && numPrice !== prevPrice) {
         const cls = numPrice > prevPrice ? "flash-up" : "flash-down";
@@ -410,6 +511,27 @@
     if (sym === state.activeSymbol) {
       updateActiveSecurityHeader();
     }
+  }
+
+  async function seedSymbolQuote1D(symbol) {
+    const sym = String(symbol || "").trim().toUpperCase();
+    if (!sym) return;
+    try {
+      const simParam = state.simMode ? "&sim=1" : "";
+      const data = await apiGet(`/api/bars/${encodeSymbolPath(sym)}?timeframe=1D&limit=2${simParam}`);
+      const bars = normalizeBars(data.bars || []);
+      if (!bars.length) return;
+      const lastBar = bars[bars.length - 1];
+      const prevClose = bars.length >= 2 ? bars[bars.length - 2].close : lastBar.open;
+      updateQuote(sym, lastBar.close, prevClose, true);
+    } catch (_err) {
+      // Ignore background quote seed errors cleanly
+    }
+  }
+
+  async function seedWatchlistQuotes() {
+    const symbols = Array.from(new Set([...state.watchlist, state.activeSymbol]));
+    await Promise.allSettled(symbols.map((sym) => seedSymbolQuote1D(sym)));
   }
 
   function updateActiveSecurityHeader() {
@@ -426,11 +548,13 @@
       if (q && q.changePct !== undefined) {
         const diff = q.openPrice ? q.price - q.openPrice : 0;
         const sign = diff > 0 ? "+" : "";
-        chgEl.textContent = `${sign}${formatPrice(diff, state.activeSymbol)} (${formatPct(q.changePct, true)})`;
+        chgEl.textContent = `${sign}${formatPrice(diff, state.activeSymbol)} (${formatPct(q.changePct, true)}) 1D`;
         chgEl.className = `active-change tabular-nums ${q.changePct > 0 ? "pos" : q.changePct < 0 ? "neg" : "muted"}`;
+        chgEl.title = "1-Day change vs. previous session close";
       } else {
         chgEl.textContent = "--";
         chgEl.className = "active-change tabular-nums muted";
+        chgEl.title = "";
       }
     }
   }
@@ -910,8 +1034,16 @@
     }
     const sym = state.activeSymbol;
     const tf = state.timeframe;
+    const limit = TIMEFRAME_LIMITS[tf] || 300;
     const simParam = state.simMode ? "&sim=1" : "";
-    const url = `/api/bars/${encodeSymbolPath(sym)}?timeframe=${encodeURIComponent(tf)}&limit=300${simParam}`;
+    const url = `/api/bars/${encodeSymbolPath(sym)}?timeframe=${encodeURIComponent(tf)}&limit=${limit}${simParam}`;
+
+    if (chart) {
+      chart.timeScale().applyOptions({
+        timeVisible: INTRADAY_TIMEFRAMES.has(tf),
+        secondsVisible: false,
+      });
+    }
 
     setStatus(`LOADING ${sym} ${tf}...`);
     try {
@@ -959,9 +1091,20 @@
 
         chart.timeScale().fitContent();
 
-        const firstBar = bars[0];
         const lastBar = bars[bars.length - 1];
-        updateQuote(sym, lastBar.close, firstBar.open);
+        if (DAILY_BAR_TIMEFRAMES.has(tf)) {
+          const prevClose = bars.length >= 2 ? bars[bars.length - 2].close : lastBar.open;
+          updateQuote(sym, lastBar.close, prevClose, true);
+        } else {
+          const existing = state.quotes.get(sym);
+          if (existing && existing.dailyPrevClose) {
+            updateQuote(sym, lastBar.close);
+          } else {
+            const fallbackPrev = bars.length >= 2 ? bars[bars.length - 2].close : lastBar.open;
+            updateQuote(sym, lastBar.close, fallbackPrev, false);
+            seedSymbolQuote1D(sym);
+          }
+        }
         updateOhlcReadout(lastBar);
       }
 
@@ -1027,12 +1170,11 @@
       `;
     }
 
-    const columns =
+    const rawColumns =
       Array.isArray(stmt.columns) && stmt.columns.length > 0
         ? stmt.columns
-        : Object.keys(stmt.rows[0]).filter(
-            (k) => !["label", "metric", "concept", "name", "unit", "item", "line_item", "values"].includes(k)
-          );
+        : Object.keys(stmt.rows[0]);
+    const columns = rawColumns.filter((k) => !STATEMENT_META_COLS.has(String(k || "").toLowerCase()));
 
     const headerCells = columns.map((c) => `<th class="num">${escapeHtml(c)}</th>`).join("");
     const bodyRows = stmt.rows
@@ -1125,6 +1267,17 @@
     const bal = extractStatement(data, ["balance_sheet", "balance"]);
     const cf = extractStatement(data, ["cash_flow", "cashflow", "cash_flow_statement"]);
 
+    const hasAnyRows = [inc, bal, cf].some((s) => s && Array.isArray(s.rows) && s.rows.length > 0);
+    if (!hasAnyRows) {
+      const sym = String(data.symbol || state.activeSymbol || "").toUpperCase();
+      const isCrypto = sym.includes("/") || sym.endsWith("-USD");
+      const emptyMsg = isCrypto
+        ? `SEC EDGAR financial statements apply to corporate equity filers only (not crypto/FX pair ${escapeHtml(sym)}). Try <strong>NVDA FA</strong>, <strong>AAPL FA</strong>, or <strong>MSFT FA</strong>.`
+        : `No SEC EDGAR XBRL financial statements found for <strong>${escapeHtml(sym)}</strong>. ETFs, trusts, and funds typically do not file corporate 10-K/10-Q XBRL statements. Try a corporate equity such as <strong>NVDA FA</strong>, <strong>AAPL FA</strong>, or <strong>MSFT FA</strong>.`;
+      content.innerHTML = `<div class="placeholder-box">${emptyMsg}</div>`;
+      return;
+    }
+
     const f = state.faStatementFilter;
     let tablesHtml = "";
     if (f === "all" || f === "income") tablesHtml += renderStatementTable("INCOME STATEMENT", inc);
@@ -1143,10 +1296,11 @@
     if (label) label.textContent = sym;
 
     const content = $("filings-content");
-    if (content) content.innerHTML = `<div class="placeholder-box">Fetching SEC EDGAR filings for ${escapeHtml(sym)}...</div>`;
+    if (content) content.innerHTML = `<div class="placeholder-box">Fetching SEC EDGAR filings metadata for ${escapeHtml(sym)}...</div>`;
 
     try {
       const data = await apiGet(`/api/filings/${encodeSymbolPath(sym)}`);
+      if (state.activeSymbol !== sym) return;
       state.filingsData = data;
       showWarnings("filings-warnings", data.warnings);
       renderFilings(data);
@@ -1157,10 +1311,56 @@
     }
   }
 
+  async function loadFilingItems(sym, filing, idx) {
+    if (!filing || !filing.accession_no || filing._itemsLoading || filing._itemsLoaded) return;
+    filing._itemsLoading = true;
+    const box = $(`filing-text-${idx}`);
+    if (box) {
+      box.textContent = `Extracting Item 1A & Item 7 from SEC EDGAR for ${filing.form} (${filing.accession_no})...`;
+    }
+    try {
+      const res = await apiGet(
+        `/api/filings/${encodeSymbolPath(sym)}/items?accession_no=${encodeURIComponent(filing.accession_no)}`
+      );
+      filing.item_1a = res.item_1a || null;
+      filing.item_7 = res.item_7 || null;
+      filing._itemsLoaded = true;
+      if (res.warnings && res.warnings.length) {
+        showWarnings("filings-warnings", res.warnings);
+      }
+    } catch (err) {
+      filing._itemsError = err.message;
+    } finally {
+      filing._itemsLoading = false;
+    }
+
+    const detail = $(`filing-detail-${idx}`);
+    if (detail) {
+      const btn1a = detail.querySelector('.filing-sec-btn[data-sec="1a"]');
+      const btn7 = detail.querySelector('.filing-sec-btn[data-sec="7"]');
+      if (btn1a) btn1a.textContent = `ITEM 1A: RISK FACTORS ${filing.item_1a ? "" : "(N/A)"}`;
+      if (btn7) btn7.textContent = `ITEM 7: MD&A ${filing.item_7 ? "" : "(N/A)"}`;
+      const activeBtn = detail.querySelector(".filing-sec-btn.active");
+      const activeSec = activeBtn ? activeBtn.getAttribute("data-sec") : "1a";
+      const curBox = $(`filing-text-${idx}`);
+      if (curBox) {
+        if (filing._itemsError) {
+          curBox.textContent = `Failed to extract filing items: ${filing._itemsError}`;
+        } else {
+          curBox.textContent =
+            activeSec === "1a"
+              ? filing.item_1a || "Item 1A (Risk Factors) not available for this filing."
+              : filing.item_7 || "Item 7 (MD&A) not available for this filing.";
+        }
+      }
+    }
+  }
+
   function renderFilings(data) {
     const content = $("filings-content");
     if (!content) return;
 
+    const sym = String((data && data.symbol) || state.activeSymbol || "").toUpperCase();
     const allFilings = Array.isArray(data) ? data : data.filings || [];
     const filtered =
       state.filingsFilter === "ALL"
@@ -1176,44 +1376,74 @@
       .map((f, idx) => {
         const has1a = Boolean(f.item_1a && String(f.item_1a).trim());
         const has7 = Boolean(f.item_7 && String(f.item_7).trim());
+        const baseForm = String(f.form || "").replace("/A", "").trim().toUpperCase();
+        const supportsItems = baseForm === "10-K" || baseForm === "10-Q";
         const extLink = f.url
           ? `<a class="action-btn-sm" href="${escapeHtml(f.url)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">SEC.GOV</a>`
           : "";
+        const itemChip =
+          has1a || has7
+            ? '<span class="amber-chip">ITEM 1A / 7 LOADED</span>'
+            : supportsItems
+            ? '<span class="status-chip">CLICK TO LOAD 1A / 7</span>'
+            : "";
+        const initialText = has1a
+          ? f.item_1a
+          : supportsItems
+          ? "Click 'LOAD ITEM 1A / 7' or expand to extract risk factors and MD&A on demand."
+          : "Item 1A / Item 7 narrative sections apply to 10-K / 10-Q reports. Open SEC.GOV for full filing.";
+
         return `
           <div class="filing-item" data-filing-idx="${idx}">
             <div class="filing-summary-row" data-toggle-filing="${idx}">
               <span class="form-badge">${escapeHtml(f.form || "FILING")}</span>
               <span class="mono">${escapeHtml(f.filing_date || "--")}</span>
               <span class="mono muted">${escapeHtml(f.accession_no || "--")}</span>
-              <span>${escapeHtml(f.description || "SEC Filing")} ${
-          has1a || has7 ? '<span class="amber-chip">ITEM 1A / 7</span>' : ""
-        }</span>
+              <span>${escapeHtml(f.description || "SEC Filing")} ${itemChip}</span>
               <div class="toolbar-group">${extLink}</div>
             </div>
             <div class="filing-detail hidden" id="filing-detail-${idx}">
               <div class="filing-section-tabs">
                 <button class="action-btn-sm filing-sec-btn active" data-fidx="${idx}" data-sec="1a" type="button">
-                  ITEM 1A: RISK FACTORS ${has1a ? "" : "(N/A)"}
+                  ITEM 1A: RISK FACTORS ${has1a ? "" : supportsItems ? "(ON-DEMAND)" : "(N/A)"}
                 </button>
                 <button class="action-btn-sm filing-sec-btn" data-fidx="${idx}" data-sec="7" type="button">
-                  ITEM 7: MD&amp;A ${has7 ? "" : "(N/A)"}
+                  ITEM 7: MD&amp;A ${has7 ? "" : supportsItems ? "(ON-DEMAND)" : "(N/A)"}
                 </button>
+                ${
+                  supportsItems && !has1a && !has7
+                    ? `<button class="action-btn-sm filing-load-btn" data-fidx="${idx}" type="button">LOAD ITEM 1A / 7</button>`
+                    : ""
+                }
               </div>
-              <div class="filing-text-box" id="filing-text-${idx}">${escapeHtml(
-          has1a ? f.item_1a : "Item 1A (Risk Factors) not extracted for this filing."
-        )}</div>
+              <div class="filing-text-box" id="filing-text-${idx}">${escapeHtml(initialText)}</div>
             </div>
           </div>
         `;
       })
       .join("");
 
-    // Bind expand & Item 1A / Item 7 tab switches
+    // Bind expand & on-demand Item 1A / Item 7 extraction
     content.querySelectorAll("[data-toggle-filing]").forEach((row) => {
       row.addEventListener("click", () => {
-        const idx = row.getAttribute("data-toggle-filing");
+        const idx = Number(row.getAttribute("data-toggle-filing"));
         const detail = $(`filing-detail-${idx}`);
-        if (detail) detail.classList.toggle("hidden");
+        if (!detail) return;
+        const willOpen = detail.classList.contains("hidden");
+        detail.classList.toggle("hidden");
+        const filing = filtered[idx];
+        const baseForm = String((filing && filing.form) || "").replace("/A", "").trim().toUpperCase();
+        if (willOpen && filing && (baseForm === "10-K" || baseForm === "10-Q") && !filing.item_1a && !filing.item_7) {
+          loadFilingItems(sym, filing, idx);
+        }
+      });
+    });
+
+    content.querySelectorAll(".filing-load-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.getAttribute("data-fidx"));
+        const filing = filtered[idx];
+        if (filing) loadFilingItems(sym, filing, idx);
       });
     });
 
@@ -1229,6 +1459,11 @@
         }
         btn.classList.add("active");
         if (box && filing) {
+          const baseForm = String(filing.form || "").replace("/A", "").trim().toUpperCase();
+          if ((baseForm === "10-K" || baseForm === "10-Q") && !filing.item_1a && !filing.item_7 && !filing._itemsLoaded) {
+            loadFilingItems(sym, filing, idx);
+            return;
+          }
           box.textContent =
             sec === "1a"
               ? filing.item_1a || "Item 1A (Risk Factors) not extracted for this filing."
@@ -1243,22 +1478,40 @@
   // =========================================================================
   async function loadNews() {
     const sym = state.activeSymbol;
+    const reqSeq = ++state.newsRequestSeq;
+    state.newsSourceFilter = "ALL";
+
     const label = $("news-symbol-label");
     if (label) label.textContent = sym;
 
     const content = $("news-content");
-    if (content) content.innerHTML = `<div class="placeholder-box">Fetching headlines &amp; Finnhub analytics for ${escapeHtml(sym)}...</div>`;
+    if (content) content.innerHTML = `<div class="placeholder-box">Fetching company-specific headlines for ${escapeHtml(sym)}...</div>`;
 
     try {
       const data = await apiGet(`/api/news/${encodeSymbolPath(sym)}`);
+      // Guard against stale async responses if user clicked another ticker quickly
+      if (reqSeq !== state.newsRequestSeq || state.activeSymbol !== sym) return;
+
+      state.newsData = data;
       const warnings = [...(data.warnings || [])];
       const finnhub = data.finnhub || {};
+      const providers = data.providers || {};
       const finnhubEnabled =
         data.finnhub_enabled !== undefined
           ? Boolean(data.finnhub_enabled)
           : finnhub.enabled !== undefined
           ? Boolean(finnhub.enabled)
           : !warnings.some((w) => String(w).toLowerCase().includes("finnhub"));
+      const alpacaEnabled =
+        data.alpaca_enabled !== undefined
+          ? Boolean(data.alpaca_enabled)
+          : Boolean(providers.alpaca);
+
+      const alpacaBadge = $("alpaca-news-badge");
+      if (alpacaBadge) {
+        alpacaBadge.textContent = alpacaEnabled ? "ALPACA NEWS: ACTIVE" : "ALPACA NEWS: STANDBY";
+        alpacaBadge.className = `status-chip ${alpacaEnabled ? "ok" : "warn"}`;
+      }
 
       const badge = $("finnhub-status-badge");
       if (badge) {
@@ -1272,8 +1525,9 @@
 
       showWarnings("news-warnings", warnings);
       renderNews(data, finnhubEnabled);
-      setStatus(`${sym} NEWS LOADED`);
+      setStatus(`${sym} NEWS LOADED (${(data.sources_used || []).join(", ") || "READY"})`);
     } catch (err) {
+      if (reqSeq !== state.newsRequestSeq || state.activeSymbol !== sym) return;
       showWarnings("news-warnings", [`Failed to load news: ${err.message}`]);
       if (content) content.innerHTML = `<div class="placeholder-box">Unable to fetch news for ${escapeHtml(sym)}.</div>`;
     }
@@ -1283,15 +1537,43 @@
     const content = $("news-content");
     if (!content) return;
 
-    const headlines =
+    const sym = String((data && data.symbol) || state.activeSymbol || "").toUpperCase();
+    const allHeadlines =
       data.news ||
       data.headlines ||
       data.articles ||
       [...(data.alpaca_news || []), ...(data.finnhub_news || [])];
+
+    const availableProviders = Array.from(
+      new Set(
+        allHeadlines
+          .map((it) => String((it && (it.provider || it.source)) || "").trim())
+          .filter(Boolean)
+      )
+    );
+    const headlines =
+      state.newsSourceFilter === "ALL"
+        ? allHeadlines
+        : allHeadlines.filter(
+            (it) => String((it && (it.provider || it.source)) || "").trim() === state.newsSourceFilter
+          );
+
     const finnhub = data.finnhub || {};
     const recommendations = data.recommendations || finnhub.recommendations || [];
     const earnings = data.earnings_surprises || data.eps_surprises || finnhub.earnings_surprises || finnhub.earnings || [];
     const insiders = data.insider_transactions || finnhub.insider_transactions || finnhub.insiders || [];
+
+    const filterBtnsHtml = [
+      `<button class="action-btn-sm news-src-filter ${state.newsSourceFilter === "ALL" ? "active" : ""}" data-news-src="ALL" type="button">ALL (${allHeadlines.length})</button>`,
+      ...availableProviders.map((prov) => {
+        const cnt = allHeadlines.filter(
+          (it) => String((it && (it.provider || it.source)) || "").trim() === prov
+        ).length;
+        return `<button class="action-btn-sm news-src-filter ${
+          state.newsSourceFilter === prov ? "active" : ""
+        }" data-news-src="${escapeHtml(prov)}" type="button">${escapeHtml(prov.toUpperCase())} (${cnt})</button>`;
+      }),
+    ].join("");
 
     const newsHtml = headlines.length
       ? headlines
@@ -1300,6 +1582,8 @@
               .slice(0, 6)
               .map((t) => `<span class="ticker-tag">${escapeHtml(t)}</span>`)
               .join("");
+            const providerLabel = item.provider || item.source || "NEWS";
+            const pubLabel = item.source && item.source !== providerLabel ? item.source : "";
             const titleEl = item.url
               ? `<a class="news-headline" href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(
                   item.headline || item.title || "Untitled"
@@ -1308,7 +1592,8 @@
             return `
               <div class="news-item">
                 <div class="news-meta">
-                  <span class="news-source">${escapeHtml(item.source || "NEWS")}</span>
+                  <span class="provider-badge">${escapeHtml(providerLabel)}</span>
+                  ${pubLabel ? `<span class="news-source">${escapeHtml(pubLabel)}</span>` : ""}
                   <span>${escapeHtml(item.published_at || item.datetime || "")}</span>
                   ${tags}
                 </div>
@@ -1318,7 +1603,7 @@
             `;
           })
           .join("")
-      : `<div class="card-body muted">No live headlines returned for ${escapeHtml(state.activeSymbol)}.</div>`;
+      : `<div class="card-body muted">No live headlines returned for ${escapeHtml(sym)}.</div>`;
 
     // Analyst recommendations
     let recHtml = `<div class="card-body muted">${
@@ -1426,9 +1711,18 @@
       `;
     }
 
+    const sourcesSummary = (data.sources_used && data.sources_used.length
+      ? data.sources_used
+      : availableProviders
+    ).join(" · ") || "NO ACTIVE FEED";
+
     content.innerHTML = `
       <div class="card">
-        <div class="card-header"><span>LIVE TICKER HEADLINES</span><span>${headlines.length} ITEMS</span></div>
+        <div class="card-header">
+          <span>${escapeHtml(sym)} HEADLINES // ${escapeHtml(sourcesSummary)}</span>
+          <span>${headlines.length} ITEMS</span>
+        </div>
+        <div class="overlays-strip">${filterBtnsHtml}</div>
         <div>${newsHtml}</div>
       </div>
       <div>
@@ -1446,58 +1740,137 @@
         </div>
       </div>
     `;
+
+    content.querySelectorAll(".news-src-filter").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.newsSourceFilter = btn.getAttribute("data-news-src") || "ALL";
+        renderNews(data, finnhubEnabled);
+      });
+    });
   }
 
   // =========================================================================
   // PANEL 5: AI (COLD-PATH RESEARCH SIGNAL TEAR SHEET)
   // =========================================================================
+  function syncAiTickerSelect() {
+    const sel = $("ai-ticker-select");
+    if (!sel) return;
+    const tickers = Array.from(new Set([state.activeSymbol, ...state.watchlist])).filter(Boolean);
+    sel.innerHTML = tickers
+      .map(
+        (t) =>
+          `<option value="${escapeHtml(t)}"${t === state.activeSymbol ? " selected" : ""}>${escapeHtml(t)}</option>`
+      )
+      .join("");
+  }
+
+  function setAiLoading(isLoading, message = "") {
+    state.aiRunning = isLoading;
+    const banner = $("ai-loading-banner");
+    const liveBtn = $("ai-run-live-btn");
+    const offBtn = $("ai-run-offline-btn");
+    if (liveBtn) liveBtn.disabled = isLoading;
+    if (offBtn) offBtn.disabled = isLoading;
+    if (banner) {
+      if (isLoading && message) {
+        banner.textContent = message;
+        banner.classList.remove("hidden");
+      } else {
+        banner.classList.add("hidden");
+        banner.textContent = "";
+      }
+    }
+  }
+
   async function loadAI() {
     const sym = state.activeSymbol;
     const label = $("ai-symbol-label");
     if (label) label.textContent = sym;
+    syncAiTickerSelect();
 
     const content = $("ai-content");
     if (content) content.innerHTML = `<div class="placeholder-box">Loading PIT ResearchSignal history for ${escapeHtml(sym)}...</div>`;
 
     try {
       const data = await apiGet(`/api/research/${encodeSymbolPath(sym)}`);
+      if (state.activeSymbol !== sym) return;
       state.aiData = data;
       state.aiSelectedIndex = 0;
       showWarnings("ai-warnings", data.warnings);
+
+      const history = Array.isArray(data.history) ? data.history : [];
+      if (!history.length && !data.latest && !state.aiAutoAttempted.has(sym)) {
+        state.aiAutoAttempted.add(sym);
+        await runColdPathBrief({ offline: true, auto: true });
+        return;
+      }
+
       renderAI();
       setStatus(`${sym} AI PIT LOADED`);
     } catch (err) {
       showWarnings("ai-warnings", [`Failed to load AI research: ${err.message}`]);
-      if (content) content.innerHTML = `<div class="placeholder-box">Unable to fetch AI research signals for ${escapeHtml(sym)}.</div>`;
+      if (content) {
+        content.innerHTML = `
+          <div class="placeholder-box">
+            Unable to fetch AI research signals for <strong>${escapeHtml(sym)}</strong>.
+            <div class="ai-action-row">
+              <button class="primary-amber-btn ai-inline-live" type="button">Run AI Research (Live)</button>
+              <button class="action-btn-sm ai-inline-offline" type="button">Run Instant Quant Brief (Offline)</button>
+            </div>
+          </div>`;
+        bindAiInlineButtons();
+      }
     }
   }
 
-  async function runColdPathBrief() {
+  async function runColdPathBrief(opts = {}) {
+    const offline = Boolean(opts && opts.offline);
+    const auto = Boolean(opts && opts.auto);
     const sym = state.activeSymbol;
-    const btn = $("ai-run-btn");
-    const offlineEl = $("ai-offline-toggle");
-    const offline = Boolean(offlineEl && offlineEl.checked);
+    const liveBtn = $("ai-run-live-btn");
+    const offBtn = $("ai-run-offline-btn");
 
-    if (btn) {
-      btn.disabled = true;
-      btn.textContent = "Running Cold-Path Brief...";
-    }
-    setStatus(`RUNNING COLD-PATH AI BRIEF FOR ${sym}...`);
+    if (liveBtn && !offline) liveBtn.textContent = "Running Live AI...";
+    if (offBtn && offline) offBtn.textContent = auto ? "Synthesizing Brief..." : "Synthesizing...";
+    setAiLoading(
+      true,
+      offline
+        ? `Synthesizing deterministic Instant Quant Brief from cached SEC & news data for ${sym}...`
+        : `Running Cold-Path Live AI Research (DeepResearcher / NVIDIA NIM) for ${sym}...`
+    );
+    setStatus(`RUNNING ${offline ? "OFFLINE QUANT" : "LIVE AI"} BRIEF FOR ${sym}...`);
 
     try {
       const url = `/api/research/${encodeSymbolPath(sym)}/run${offline ? "?offline=true" : ""}`;
       await apiPost(url, { offline });
-      await loadAI();
-      setStatus(`COLD-PATH BRIEF COMMITTED FOR ${sym}`);
+      const data = await apiGet(`/api/research/${encodeSymbolPath(sym)}`);
+      if (state.activeSymbol === sym) {
+        state.aiData = data;
+        state.aiSelectedIndex = 0;
+        showWarnings("ai-warnings", data.warnings);
+        renderAI();
+      }
+      setStatus(`${offline ? "QUANT" : "AI"} BRIEF COMMITTED FOR ${sym}`);
     } catch (err) {
       showWarnings("ai-warnings", [`Cold-Path brief execution failed: ${err.message}`]);
+      renderAI();
       setStatus(`ERR: AI BRIEF ${sym}`);
     } finally {
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = "Run Cold-Path Brief";
-      }
+      setAiLoading(false);
+      if (liveBtn) liveBtn.textContent = "Run AI Research (Live)";
+      if (offBtn) offBtn.textContent = "Run Instant Quant Brief (Offline)";
     }
+  }
+
+  function bindAiInlineButtons() {
+    const content = $("ai-content");
+    if (!content) return;
+    content.querySelectorAll(".ai-inline-live").forEach((b) => {
+      b.addEventListener("click", () => runColdPathBrief({ offline: false }));
+    });
+    content.querySelectorAll(".ai-inline-offline").forEach((b) => {
+      b.addEventListener("click", () => runColdPathBrief({ offline: true }));
+    });
   }
 
   function renderAI() {
@@ -1513,9 +1886,14 @@
       content.innerHTML = `
         <div class="placeholder-box">
           No PIT ResearchSignal logged yet for <strong>${escapeHtml(state.activeSymbol)}</strong>.<br /><br />
-          Click <strong>Run Cold-Path Brief</strong> above to synthesize and append an immutable PIT signal.
+          Run a live LLM synthesis (DeepResearcher / NVIDIA NIM) or an instant deterministic Quant Brief from cached SEC &amp; news data:
+          <div class="ai-action-row">
+            <button class="primary-amber-btn ai-inline-live" type="button">Run AI Research (Live)</button>
+            <button class="action-btn-sm ai-inline-offline" type="button">Run Instant Quant Brief (Offline)</button>
+          </div>
         </div>
       `;
+      bindAiInlineButtons();
       return;
     }
 
@@ -2013,6 +2391,7 @@
     if (state.activeView === "GP") {
       await loadGP();
     }
+    seedWatchlistQuotes();
     refreshHealth();
   }
 
@@ -2199,8 +2578,21 @@
     if (newsRefresh) newsRefresh.addEventListener("click", loadNews);
     const aiRefresh = $("ai-refresh-btn");
     if (aiRefresh) aiRefresh.addEventListener("click", loadAI);
-    const aiRunBtn = $("ai-run-btn");
-    if (aiRunBtn) aiRunBtn.addEventListener("click", runColdPathBrief);
+    const aiRunLiveBtn = $("ai-run-live-btn");
+    if (aiRunLiveBtn) aiRunLiveBtn.addEventListener("click", () => runColdPathBrief({ offline: false }));
+    const aiRunOfflineBtn = $("ai-run-offline-btn");
+    if (aiRunOfflineBtn) aiRunOfflineBtn.addEventListener("click", () => runColdPathBrief({ offline: true }));
+    const aiTickerSelect = $("ai-ticker-select");
+    if (aiTickerSelect) {
+      aiTickerSelect.addEventListener("change", () => {
+        const chosen = String(aiTickerSelect.value || "").trim().toUpperCase();
+        if (!chosen || chosen === state.activeSymbol) return;
+        state.activeSymbol = chosen;
+        renderWatchlist();
+        updateActiveSecurityHeader();
+        loadAI();
+      });
+    }
     const macroRefresh = $("macro-refresh-btn");
     if (macroRefresh) macroRefresh.addEventListener("click", loadMacro);
     const deskRefresh = $("desk-refresh-btn");
@@ -2244,8 +2636,10 @@
 
     await refreshHealth();
     await loadDeskState(false);
+    syncAiTickerSelect();
     connectWebSocket();
     await loadGP();
+    seedWatchlistQuotes();
 
     // Periodic background refresh for health & read-only desk mirror
     state.healthTimer = setInterval(refreshHealth, 15000);

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import logging
 import random
 import threading
@@ -14,7 +15,11 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from terminal.cache import SQLiteTTLCache
 from terminal.config import TerminalConfig, get_config
-from terminal.providers.alpaca_feed import AlpacaMarketProvider, AlpacaStreamClient
+from terminal.providers.alpaca_feed import (
+    AlpacaMarketProvider,
+    AlpacaStreamClient,
+    normalize_timeframe,
+)
 from terminal.providers.base import OHLCVBar, TickEvent
 
 logger = logging.getLogger(__name__)
@@ -25,9 +30,25 @@ TIMEFRAME_SECONDS: Dict[str, int] = {
     "15m": 900,
     "1h": 3600,
     "1D": 86400,
+    "1W": 604800,
+    "1M": 86400,
+    "3M": 86400,
+    "6M": 86400,
+    "ALL": 2592000,
 }
 
-DEFAULT_TIMEFRAMES: Tuple[str, ...] = ("1m", "5m", "15m", "1h", "1D")
+DEFAULT_TIMEFRAMES: Tuple[str, ...] = (
+    "1m",
+    "5m",
+    "15m",
+    "1h",
+    "1D",
+    "1W",
+    "1M",
+    "3M",
+    "6M",
+    "ALL",
+)
 
 _SIM_SEED_PRICES: Dict[str, float] = {
     "SPY": 585.0,
@@ -104,9 +125,33 @@ class LiveBarAggregator:
                 tf_sec = TIMEFRAME_SECONDS.get(tf)
                 if tf_sec is None:
                     continue
-                bucket = int(ts // tf_sec) * tf_sec
                 key = (sym, tf)
                 current = self._forming.get(key)
+                if tf == "1W":
+                    if current is not None and 0 <= (ts - int(current.time)) < 604800:
+                        bucket = int(current.time)
+                    else:
+                        d_utc = dt.datetime.fromtimestamp(ts, tz=dt.timezone.utc)
+                        monday = (d_utc - dt.timedelta(days=d_utc.weekday())).replace(
+                            hour=0, minute=0, second=0, microsecond=0
+                        )
+                        bucket = int(monday.timestamp())
+                elif tf == "ALL":
+                    d_utc = dt.datetime.fromtimestamp(ts, tz=dt.timezone.utc)
+                    if current is not None:
+                        cur_utc = dt.datetime.fromtimestamp(int(current.time), tz=dt.timezone.utc)
+                        if (cur_utc.year, cur_utc.month) == (d_utc.year, d_utc.month):
+                            bucket = int(current.time)
+                        else:
+                            bucket = int(
+                                d_utc.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
+                            )
+                    else:
+                        bucket = int(
+                            d_utc.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
+                        )
+                else:
+                    bucket = int(ts // tf_sec) * tf_sec
 
                 if current is not None and bucket < int(current.time):
                     # Ignore out-of-order stale ticks relative to the active candle.
@@ -358,7 +403,10 @@ class MarketHub:
     ) -> List[str]:
         """Subscribe a client to one or more symbols and an active bar timeframe."""
         normalized = [normalize_symbol(s) for s in symbols if s and s.strip()]
-        tf = timeframe if timeframe in TIMEFRAME_SECONDS else "1m"
+        try:
+            tf = normalize_timeframe(timeframe)
+        except ValueError:
+            tf = "1m"
 
         async with self._clients_lock:
             sub = self._resolve_client_locked(client_or_ws)
@@ -501,20 +549,52 @@ class MarketHub:
     ) -> List[OHLCVBar]:
         """Generate deterministic synthetic historical OHLCV bars for offline SIM mode."""
         sym = normalize_symbol(symbol)
-        tf = timeframe if timeframe in TIMEFRAME_SECONDS else "1D"
+        try:
+            tf = normalize_timeframe(timeframe)
+        except ValueError:
+            tf = "1D"
         tf_sec = TIMEFRAME_SECONDS[tf]
-        count = max(1, min(int(limit), 1000))
+        crypto = is_crypto_symbol(sym)
+        raw_limit = max(1, min(int(limit), 2000))
+        if tf == "1M" and raw_limit > 31:
+            count = 30 if crypto else 22
+        elif tf == "3M" and raw_limit > 95:
+            count = 90 if crypto else 65
+        elif tf == "6M" and raw_limit > 186:
+            count = 180 if crypto else 130
+        elif tf == "ALL" and raw_limit > 240:
+            count = 240
+        else:
+            count = min(raw_limit, 1000)
 
         seed = zlib.crc32(f"{sym}:{tf}".encode("utf-8"))
         rng = random.Random(seed)
-        crypto = is_crypto_symbol(sym)
         anchor = _default_price_for_symbol(sym)
-        now_bucket = int(time.time() // tf_sec) * tf_sec
+        if tf == "1W":
+            d_utc = dt.datetime.now(dt.timezone.utc)
+            now_monday = (d_utc - dt.timedelta(days=d_utc.weekday())).replace(
+                hour=0, minute=0, second=0, microsecond=0
+            )
+            now_bucket = int(now_monday.timestamp())
+        elif tf == "ALL":
+            d_utc = dt.datetime.now(dt.timezone.utc).replace(
+                day=1, hour=0, minute=0, second=0, microsecond=0
+            )
+            now_bucket = int(d_utc.timestamp())
+        else:
+            now_bucket = int(time.time() // tf_sec) * tf_sec
         start_bucket = now_bucket - (count - 1) * tf_sec
 
         # Walk backward/forward around anchor so ending price sits near realistic anchor.
         price = anchor * 0.94
-        vol_scale = 0.012 if tf == "1D" else 0.004
+        if tf == "ALL":
+            vol_scale = 0.045
+        elif tf == "1W":
+            vol_scale = 0.025
+        elif tf in {"1D", "1M", "3M", "6M"}:
+            vol_scale = 0.012
+        else:
+            vol_scale = 0.004
         if crypto:
             vol_scale *= 1.5
 
@@ -555,7 +635,10 @@ class MarketHub:
     ) -> Dict[str, Any]:
         """Fetch historical bars (live Alpaca or synthetic SIM) and stitch with forming bar."""
         sym = normalize_symbol(symbol)
-        tf = timeframe if timeframe in TIMEFRAME_SECONDS else "1D"
+        try:
+            tf = normalize_timeframe(timeframe)
+        except ValueError:
+            tf = "1D"
         warnings: List[str] = []
         bars: List[OHLCVBar] = []
         source = "alpaca"
