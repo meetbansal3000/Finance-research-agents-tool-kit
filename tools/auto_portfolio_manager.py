@@ -85,6 +85,281 @@ def _estimate_tca_roundtrip_pct(
     bps = float(entry_tca.get("friction_basis_points") or 6.0)
     return round(max(0.0004, min(0.05, (bps * 2.0) / 10_000.0)), 6)
 
+
+def check_orb_liquidity_floor(
+    *,
+    symbol: str,
+    entry_price: float,
+    avg_volume: Optional[float],
+    volume_data_available: bool = True,
+    min_adv_usd: float = 25_000_000.0,
+) -> Dict[str, Any]:
+    """Verify minimum average daily dollar volume (`ADV_usd >= min_adv_usd`) for ORB entries when data exists."""
+    sym = str(symbol or "").strip().upper()
+    floor_usd = max(0.0, float(min_adv_usd or 0.0))
+    if not volume_data_available or avg_volume is None or float(entry_price or 0.0) <= 0.0:
+        return {
+            "allowed": True,
+            "rule": "OK",
+            "symbol": sym,
+            "adv_shares": None,
+            "adv_usd": None,
+            "min_adv_usd": floor_usd,
+            "metric": None,
+            "limit": floor_usd,
+            "rejection_reason": None,
+        }
+    adv_shares = max(0.0, float(avg_volume))
+    adv_usd = max(0.0, float(entry_price)) * adv_shares
+    if adv_usd < floor_usd:
+        return {
+            "allowed": False,
+            "rule": "ORB_LIQUIDITY_FLOOR",
+            "symbol": sym,
+            "adv_shares": round(adv_shares, 2),
+            "adv_usd": round(adv_usd, 2),
+            "min_adv_usd": floor_usd,
+            "metric": round(adv_usd, 2),
+            "limit": floor_usd,
+            "rejection_reason": (
+                f"ORB_LIQUIDITY_FLOOR: {sym} ADV ${adv_usd:,.0f} < ${floor_usd:,.0f} minimum."
+            ),
+        }
+    return {
+        "allowed": True,
+        "rule": "OK",
+        "symbol": sym,
+        "adv_shares": round(adv_shares, 2),
+        "adv_usd": round(adv_usd, 2),
+        "min_adv_usd": floor_usd,
+        "metric": round(adv_usd, 2),
+        "limit": floor_usd,
+        "rejection_reason": None,
+    }
+
+
+def evaluate_orb_tca_liquidity_gate(
+    *,
+    symbol: str,
+    side: str,
+    quantity: float,
+    entry_price: float,
+    stop_loss_price: float,
+    take_profit_price: float,
+    avg_volume: Optional[float] = None,
+    volume_data_available: bool = True,
+    daily_volatility_pct: float = 1.80,
+    recent_1m_volume: Optional[float] = None,
+    live_bid: Optional[float] = None,
+    live_ask: Optional[float] = None,
+    intraday_change_pct: Optional[float] = None,
+    is_htb: bool = False,
+    desk_config: Optional[DeskV2Config] = None,
+    max_roundtrip_tca_bps: Optional[float] = None,
+    max_friction_reward_pct: Optional[float] = None,
+    min_adv_usd: Optional[float] = None,
+    min_net_rr: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    Pre-trade TCA v2 friction, liquidity, and net R:R gate for `day-trader-skill ORB` entries.
+
+    Blocks candidates when:
+    1. ADV_usd < min_adv_usd (`ORB_LIQUIDITY_FLOOR`, when volume/price data is available)
+    2. Estimated round-trip TCAModelV2 friction > max_roundtrip_tca_bps (`ORB_TCA_FRICTION_CAP`)
+    3. Estimated round-trip friction > max_friction_reward_pct of expected reward (`ORB_TCA_FRICTION_CAP`)
+    4. Net reward-to-risk ratio after round-trip friction < min_net_rr (`ORB_TCA_FRICTION_CAP`)
+    """
+    cfg_v2 = desk_config or load_desk_v2_config()
+    sym = str(symbol or "").strip().upper()
+    clean_side = "SELL" if str(side or "BUY").strip().upper() in ("SELL", "SHORT") else "BUY"
+    px = float(entry_price or 0.0)
+    sl_px = float(stop_loss_price or 0.0)
+    tp_px = float(take_profit_price or 0.0)
+    qty = float(quantity or 0.0)
+
+    eff_max_rt_bps = float(
+        max_roundtrip_tca_bps
+        if max_roundtrip_tca_bps is not None
+        else getattr(cfg_v2, "orb_max_roundtrip_tca_bps", 25.0)
+    )
+    eff_max_reward_share = float(
+        max_friction_reward_pct
+        if max_friction_reward_pct is not None
+        else getattr(cfg_v2, "orb_max_friction_reward_pct", 0.25)
+    )
+    eff_min_adv_usd = float(
+        min_adv_usd
+        if min_adv_usd is not None
+        else getattr(cfg_v2, "orb_min_adv_usd", 25_000_000.0)
+    )
+    eff_min_net_rr = float(
+        min_net_rr
+        if min_net_rr is not None
+        else getattr(cfg_v2, "orb_min_net_rr", 1.8)
+    )
+
+    liq_chk = check_orb_liquidity_floor(
+        symbol=sym,
+        entry_price=px,
+        avg_volume=avg_volume,
+        volume_data_available=volume_data_available,
+        min_adv_usd=eff_min_adv_usd,
+    )
+
+    if qty <= 0.0 or px <= 0.0:
+        return {
+            "allowed": False,
+            "rule": "ORB_TCA_FRICTION_CAP",
+            "rejection_reason": f"ORB_TCA_FRICTION_CAP: {sym} invalid order quantity ({qty}) or entry price ({px}).",
+            "metric": None,
+            "limit": None,
+            "symbol": sym,
+            "side": clean_side,
+            "quantity": qty,
+            "entry_price": px,
+            "adv_usd": liq_chk.get("adv_usd"),
+            "min_adv_usd": eff_min_adv_usd,
+        }
+
+    eff_adv = float(avg_volume) if (avg_volume is not None and float(avg_volume) > 0.0) else 500_000.0
+    eff_vol_pct = max(0.2, float(daily_volatility_pct or 1.80))
+    exit_side = "SELL" if clean_side == "BUY" else "BUY"
+
+    entry_tca = TCAModelV2.calculate_execution_costs(
+        asset_class="Equities",
+        side=clean_side,
+        quantity=qty,
+        price=px,
+        daily_volatility_pct=eff_vol_pct,
+        average_daily_volume=eff_adv,
+        recent_1m_volume=recent_1m_volume,
+        live_bid=live_bid,
+        live_ask=live_ask,
+        intraday_change_pct=intraday_change_pct if clean_side == "SELL" else None,
+        is_htb=is_htb,
+        config=cfg_v2,
+    )
+    exit_tca = TCAModelV2.calculate_execution_costs(
+        asset_class="Equities",
+        side=exit_side,
+        quantity=qty,
+        price=px,
+        daily_volatility_pct=eff_vol_pct,
+        average_daily_volume=eff_adv,
+        recent_1m_volume=recent_1m_volume,
+        live_bid=live_bid,
+        live_ask=live_ask,
+        intraday_change_pct=None,
+        is_htb=is_htb,
+        config=cfg_v2,
+    )
+
+    notional_usd = qty * px
+    entry_friction_usd = float(entry_tca.get("total_friction_usd") or 0.0)
+    exit_friction_usd = float(exit_tca.get("total_friction_usd") or 0.0)
+    rt_usd = entry_friction_usd + exit_friction_usd
+    rt_bps = (rt_usd / max(1e-6, notional_usd)) * 10_000.0
+
+    if clean_side == "BUY":
+        reward_per_share = max(0.0, tp_px - px)
+        risk_per_share = max(0.0, px - sl_px)
+    else:
+        reward_per_share = max(0.0, px - tp_px)
+        risk_per_share = max(0.0, sl_px - px)
+
+    gross_reward_usd = reward_per_share * qty
+    gross_risk_usd = risk_per_share * qty
+    gross_rr = (gross_reward_usd / gross_risk_usd) if gross_risk_usd > 0.0 else 0.0
+    friction_reward_ratio = (rt_usd / gross_reward_usd) if gross_reward_usd > 0.0 else float("inf")
+    net_reward_usd = gross_reward_usd - rt_usd
+    net_risk_usd = gross_risk_usd + rt_usd
+    net_rr = (net_reward_usd / net_risk_usd) if (gross_risk_usd > 0.0 and net_risk_usd > 0.0) else 0.0
+
+    result: Dict[str, Any] = {
+        "allowed": True,
+        "rule": "OK",
+        "rejection_reason": None,
+        "metric": round(rt_bps, 2),
+        "limit": eff_max_rt_bps,
+        "symbol": sym,
+        "side": clean_side,
+        "quantity": qty,
+        "entry_price": round(px, 4),
+        "stop_loss_price": round(sl_px, 4),
+        "take_profit_price": round(tp_px, 4),
+        "notional_usd": round(notional_usd, 2),
+        "adv_shares": liq_chk.get("adv_shares"),
+        "adv_usd": liq_chk.get("adv_usd"),
+        "min_adv_usd": eff_min_adv_usd,
+        "liquidity_tier": entry_tca.get("liquidity_tier"),
+        "entry_friction_usd": round(entry_friction_usd, 2),
+        "exit_friction_usd": round(exit_friction_usd, 2),
+        "roundtrip_friction_usd": round(rt_usd, 2),
+        "roundtrip_friction_bps": round(rt_bps, 2),
+        "max_roundtrip_tca_bps": eff_max_rt_bps,
+        "gross_reward_usd": round(gross_reward_usd, 2),
+        "gross_risk_usd": round(gross_risk_usd, 2),
+        "gross_rr": round(gross_rr, 3),
+        "friction_to_reward_pct": round(friction_reward_ratio * 100.0, 2) if math.isfinite(friction_reward_ratio) else None,
+        "max_friction_reward_pct": round(eff_max_reward_share * 100.0, 2),
+        "net_reward_usd": round(net_reward_usd, 2),
+        "net_risk_usd": round(net_risk_usd, 2),
+        "net_rr": round(net_rr, 3),
+        "min_net_rr": eff_min_net_rr,
+    }
+
+    if not liq_chk["allowed"]:
+        result.update({
+            "allowed": False,
+            "rule": "ORB_LIQUIDITY_FLOOR",
+            "metric": liq_chk.get("metric"),
+            "limit": liq_chk.get("limit"),
+            "rejection_reason": liq_chk["rejection_reason"],
+        })
+        return result
+
+    if rt_bps > eff_max_rt_bps:
+        result.update({
+            "allowed": False,
+            "rule": "ORB_TCA_FRICTION_CAP",
+            "metric": round(rt_bps, 2),
+            "limit": eff_max_rt_bps,
+            "rejection_reason": (
+                f"ORB_TCA_FRICTION_CAP: {sym} est. round-trip TCA {rt_bps:.2f} bps (${rt_usd:,.2f}) "
+                f"> {eff_max_rt_bps:.1f} bps ceiling."
+            ),
+        })
+        return result
+
+    if friction_reward_ratio > eff_max_reward_share:
+        pct_str = f"{friction_reward_ratio * 100.0:.1f}%" if math.isfinite(friction_reward_ratio) else "inf%"
+        result.update({
+            "allowed": False,
+            "rule": "ORB_TCA_FRICTION_CAP",
+            "metric": result["friction_to_reward_pct"],
+            "limit": result["max_friction_reward_pct"],
+            "rejection_reason": (
+                f"ORB_TCA_FRICTION_CAP: {sym} round-trip TCA ${rt_usd:,.2f} consumes {pct_str} "
+                f"of expected reward ${gross_reward_usd:,.2f} (> {eff_max_reward_share * 100.0:.0f}% cap)."
+            ),
+        })
+        return result
+
+    if net_rr < eff_min_net_rr:
+        result.update({
+            "allowed": False,
+            "rule": "ORB_TCA_FRICTION_CAP",
+            "metric": round(net_rr, 3),
+            "limit": eff_min_net_rr,
+            "rejection_reason": (
+                f"ORB_TCA_FRICTION_CAP: {sym} net R:R after TCA friction {net_rr:.2f}x "
+                f"< {eff_min_net_rr:.2f}x minimum."
+            ),
+        })
+        return result
+
+    return result
+
 PROJECT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DEFAULT_CONFIG_PATH = os.path.join(PROJECT_DIR, "journal", "auto_pilot_config.json")
 DEFAULT_STATE_PATH = os.path.join(PROJECT_DIR, "journal", "auto_pilot_state.json")
@@ -1940,7 +2215,8 @@ class AutoPortfolioManager:
                     _LAST_SIGNAL_CACHE[sym] = sig
 
             bias = "SHORT" if (sym in shorts and sym not in longs) else "LONG"
-            avg_vol = float(df["Volume"].dropna().tail(20).mean()) if "Volume" in df.columns and not df["Volume"].dropna().empty else 1_000_000.0
+            has_vol_data = bool("Volume" in df.columns and not df["Volume"].dropna().empty)
+            avg_vol = float(df["Volume"].dropna().tail(20).mean()) if has_vol_data else 1_000_000.0
             cal = calibrate_mc_params_from_closes(
                 closes,
                 bias=bias,
@@ -1953,6 +2229,7 @@ class AutoPortfolioManager:
             n_sig = news_signals_map.get(sym) or {}
             cal["atr14"] = float(sig.get("atr14", 0.0) or 0.0)
             cal["gs_beta"] = gs_metrics.get("beta_vs_benchmark")
+            cal["volume_data_available"] = has_vol_data
             cal["tca_roundtrip_pct"] = _estimate_tca_roundtrip_pct(
                 spot_price=spot_px_mc,
                 avg_volume=avg_vol,
@@ -1974,6 +2251,9 @@ class AutoPortfolioManager:
                 "orb_status": orb_status,
                 "spot_price": sig["last_close"] if (getattr(cfg, "enable_day_trading_mode", False) and sig.get("last_close", 0.0) > 0) else scan_res["spot_price"],
                 "avg_volume": avg_vol,
+                "volume_data_available": has_vol_data,
+                "sigma_daily": float(cal.get("sigma_daily", 0.018)),
+                "tca_roundtrip_pct": float(cal.get("tca_roundtrip_pct", 0.0012)),
                 "committee_verdict": scan_res["committee_verdict"],
                 "pop_cf_pct": scan_res["pop_cf_pct"],
                 "expected_pnl_usd": scan_res["expected_pnl_usd"],
@@ -2117,6 +2397,8 @@ class AutoPortfolioManager:
                 "already_open": False,
                 "spot_price": c["spot_price"],
                 "avg_volume": float(c.get("avg_volume") or 1_000_000.0),
+                "volume_data_available": bool(c.get("volume_data_available", c.get("avg_volume") is not None)),
+                "sigma_daily": float(c.get("sigma_daily", 0.018)),
                 "atr14": float(c.get("atr14") or 0.0),
                 "gs_beta": c.get("gs_beta"),
                 "tca_roundtrip_pct": float(c.get("tca_roundtrip_pct", 0.0012)),
@@ -2212,6 +2494,42 @@ class AutoPortfolioManager:
             daily_ohlcv_map=daily_ohlcv_map,
         )
         return (acts[0] if acts else None), pf_state
+
+    def _record_orb_gate_block(
+        self,
+        *,
+        symbol: str,
+        side: str,
+        price: float,
+        signal_source: str,
+        gate_result: Dict[str, Any],
+        actions_out: List[Dict[str, Any]],
+    ) -> None:
+        """Persist an ORB pre-trade gate rejection to blocked_trades.jsonl and append cycle action."""
+        record_blocked_trade(
+            {
+                "symbol": symbol,
+                "side": side,
+                "signal_source": signal_source,
+                "rule": gate_result["rule"],
+                "rejection_reason": gate_result["rejection_reason"],
+                "action": "BLOCKED",
+                "metric": gate_result.get("metric"),
+                "limit": gate_result.get("limit"),
+                "details": gate_result,
+            },
+            log_path=self.blocked_trades_log_path,
+        )
+        actions_out.append({
+            "action": f"ORB_GATE_BLOCK_{gate_result['rule']}",
+            "symbol": symbol,
+            "qty": 0,
+            "price": price,
+            "rule": gate_result["rule"],
+            "orb_tca_gate": gate_result,
+            "ok": False,
+            "msg": gate_result["rejection_reason"],
+        })
 
     def _execute_mc_auto_deploy_batch(
         self,
@@ -2420,6 +2738,31 @@ class AutoPortfolioManager:
 
             cand_signal_source = "day-trader-skill ORB" if is_day_trade else "Meridian Auto-Pilot"
             cand_horizon = "intraday" if is_day_trade else "swing"
+            raw_avg_vol = pick.get("avg_volume")
+            has_vol_data = bool(pick.get("volume_data_available", raw_avg_vol is not None))
+            orb_guard_active = (
+                cand_signal_source == "day-trader-skill ORB"
+                and getattr(desk_cfg, "enable_orb_friction_guard", True)
+            )
+            if orb_guard_active:
+                liq_floor = check_orb_liquidity_floor(
+                    symbol=pick["ticker"],
+                    entry_price=px,
+                    avg_volume=float(raw_avg_vol) if raw_avg_vol is not None else None,
+                    volume_data_available=has_vol_data,
+                    min_adv_usd=float(getattr(desk_cfg, "orb_min_adv_usd", 25_000_000.0)),
+                )
+                if not liq_floor["allowed"]:
+                    self._record_orb_gate_block(
+                        symbol=pick["ticker"],
+                        side=exec_side,
+                        price=px,
+                        signal_source=cand_signal_source,
+                        gate_result=liq_floor,
+                        actions_out=actions_out,
+                    )
+                    continue
+
             beta_ovr = {pick["ticker"]: float(pick["gs_beta"])} if pick.get("gs_beta") is not None else None
             risk_eval = risk_engine.evaluate_entry(
                 symbol=pick["ticker"],
@@ -2617,6 +2960,40 @@ class AutoPortfolioManager:
                 "target_ann_vol": port_gate.get("target_ann_vol"),
             }
 
+            orb_gate: Optional[Dict[str, Any]] = None
+            if orb_guard_active:
+                sigma_daily = float(pick.get("sigma_daily") or 0.0)
+                if sigma_daily > 0.0:
+                    eff_vol_pct = sigma_daily * 100.0
+                elif float(pick.get("gs_vol_pct") or 0.0) > 0.0:
+                    eff_vol_pct = float(pick["gs_vol_pct"]) / math.sqrt(252.0)
+                elif atr14 > 0.0 and px > 0.0:
+                    eff_vol_pct = (atr14 / px) * 100.0
+                else:
+                    eff_vol_pct = 1.80
+                orb_gate = evaluate_orb_tca_liquidity_gate(
+                    symbol=pick["ticker"],
+                    side=exec_side,
+                    quantity=qty,
+                    entry_price=px,
+                    stop_loss_price=sl_px,
+                    take_profit_price=tp_px,
+                    avg_volume=float(raw_avg_vol) if raw_avg_vol is not None else None,
+                    volume_data_available=has_vol_data,
+                    daily_volatility_pct=eff_vol_pct,
+                    desk_config=desk_cfg,
+                )
+                if not orb_gate["allowed"]:
+                    self._record_orb_gate_block(
+                        symbol=pick["ticker"],
+                        side=exec_side,
+                        price=px,
+                        signal_source=cand_signal_source,
+                        gate_result=orb_gate,
+                        actions_out=actions_out,
+                    )
+                    continue
+
             thesis_str = (
                 f"AutoPilot {pick.get('mc_verdict', 'APPROVED')} (MC Win={pick.get('mc_prob_profit_pct', pick.get('pop_cf_pct'))}%, "
                 f"MC EV=${pick.get('mc_expected_pnl_usd', pick.get('expected_pnl_usd')):,.2f}, CVaR95={pick.get('mc_cvar_95_pct', 0):.1f}%, "
@@ -2697,6 +3074,7 @@ class AutoPortfolioManager:
                     "macro_regime": (risk_eval.get("macro_check") or {}).get("regime"),
                 },
                 "portfolio_risk": port_risk_summary,
+                "orb_tca_gate": orb_gate,
                 "atr_exit_bands": atr_bands,
                 "ok": ok,
                 "msg": msg,
