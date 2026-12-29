@@ -83,6 +83,13 @@ class DeskV2Config(BaseModel):
     macro_regime_action: Literal["block", "scale"] = "scale"
     macro_regime_scale_factor: float = Field(default=0.5, gt=0.0, le=1.0)
 
+    # Intraday ORB pre-trade TCA friction & liquidity guardrails
+    enable_orb_friction_guard: bool = True
+    orb_max_roundtrip_tca_bps: float = Field(default=25.0, gt=0.0, le=500.0)
+    orb_max_friction_reward_pct: float = Field(default=0.25, gt=0.0, le=1.0)
+    orb_min_adv_usd: float = Field(default=25_000_000.0, ge=0.0, le=10_000_000_000.0)
+    orb_min_net_rr: float = Field(default=1.8, ge=0.5, le=20.0)
+
     # Quote sanity & microstructure carry defaults
     max_quote_age_seconds: float = Field(default=120.0, gt=0.0, le=86400.0)
     max_tick_jump_pct: float = Field(default=0.15, gt=0.0, le=1.0)
