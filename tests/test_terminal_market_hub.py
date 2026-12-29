@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -202,6 +203,52 @@ def test_market_hub_synthetic_sim_mode_ticks_and_bars(tmp_path: Path):
             assert len(res["bars"]) == 25
             times = [b["time"] for b in res["bars"]]
             assert times == sorted(set(times))
+        finally:
+            await hub.stop()
+            cache.close()
+
+    asyncio.run(_run())
+
+
+def test_market_hub_extended_timeframes_and_range_sim_bars(tmp_path: Path):
+    async def _run():
+        cfg = TerminalConfig(
+            cache_db=tmp_path / "hub_ranges.db",
+            alpaca_api_key="",
+            alpaca_secret_key="",
+            sim_mode=True,
+        )
+        cache = SQLiteTTLCache(cfg.cache_db)
+        hub = MarketHub(config=cfg, cache=cache, sim_interval=0.05)
+
+        try:
+            res_1w = await hub.get_bars("NVDA", timeframe="1W", limit=52, sim=True)
+            assert res_1w["timeframe"] == "1W"
+            assert len(res_1w["bars"]) == 52
+
+            res_1m = await hub.get_bars("NVDA", timeframe="1M", limit=300, sim=True)
+            assert res_1m["timeframe"] == "1M"
+            assert len(res_1m["bars"]) == 22
+
+            res_3m = await hub.get_bars("NVDA", timeframe="3M", limit=300, sim=True)
+            assert res_3m["timeframe"] == "3M"
+            assert len(res_3m["bars"]) == 65
+
+            res_6m = await hub.get_bars("NVDA", timeframe="6M", limit=300, sim=True)
+            assert res_6m["timeframe"] == "6M"
+            assert len(res_6m["bars"]) == 130
+
+            res_all = await hub.get_bars("NVDA", timeframe="ALL", limit=240, sim=True)
+            assert res_all["timeframe"] == "ALL"
+            assert len(res_all["bars"]) == 240
+
+            # Weekly & monthly tick aggregation updates active bar without errors
+            updated = hub.aggregator.ingest_tick(
+                TickEvent(symbol="NVDA", price=140.0, size=100.0, timestamp=time.time() + 10.0)
+            )
+            assert {"1m", "5m", "15m", "1h", "1D", "1W", "1M", "3M", "6M", "ALL"}.issubset(
+                updated.keys()
+            )
         finally:
             await hub.stop()
             cache.close()

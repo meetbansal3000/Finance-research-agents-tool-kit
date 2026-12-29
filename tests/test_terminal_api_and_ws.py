@@ -513,3 +513,130 @@ def test_desk_bridge_readonly_retries_transient_json_and_os_errors(tmp_path: Pat
     assert fallback_state["portfolio_exists"] is False
     assert always_bad_attempts["count"] == 4
     assert sleep_calls == [0.05, 0.05, 0.05]
+
+
+def test_terminal_ux_endpoints_timeframes_fast_filings_multi_news_and_frontend_guards(tmp_path: Path):
+    portfolio_file = tmp_path / "paper_portfolio.json"
+    _write_sample_portfolio(portfolio_file)
+
+    class _FastTrackingEdgarStub(_StubEdgarProvider):
+        def __init__(self) -> None:
+            self.calls = []
+
+        async def get_filings(self, symbol: str, forms=None, limit: int = 12, extract_items: bool = True) -> Dict[str, Any]:
+            self.calls.append((symbol, extract_items))
+            res = await super().get_filings(symbol, forms=forms, limit=limit)
+            if not extract_items:
+                for row in res["filings"]:
+                    row["item_1a"] = None
+                    row["item_7"] = None
+            return res
+
+        async def get_filing_items(self, symbol: str, accession_no: str) -> Dict[str, Any]:
+            return {
+                "symbol": symbol,
+                "accession_no": accession_no,
+                "form": "10-K",
+                "filing_date": "2025-11-01",
+                "url": f"https://www.sec.gov/Archives/{accession_no}",
+                "item_1a": "On-demand Item 1A risk disclosure.",
+                "item_7": "On-demand Item 7 MD&A commentary.",
+                "warnings": [],
+                "source": "edgartools",
+            }
+
+    class _StubMultiNewsProvider:
+        async def get_rss_news(self, symbol: str, limit: int = 20) -> Dict[str, Any]:
+            return {
+                "symbol": symbol,
+                "items": [
+                    {
+                        "id": "gnews-1",
+                        "headline": f"{symbol} beats estimates on resilient services growth",  # duplicate of Alpaca
+                        "summary": "Duplicate headline across providers.",
+                        "source": "Google News (Reuters)",
+                        "provider": "Google News",
+                        "url": "https://news.google.com/dup",
+                        "published_at": "2026-12-23T18:05:00Z",
+                        "symbols": [symbol],
+                    },
+                    {
+                        "id": "yfin-1",
+                        "headline": f"{symbol} institutional analyst preview",
+                        "summary": "Yahoo Finance item.",
+                        "source": "Yahoo Finance",
+                        "provider": "Yahoo Finance",
+                        "url": "https://finance.yahoo.com/news/preview",
+                        "published_at": "2026-12-23T19:00:00Z",
+                        "symbols": [symbol],
+                    },
+                ],
+                "sources_used": ["Google News", "Yahoo Finance"],
+                "warnings": [],
+            }
+
+    cfg = TerminalConfig(
+        cache_db=tmp_path / "ux_api.db",
+        alpaca_api_key="",
+        alpaca_secret_key="",
+        sim_mode=True,
+        portfolio_file=portfolio_file,
+    )
+    cache = SQLiteTTLCache(cfg.cache_db)
+    edgar_stub = _FastTrackingEdgarStub()
+    app = create_app(
+        config=cfg,
+        cache=cache,
+        market_hub=MarketHub(config=cfg, cache=cache, alpaca_provider=_StubAlpacaProvider(), sim_interval=0.05),
+        desk_bridge=DeskBridge(portfolio_file=portfolio_file, watchlist_file=tmp_path / "missing.json"),
+        research_bridge=ResearchBridge(db_path=cfg.cache_db),
+        edgar_provider=edgar_stub,
+        finnhub_provider=_StubFinnhubProvider(),
+        fred_provider=_StubFredProvider(),
+        alpaca_provider=_StubAlpacaProvider(),
+        multi_news_provider=_StubMultiNewsProvider(),
+    )
+
+    try:
+        with TestClient(app) as client:
+            # 1. Extended timeframes on /api/bars/{symbol}
+            for tf in ("1W", "1M", "3M", "6M", "ALL"):
+                r = client.get(f"/api/bars/NVDA?timeframe={tf}&sim=true")
+                assert r.status_code == 200
+                payload = r.json()
+                assert payload["timeframe"] == tf
+                assert len(payload["bars"]) > 0
+
+            # 2. Fast filings listing defaults to extract_items=False + on-demand /items
+            r_fast = client.get("/api/filings/NVDA")
+            assert r_fast.status_code == 200
+            assert edgar_stub.calls[-1] == ("NVDA", False)
+            assert r_fast.json()["filings"][0]["item_1a"] is None
+
+            r_items = client.get("/api/filings/NVDA/items", params={"accession_no": "0000320193-25-000079"})
+            assert r_items.status_code == 200
+            assert "On-demand Item 1A" in r_items.json()["item_1a"]
+
+            # 3. Multi-source news deduplication & ordering
+            r_news = client.get("/api/news/NVDA")
+            assert r_news.status_code == 200
+            news_json = r_news.json()
+            assert set(news_json["sources_used"]) == {"Alpaca News", "Finnhub", "Google News", "Yahoo Finance"}
+            # 4 items minus 1 duplicate headline = 3 unique headlines, newest first (Yahoo Finance 19:00Z first)
+            assert len(news_json["news"]) == 3
+            assert news_json["news"][0]["provider"] == "Yahoo Finance"
+
+            # 4. Static HTML/JS assertions for all 4 UX fixes
+            idx_html = client.get("/").text
+            for tf in ("1m", "5m", "15m", "1h", "1D", "1W", "1M", "3M", "6M", "ALL"):
+                assert f'data-tf="{tf}"' in idx_html
+            assert "ai-run-live-btn" in idx_html
+            assert "ai-run-offline-btn" in idx_html
+            assert "ai-ticker-select" in idx_html
+
+            app_js = client.get("/static/app.js").text
+            assert "bars[bars.length - 2].close" in app_js
+            assert "updateQuote(sym, lastBar.close, firstBar.open)" not in app_js
+            assert "seedWatchlistQuotes" in app_js
+    finally:
+        cache.close()

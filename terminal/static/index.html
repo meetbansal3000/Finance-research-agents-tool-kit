@@ -118,6 +118,11 @@
             <button class="tf-btn" data-tf="15m" type="button">15m</button>
             <button class="tf-btn" data-tf="1h" type="button">1h</button>
             <button class="tf-btn active" data-tf="1D" type="button">1D</button>
+            <button class="tf-btn" data-tf="1W" type="button">1W</button>
+            <button class="tf-btn" data-tf="1M" type="button">1M</button>
+            <button class="tf-btn" data-tf="3M" type="button">3M</button>
+            <button class="tf-btn" data-tf="6M" type="button">6M</button>
+            <button class="tf-btn" data-tf="ALL" type="button">ALL</button>
           </div>
 
           <div class="toolbar-group" role="group" aria-label="Indicators & Simulation">
@@ -193,6 +198,7 @@
           <div class="toolbar-group">
             <span class="toolbar-title">MARKET NEWS &amp; STREET INTEL</span>
             <span id="news-symbol-label" class="amber-chip">SPY</span>
+            <span id="alpaca-news-badge" class="status-chip">ALPACA NEWS: --</span>
             <span id="finnhub-status-badge" class="status-chip">FINNHUB: --</span>
           </div>
           <div class="toolbar-group">
@@ -211,16 +217,19 @@
           <div class="toolbar-group">
             <span class="toolbar-title">COLD-PATH AI RESEARCH // PIT LEDGER</span>
             <span id="ai-symbol-label" class="amber-chip">SPY</span>
+            <select id="ai-ticker-select" class="toolbar-select" aria-label="Select ticker for AI research"></select>
           </div>
           <div class="toolbar-group">
-            <label class="checkbox-label" title="Run deterministic offline synthesis without external LLM call">
-              <input id="ai-offline-toggle" type="checkbox" />
-              <span>OFFLINE</span>
-            </label>
-            <button id="ai-run-btn" class="primary-amber-btn" type="button">Run Cold-Path Brief</button>
+            <button id="ai-run-live-btn" class="primary-amber-btn" type="button" title="Run live DeepResearcher / NVIDIA NIM research with SEC &amp; news context">
+              Run AI Research (Live)
+            </button>
+            <button id="ai-run-offline-btn" class="action-btn-sm" type="button" title="Synthesize deterministic quant brief from cached SEC &amp; news context">
+              Run Instant Quant Brief (Offline)
+            </button>
             <button id="ai-refresh-btn" class="action-btn-sm" type="button">REFRESH</button>
           </div>
         </div>
+        <div id="ai-loading-banner" class="ai-loading-banner hidden"></div>
         <div id="ai-warnings" class="warning-banner hidden"></div>
         <div id="ai-content" class="panel-scroll">
           <div class="placeholder-box">Loading PIT ResearchSignal tear sheet...</div>
