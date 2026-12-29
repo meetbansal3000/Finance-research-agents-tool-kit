@@ -53,6 +53,10 @@ FEATURE_NAMES: Tuple[str, ...] = (
     "macro_vix_term_regime",
 )
 
+XS_TECHNICAL_FEATURE_NAMES: Tuple[str, ...] = tuple(
+    fname for fname in FEATURE_NAMES if fname != "macro_vix_term_regime"
+)
+
 ARTIFACT_SCHEMA_VERSION = "1.0.0"
 DEFAULT_TRIALS_LOG_REL = Path("data") / "lake" / "experiment_trials.jsonl"
 DEFAULT_ARTIFACT_REL = Path("config") / "local_alpha_weights.json"
@@ -687,6 +691,8 @@ class EnsembleAlphaModel:
         ridge_alpha: float = 500.0,
         feature_names: Sequence[str] = FEATURE_NAMES,
         exclude_vol_features: Sequence[str] = ("atr_pct_14d",),
+        exclude_ridge_features: Sequence[str] = (),
+        exclude_macro_regime: bool = False,
     ) -> None:
         w_m = float(momentum_weight)
         w_r = float(ridge_weight)
@@ -698,6 +704,8 @@ class EnsembleAlphaModel:
         self.ridge_alpha = float(ridge_alpha)
         self.feature_names = tuple(str(f) for f in feature_names)
         self.exclude_vol_features = tuple(str(f) for f in exclude_vol_features)
+        self.exclude_ridge_features = tuple(str(f) for f in exclude_ridge_features)
+        self.exclude_macro_regime = bool(exclude_macro_regime)
 
         if self.momentum_feature in self.feature_names:
             mom_idx: Optional[int] = self.feature_names.index(self.momentum_feature)
@@ -718,7 +726,9 @@ class EnsembleAlphaModel:
                 if self.momentum_feature in self.feature_names
                 else min(1, n_cols - 1)
             )
-            excluded = set(self.exclude_vol_features)
+            excluded = set(self.exclude_vol_features) | set(self.exclude_ridge_features)
+            if self.exclude_macro_regime:
+                excluded.add("macro_vix_term_regime")
             ridge_cols = [
                 i for i, fname in enumerate(self.feature_names)
                 if fname not in excluded and "atr_pct" not in fname.lower()
@@ -756,12 +766,17 @@ class EnsembleAlphaModel:
         return self.momentum_weight * z_mom + self.ridge_weight * z_ridge
 
     def get_hyperparams(self) -> Dict[str, Any]:
-        return {
+        params: Dict[str, Any] = {
             "momentum_weight": self.momentum_weight,
             "ridge_weight": self.ridge_weight,
             "momentum_feature": self.momentum_feature,
             "ridge_alpha": self.ridge_alpha,
         }
+        if self.exclude_macro_regime:
+            params["exclude_macro_regime"] = True
+        if self.exclude_ridge_features:
+            params["exclude_ridge_features"] = list(self.exclude_ridge_features)
+        return params
 
     def export_state(self) -> Dict[str, Any]:
         if self.ridge_col_indices_ is None or self.ridge_model.coef_ is None:
@@ -776,6 +791,8 @@ class EnsembleAlphaModel:
                 "ridge_col_indices": [int(i) for i in self.ridge_col_indices_],
                 "feature_names": list(self.feature_names),
                 "exclude_vol_features": list(self.exclude_vol_features),
+                "exclude_ridge_features": list(self.exclude_ridge_features),
+                "exclude_macro_regime": bool(self.exclude_macro_regime),
             },
         }
 
@@ -789,6 +806,12 @@ class EnsembleAlphaModel:
             ridge_alpha=float(hyperparams.get("ridge_alpha", 500.0)),
             feature_names=tuple(params.get("feature_names", FEATURE_NAMES)),
             exclude_vol_features=tuple(params.get("exclude_vol_features", ("atr_pct_14d",))),
+            exclude_ridge_features=tuple(
+                params.get("exclude_ridge_features", hyperparams.get("exclude_ridge_features", ()))
+            ),
+            exclude_macro_regime=bool(
+                params.get("exclude_macro_regime", hyperparams.get("exclude_macro_regime", False))
+            ),
         )
         mom_params = params["momentum"]
         model.momentum_model = ZeroParamMomentumAlphaModel.from_state(
@@ -851,6 +874,9 @@ def build_model(
             momentum_feature=str(hyperparams.get("momentum_feature", "xs_mom_60d")),
             ridge_alpha=float(hyperparams.get("ridge_alpha", 500.0)),
             feature_names=feature_names,
+            exclude_vol_features=tuple(hyperparams.get("exclude_vol_features", ("atr_pct_14d",))),
+            exclude_ridge_features=tuple(hyperparams.get("exclude_ridge_features", ())),
+            exclude_macro_regime=bool(hyperparams.get("exclude_macro_regime", False)),
         )
     raise ValueError(f"Unsupported model_type: {model_type}")
 
@@ -972,6 +998,7 @@ def simulate_portfolio_from_panels(
     rf_cash_yield: Optional[np.ndarray] = None,
     horizon_days: int = 60,
     top_k: int = 5,
+    n_tranches: int = 1,
     tca_multiplier: float = 1.5,
     inv_vol_sizing: bool = True,
     initial_capital: float = 200_000.0,
@@ -983,10 +1010,18 @@ def simulate_portfolio_from_panels(
     Shared single source of truth used by both aligned CPCV fold scoring and OOS
     walk-forward evaluation. When `inv_vol_sizing=True`, weights across the `m <= top_k`
     selected assets are proportional to `1 / atr_pct_14d[t-1]` scaled within `(m / top_k)`
-    so unallocated slots hold cash. When `rf_daily_arr` (or aliases `cash_daily_rates` /
-    `rf_cash_yield`, strictly t-1 lagged daily T-bill/RF return) is supplied, every trading
-    day credits `cash_weight * rf_daily[t]` where `cash_weight = max(0.0, 1.0 - sum(abs(weights)))`.
+    so unallocated slots hold cash. When `n_tranches > 1` (e.g., `6` overlapping `60d`
+    tranches rebalanced every `horizon_days // n_tranches = 10` trading days), each
+    tranche receives `1 / n_tranches` of target portfolio equity and rotates round-robin
+    every `rebal_step`, with net-share execution at portfolio level. When `rf_daily_arr`
+    (or aliases `cash_daily_rates` / `rf_cash_yield`, strictly t-1 lagged daily T-bill/RF
+    return) is supplied, every trading day credits `cash_weight * rf_daily[t]` where
+    `cash_weight = max(0.0, 1.0 - sum(abs(weights)))`.
     """
+    n_tranches_int = int(n_tranches)
+    if n_tranches_int < 1:
+        raise ValueError(f"n_tranches must be >= 1, got {n_tranches}.")
+
     eff_rf_daily_arr = (
         rf_daily_arr
         if rf_daily_arr is not None
@@ -1015,10 +1050,16 @@ def simulate_portfolio_from_panels(
     trades = 0
     round_trip_pnls: List[float] = []
 
+    eff_horizon = max(1, int(horizon_days))
+    rebal_step = max(1, eff_horizon // n_tranches_int) if n_tranches_int > 1 else eff_horizon
+
     if rebalance_mask is None:
-        rebal_set = set(range(0, n_steps, max(1, int(horizon_days))))
+        rebal_set = set(range(0, n_steps, rebal_step))
     else:
         rebal_set = set(int(i) for i in np.flatnonzero(rebalance_mask))
+
+    tranche_weights = np.zeros((n_tranches_int, n_syms), dtype=float)
+    tranche_rebal_count = 0
 
     for step_i, t_idx in enumerate(seg_date_idx):
         row_open = open_arr[t_idx]
@@ -1039,16 +1080,29 @@ def simulate_portfolio_from_panels(
             eff_open = np.where(np.isfinite(row_open) & (row_open > 0.0), row_open, last_close)
             pre_eq = cash + float(np.dot(positions, eff_open))
 
-            target_notional = np.zeros(n_syms, dtype=float)
+            w_new = np.zeros(n_syms, dtype=float)
             if order.size > 0:
                 if inv_vol_sizing:
                     vols = np.where(np.isfinite(row_vol[order]), np.clip(row_vol[order], 0.2, 15.0), 1.5)
                     raw_w = 1.0 / vols
                     slot_scale = float(order.size) / float(top_k)
                     weights = (raw_w / float(np.sum(raw_w))) * slot_scale
-                    target_notional[order] = pre_eq * weights
+                    w_new[order] = weights
                 else:
-                    target_notional[order] = pre_eq * (1.0 / float(top_k))
+                    w_new[order] = 1.0 / float(top_k)
+
+            if n_tranches_int == 1:
+                agg_weights = w_new
+            else:
+                if tranche_rebal_count == 0:
+                    tranche_weights[:, :] = w_new[None, :]
+                else:
+                    q = tranche_rebal_count % n_tranches_int
+                    tranche_weights[q, :] = w_new
+                tranche_rebal_count += 1
+                agg_weights = np.mean(tranche_weights, axis=0)
+
+            target_notional = pre_eq * agg_weights
 
             # Step 1: Execute sells / reductions first to free cash.
             for s in np.flatnonzero(positions > 0.0):
@@ -1084,8 +1138,19 @@ def simulate_portfolio_from_panels(
                     else:
                         positions[s] = rem
 
-            # Step 2: Execute buys / additions with available cash.
-            for s in order:
+            # Step 2: Execute buys / additions with available cash (prioritize current tranche order).
+            buy_candidates: List[int] = [int(s) for s in order]
+            if n_tranches_int > 1:
+                order_set = set(buy_candidates)
+                extra_pos = [
+                    int(s)
+                    for s in np.flatnonzero(target_notional > 0.0)
+                    if int(s) not in order_set and np.isfinite(row_open[s]) and row_open[s] > 0.0
+                ]
+                extra_pos.sort(key=lambda s: float(target_notional[s]), reverse=True)
+                buy_candidates.extend(extra_pos)
+
+            for s in buy_candidates:
                 px_o = float(row_open[s])
                 sh_held = float(positions[s])
                 desired_sh = math.floor(target_notional[s] / px_o)
@@ -1161,6 +1226,7 @@ def _score_predictions_by_date(
     *,
     horizon_days: int,
     top_k: int = 5,
+    n_tranches: int = 1,
     round_trip_cost_bps: float = 12.0,
 ) -> float:
     """Compute annualized strategy Sharpe across unique dates using non-overlapping `H`-day sleeves."""
@@ -1251,6 +1317,7 @@ def evaluate_candidates_cpcv(
     purge_bars: Optional[int] = None,
     embargo_bars: Optional[int] = None,
     top_k: int = 5,
+    n_tranches: int = 1,
     round_trip_cost_bps: float = 12.0,
     etf_df: Optional[pd.DataFrame] = None,
     macro_df: Optional[pd.DataFrame] = None,
@@ -1274,6 +1341,8 @@ def evaluate_candidates_cpcv(
     cands = list(candidates) if candidates is not None else default_model_candidates()
     if len(cands) < 2:
         raise ValueError("evaluate_candidates_cpcv requires at least 2 candidates to compute PBO.")
+    if int(n_tranches) < 1:
+        raise ValueError(f"n_tranches must be >= 1, got {n_tranches}.")
 
     eff_purge = int(purge_bars) if purge_bars is not None else max(5, int(horizon_days))
     eff_embargo = int(embargo_bars) if embargo_bars is not None else max(5, int(horizon_days))
@@ -1342,7 +1411,13 @@ def evaluate_candidates_cpcv(
     is_scores = np.zeros((n_splits, n_configs), dtype=float)
     oos_scores = np.zeros((n_splits, n_configs), dtype=float)
 
-    def _score_mask_portfolio(mask_dates_bool: np.ndarray, preds: np.ndarray, rows_mask: np.ndarray) -> float:
+    def _score_mask_portfolio(
+        mask_dates_bool: np.ndarray,
+        preds: np.ndarray,
+        rows_mask: np.ndarray,
+        *,
+        cand_n_tranches: int = 1,
+    ) -> float:
         u_pos = np.flatnonzero(mask_dates_bool)
         if u_pos.size < 3:
             return 0.0
@@ -1371,6 +1446,7 @@ def evaluate_candidates_cpcv(
                 rf_daily_arr=rf_lag_arr,
                 horizon_days=horizon_days,
                 top_k=top_k,
+                n_tranches=cand_n_tranches,
                 tca_multiplier=tca_multiplier,
                 inv_vol_sizing=inv_vol_sizing,
                 initial_capital=initial_capital,
@@ -1398,6 +1474,7 @@ def evaluate_candidates_cpcv(
         x_te, y_te, d_te = x_all[te_rows], y_all[te_rows], date_codes[te_rows]
 
         for c_idx, cand in enumerate(cands):
+            cand_n_tranches = int(cand.hyperparams.get("n_tranches", n_tranches))
             model = build_model(cand.model_type, cand.hyperparams, feature_names=feature_names)
             model.fit(x_tr, y_tr)
             if isinstance(model, EnsembleAlphaModel):
@@ -1407,8 +1484,12 @@ def evaluate_candidates_cpcv(
                 pred_tr = model.predict(x_tr)
                 pred_te = model.predict(x_te)
             if use_portfolio_sim:
-                is_scores[s_idx, c_idx] = _score_mask_portfolio(tr_date_mask, pred_tr, tr_rows)
-                oos_scores[s_idx, c_idx] = _score_mask_portfolio(te_date_mask, pred_te, te_rows)
+                is_scores[s_idx, c_idx] = _score_mask_portfolio(
+                    tr_date_mask, pred_tr, tr_rows, cand_n_tranches=cand_n_tranches
+                )
+                oos_scores[s_idx, c_idx] = _score_mask_portfolio(
+                    te_date_mask, pred_te, te_rows, cand_n_tranches=cand_n_tranches
+                )
             else:
                 is_scores[s_idx, c_idx] = _score_predictions_by_date(
                     d_tr, y_tr, pred_tr, horizon_days=horizon_days, top_k=top_k, round_trip_cost_bps=round_trip_cost_bps
@@ -1428,11 +1509,13 @@ def evaluate_candidates_cpcv(
         median_oos = float(np.median(oos_scores[:, c_idx]))
         std_oos = float(np.std(oos_scores[:, c_idx], ddof=1)) if n_splits > 1 else 0.0
         pos_pct = float(np.mean(oos_scores[:, c_idx] > 0.0) * 100.0)
+        cand_n_tranches = int(cand.hyperparams.get("n_tranches", n_tranches))
         summary: Dict[str, Any] = {
             "config_index": c_idx,
             "model_type": cand.model_type,
             "hyperparams": dict(cand.hyperparams),
             "horizon_days": int(horizon_days),
+            "n_tranches": int(cand_n_tranches),
             "feature_names": list(feature_names),
             "n_splits": int(n_splits),
             "n_groups": int(n_groups),
