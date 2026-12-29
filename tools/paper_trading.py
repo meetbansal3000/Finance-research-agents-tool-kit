@@ -754,7 +754,12 @@ class PaperTradingEngine:
             gate_data = {"gate": "BYPASSED"}
             thesis_val = thesis if thesis is not None else f"Algorithmic execution for {sym} {clean_side} via {routing_venue} under {strategy_type}"
             invalidation_val = invalidation_condition if invalidation_condition is not None else f"Trailing stop-loss breach > 10% or operational thesis divergence on {sym}"
-            review_val = review_date if review_date is not None else (datetime.date.today() + datetime.timedelta(days=90)).isoformat()
+            ref_today = (
+                current_time.astimezone(datetime.timezone.utc).date()
+                if (current_time is not None and current_time.tzinfo is not None)
+                else (current_time.date() if current_time is not None else datetime.date.today())
+            )
+            review_val = review_date if review_date is not None else (ref_today + datetime.timedelta(days=90)).isoformat()
 
             if gate_active:
                 tot_eq = float(data.get("total_equity", self.initial_capital))
@@ -767,7 +772,8 @@ class PaperTradingEngine:
                     review_date=review_val,
                     max_position_size_pct=rule_pct,
                     currency=curr_code,
-                    currency_symbol=curr_sym
+                    currency_symbol=curr_sym,
+                    as_of=current_time,
                 )
                 if not gate_ok:
                     return False, gate_msg, gate_data
@@ -972,6 +978,7 @@ class PaperTradingEngine:
                     thesis=thesis_val,
                     invalidation_condition=invalidation_val,
                     review_date=str(review_val),
+                    as_of=current_time,
                     **csv_kwargs
                 )
 
@@ -1639,6 +1646,7 @@ class PaperTradingEngine:
                             enforce_market_hours=False,
                             queue_if_closed=False,
                             queue_unfilled_limit=False,
+                            current_time=current_time,
                             apply_tca_to_cost_basis=self.real_brokerage_mode,
                             average_daily_volume=ord_rec.get("average_daily_volume"),
                             thesis=ord_rec.get("thesis"),

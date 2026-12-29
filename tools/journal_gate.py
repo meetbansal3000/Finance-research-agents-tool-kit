@@ -43,7 +43,8 @@ class JournalGate:
         review_date: Optional[Union[str, datetime.date, datetime.datetime]],
         max_position_size_pct: Optional[float] = None,
         currency: str = "USD",
-        currency_symbol: str = "$"
+        currency_symbol: str = "$",
+        as_of: Optional[Union[datetime.datetime, datetime.date]] = None,
     ) -> Tuple[bool, str, Dict[str, Any]]:
         """
         Validate that an order satisfies all four Journal Gate invariants:
@@ -140,7 +141,17 @@ class JournalGate:
             else:
                 raise ValueError(f"Unsupported review_date type: {type(review_date)}")
 
-            today = datetime.datetime.now(datetime.timezone.utc).date()
+            if as_of is None:
+                ref_dt = datetime.datetime.now(datetime.timezone.utc)
+                today = ref_dt.date()
+            elif isinstance(as_of, datetime.datetime):
+                ref_dt = as_of.astimezone(datetime.timezone.utc) if as_of.tzinfo is not None else as_of
+                today = ref_dt.date()
+            elif isinstance(as_of, datetime.date):
+                today = as_of
+            else:
+                raise ValueError(f"Unsupported as_of type: {type(as_of)}")
+
             if parsed_rd < today:
                 return (
                     False,
@@ -193,11 +204,20 @@ class JournalGate:
         review_date: str,
         journal_csv_path: str = JOURNAL_CSV_PATH,
         raise_on_error: bool = False,
+        as_of: Optional[Union[datetime.datetime, datetime.date]] = None,
     ) -> bool:
         """Append an audited trade record into journal/journal.csv."""
         try:
             os.makedirs(os.path.dirname(journal_csv_path), exist_ok=True)
-            today_str = datetime.date.today().isoformat()
+            if as_of is None:
+                today_str = datetime.date.today().isoformat()
+            elif isinstance(as_of, datetime.datetime):
+                ref_dt = as_of.astimezone(datetime.timezone.utc) if as_of.tzinfo is not None else as_of
+                today_str = ref_dt.date().isoformat()
+            elif isinstance(as_of, datetime.date):
+                today_str = as_of.isoformat()
+            else:
+                raise ValueError(f"Unsupported as_of type: {type(as_of)}")
             file_exists = os.path.exists(journal_csv_path)
 
             row = {

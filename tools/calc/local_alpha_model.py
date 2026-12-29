@@ -36,6 +36,8 @@ import numpy as np
 import pandas as pd
 
 from tools.calc.cpcv import compute_pbo, generate_cpcv_splits
+from tools.desk_config import DeskV2Config
+from tools.tca_model import TCAModelV2
 
 FEATURE_NAMES: Tuple[str, ...] = (
     "xs_mom_20d",
@@ -621,21 +623,222 @@ class ModelCandidate:
 
 
 def default_model_candidates() -> List[ModelCandidate]:
-    """Compact, economically regularized candidate grid (12 pre-specified configs)."""
+    """Compact, low-variance regularized linear candidate grid (8 pre-specified configs).
+
+    `shallow_tree` is excluded from primary selection after aligned CPCV diagnostics
+    showed tree splits overfit volatility regimes (`+1.387` legacy vs `+0.434` aligned)
+    and underperform strongly regularized Ridge/ElasticNet models.
+    """
     return [
-        ModelCandidate("ridge", {"alpha": 10.0}),
-        ModelCandidate("ridge", {"alpha": 100.0}),
+        ModelCandidate("ridge", {"alpha": 250.0}),
         ModelCandidate("ridge", {"alpha": 1000.0}),
+        ModelCandidate("ridge", {"alpha": 2500.0}),
         ModelCandidate("ridge", {"alpha": 5000.0}),
-        ModelCandidate("elastic_net", {"alpha": 0.0005, "l1_ratio": 0.5}),
         ModelCandidate("elastic_net", {"alpha": 0.001, "l1_ratio": 0.5}),
-        ModelCandidate("elastic_net", {"alpha": 0.002, "l1_ratio": 0.7}),
+        ModelCandidate("elastic_net", {"alpha": 0.002, "l1_ratio": 0.5}),
         ModelCandidate("elastic_net", {"alpha": 0.005, "l1_ratio": 0.5}),
-        ModelCandidate("shallow_tree", {"max_depth": 2, "min_child_samples": 100}),
-        ModelCandidate("shallow_tree", {"max_depth": 2, "min_child_samples": 250}),
-        ModelCandidate("shallow_tree", {"max_depth": 3, "min_child_samples": 100}),
-        ModelCandidate("shallow_tree", {"max_depth": 3, "min_child_samples": 250}),
+        ModelCandidate("elastic_net", {"alpha": 0.01, "l1_ratio": 0.5}),
     ]
+
+
+def compute_lagged_exec_inputs(etf_df: pd.DataFrame) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Compute strictly lagged (t-1) 20d ADV and 14d ATR% for TCAModelV2 and inverse-vol sizing."""
+    df = etf_df[["date", "symbol", "high", "low", "close", "volume"]].copy()
+    df["date"] = _normalize_dates(df["date"])
+    df["symbol"] = df["symbol"].astype(str).str.upper()
+    df = df.sort_values(["date", "symbol"]).drop_duplicates(subset=["date", "symbol"], keep="last")
+
+    close = df.pivot(index="date", columns="symbol", values="close").sort_index().astype(float).shift(1)
+    high = df.pivot(index="date", columns="symbol", values="high").sort_index().astype(float).shift(1)
+    low = df.pivot(index="date", columns="symbol", values="low").sort_index().astype(float).shift(1)
+    vol = df.pivot(index="date", columns="symbol", values="volume").sort_index().astype(float).shift(1)
+
+    adv20 = vol.rolling(20, min_periods=5).mean().fillna(500_000.0)
+    prev_c = close.shift(1)
+    tr = pd.DataFrame(
+        np.fmax(
+            (high - low).to_numpy(dtype=float),
+            np.fmax((high - prev_c).abs().to_numpy(dtype=float), (low - prev_c).abs().to_numpy(dtype=float)),
+        ),
+        index=close.index,
+        columns=close.columns,
+    )
+    atr_pct = (tr.rolling(14, min_periods=5).mean() / close.clip(lower=1e-6) * 100.0).fillna(1.5).clip(0.2, 15.0)
+    return adv20, atr_pct
+
+
+def simulate_portfolio_from_panels(
+    seg_date_idx: np.ndarray,
+    open_arr: np.ndarray,
+    close_arr: np.ndarray,
+    adv_arr: np.ndarray,
+    atr_arr: np.ndarray,
+    score_mat: np.ndarray,
+    *,
+    horizon_days: int = 60,
+    top_k: int = 5,
+    tca_multiplier: float = 1.5,
+    inv_vol_sizing: bool = True,
+    initial_capital: float = 200_000.0,
+    rebalance_mask: Optional[np.ndarray] = None,
+    desk_cfg: Optional[DeskV2Config] = None,
+) -> Dict[str, Any]:
+    """Simulate daily-MTM long-only top-K portfolio executing at Open with TCAModelV2 friction.
+
+    Shared single source of truth used by both aligned CPCV fold scoring and OOS
+    walk-forward evaluation. When `inv_vol_sizing=True`, weights across the `m <= top_k`
+    selected assets are proportional to `1 / atr_pct_14d[t-1]` scaled within `(m / top_k)`
+    so unallocated slots preserve cash drag (0% yield).
+    """
+    n_steps = int(len(seg_date_idx))
+    if n_steps < 2:
+        return {
+            "equity_curve": np.array([float(initial_capital)], dtype=float),
+            "daily_returns": np.empty(0, dtype=float),
+            "total_tca_usd": 0.0,
+            "turnover_dollars": 0.0,
+            "trades": 0,
+            "round_trip_pnls": [],
+        }
+
+    cfg = desk_cfg or DeskV2Config()
+    n_syms = open_arr.shape[1]
+    cash = float(initial_capital)
+    positions = np.zeros(n_syms, dtype=float)
+    last_close = np.zeros(n_syms, dtype=float)
+    entry_basis = np.zeros(n_syms, dtype=float)
+    eq_curve = np.empty(n_steps, dtype=float)
+    total_tca_usd = 0.0
+    turnover_dollars = 0.0
+    trades = 0
+    round_trip_pnls: List[float] = []
+
+    if rebalance_mask is None:
+        rebal_set = set(range(0, n_steps, max(1, int(horizon_days))))
+    else:
+        rebal_set = set(int(i) for i in np.flatnonzero(rebalance_mask))
+
+    for step_i, t_idx in enumerate(seg_date_idx):
+        row_open = open_arr[t_idx]
+        row_close = close_arr[t_idx]
+        row_adv = adv_arr[t_idx]
+        row_vol = atr_arr[t_idx]
+
+        if step_i in rebal_set:
+            scores = score_mat[step_i]
+            valid = np.isfinite(scores) & np.isfinite(row_open) & (row_open > 0.0) & (scores > 0.0)
+            pos_idx = np.flatnonzero(valid)
+            if pos_idx.size > 0:
+                order = pos_idx[np.argsort(scores[pos_idx], kind="mergesort")[::-1][:top_k]]
+            else:
+                order = np.empty(0, dtype=int)
+
+            eff_open = np.where(np.isfinite(row_open) & (row_open > 0.0), row_open, last_close)
+            pre_eq = cash + float(np.dot(positions, eff_open))
+
+            target_notional = np.zeros(n_syms, dtype=float)
+            if order.size > 0:
+                if inv_vol_sizing:
+                    vols = np.where(np.isfinite(row_vol[order]), np.clip(row_vol[order], 0.2, 15.0), 1.5)
+                    raw_w = 1.0 / vols
+                    slot_scale = float(order.size) / float(top_k)
+                    weights = (raw_w / float(np.sum(raw_w))) * slot_scale
+                    target_notional[order] = pre_eq * weights
+                else:
+                    target_notional[order] = pre_eq * (1.0 / float(top_k))
+
+            # Step 1: Execute sells / reductions first to free cash.
+            for s in np.flatnonzero(positions > 0.0):
+                px_o = float(eff_open[s])
+                if px_o <= 0.0:
+                    continue
+                sh_held = float(positions[s])
+                desired_sh = math.floor(target_notional[s] / px_o)
+                sell_sh = sh_held - desired_sh
+                if sell_sh >= 1.0:
+                    v_s = float(row_vol[s]) if np.isfinite(row_vol[s]) else 1.5
+                    a_s = float(row_adv[s]) if np.isfinite(row_adv[s]) else 500_000.0
+                    tca = TCAModelV2.calculate_execution_costs(
+                        asset_class="Equities",
+                        side="SELL",
+                        quantity=sell_sh,
+                        price=px_o,
+                        daily_volatility_pct=v_s,
+                        average_daily_volume=a_s,
+                        config=cfg,
+                    )
+                    fee = float(tca["total_friction_usd"]) * float(tca_multiplier)
+                    cash += sell_sh * px_o - fee
+                    total_tca_usd += fee
+                    turnover_dollars += sell_sh * px_o
+                    trades += 1
+                    avg_cost = float(entry_basis[s]) if entry_basis[s] > 0.0 else px_o
+                    round_trip_pnls.append((px_o - avg_cost) * sell_sh - fee)
+                    rem = sh_held - sell_sh
+                    if rem < 1e-6:
+                        positions[s] = 0.0
+                        entry_basis[s] = 0.0
+                    else:
+                        positions[s] = rem
+
+            # Step 2: Execute buys / additions with available cash.
+            for s in order:
+                px_o = float(row_open[s])
+                sh_held = float(positions[s])
+                desired_sh = math.floor(target_notional[s] / px_o)
+                buy_sh = desired_sh - sh_held
+                if buy_sh < 1.0:
+                    continue
+                v_s = float(row_vol[s]) if np.isfinite(row_vol[s]) else 1.5
+                a_s = float(row_adv[s]) if np.isfinite(row_adv[s]) else 500_000.0
+                tca = TCAModelV2.calculate_execution_costs(
+                    asset_class="Equities",
+                    side="BUY",
+                    quantity=buy_sh,
+                    price=px_o,
+                    daily_volatility_pct=v_s,
+                    average_daily_volume=a_s,
+                    config=cfg,
+                )
+                fee = float(tca["total_friction_usd"]) * float(tca_multiplier)
+                while buy_sh >= 1.0 and (buy_sh * px_o + fee) > cash:
+                    buy_sh -= 1.0
+                    if buy_sh < 1.0:
+                        break
+                    tca = TCAModelV2.calculate_execution_costs(
+                        asset_class="Equities",
+                        side="BUY",
+                        quantity=buy_sh,
+                        price=px_o,
+                        daily_volatility_pct=v_s,
+                        average_daily_volume=a_s,
+                        config=cfg,
+                    )
+                    fee = float(tca["total_friction_usd"]) * float(tca_multiplier)
+                if buy_sh < 1.0:
+                    continue
+                cash -= buy_sh * px_o + fee
+                total_tca_usd += fee
+                turnover_dollars += buy_sh * px_o
+                trades += 1
+                prev_cost = float(entry_basis[s]) if entry_basis[s] > 0.0 else px_o
+                new_sh = sh_held + buy_sh
+                entry_basis[s] = (prev_cost * sh_held + (buy_sh * px_o + fee)) / new_sh
+                positions[s] = new_sh
+
+        upd = np.isfinite(row_close) & (row_close > 0.0)
+        last_close = np.where(upd, row_close, last_close)
+        eq_curve[step_i] = cash + float(np.dot(positions, last_close))
+
+    daily_rets = np.diff(eq_curve) / np.maximum(1e-9, eq_curve[:-1])
+    return {
+        "equity_curve": eq_curve,
+        "daily_returns": daily_rets,
+        "total_tca_usd": float(total_tca_usd),
+        "turnover_dollars": float(turnover_dollars),
+        "trades": int(trades),
+        "round_trip_pnls": round_trip_pnls,
+    }
 
 
 def _score_predictions_by_date(
@@ -736,14 +939,23 @@ def evaluate_candidates_cpcv(
     embargo_bars: Optional[int] = None,
     top_k: int = 5,
     round_trip_cost_bps: float = 12.0,
+    etf_df: Optional[pd.DataFrame] = None,
+    ff_factors_df: Optional[pd.DataFrame] = None,
+    tca_multiplier: float = 1.5,
+    trend_dist50_min: Optional[float] = 0.0,
+    inv_vol_sizing: bool = True,
+    initial_capital: float = 200_000.0,
     trials_log_path: Optional[Path | str] = None,
     holdout_locked: bool = True,
 ) -> Dict[str, Any]:
     """Evaluate regularized candidates via date-level purged & embargoed CPCV.
 
     Splitting strictly on unique trading dates guarantees zero cross-sectional AND
-    zero temporal leakage across train/test masks. Every candidate trial is appended
-    to `trials_log_path` when supplied so `N_trials` is never undercounted.
+    zero temporal leakage across train/test masks. When `etf_df` is supplied, every
+    CPCV split is scored using `simulate_portfolio_from_panels` (realized daily-MTM
+    net-of-TCA portfolio returns with identical rebalance cadence, trend gate, cash
+    drag, and inverse-volatility sizing to the OOS walk-forward simulator). Every
+    candidate trial is appended immutably to `trials_log_path` when supplied.
     """
     cands = list(candidates) if candidates is not None else default_model_candidates()
     if len(cands) < 2:
@@ -761,6 +973,41 @@ def evaluate_candidates_cpcv(
     x_all = clean[list(feature_names)].to_numpy(dtype=float)
     y_all = clean[target_col].to_numpy(dtype=float)
 
+    use_portfolio_sim = etf_df is not None
+    if use_portfolio_sim:
+        max_panel_dt = pd.Timestamp(unique_dates[-1])
+        panels = _pivot_etf_wide(etf_df, end_date=max_panel_dt)
+        exec_dates = panels["open"].index
+        exec_syms = list(panels["open"].columns)
+        adv20_w, atr_pct_w = compute_lagged_exec_inputs(
+            etf_df[_normalize_dates(etf_df["date"]) <= max_panel_dt]
+        )
+        open_arr = panels["open"].to_numpy(dtype=float)
+        close_arr = panels["close"].to_numpy(dtype=float)
+        adv_arr = adv20_w.reindex(index=exec_dates, columns=exec_syms).fillna(500_000.0).to_numpy(dtype=float)
+        atr_arr = atr_pct_w.reindex(index=exec_dates, columns=exec_syms).fillna(1.5).to_numpy(dtype=float)
+
+        if ff_factors_df is not None and not ff_factors_df.empty and "RF" in ff_factors_df.columns:
+            ff_tmp = ff_factors_df.copy()
+            ff_tmp["date"] = _normalize_dates(ff_tmp["date"])
+            rf_s = (
+                pd.to_numeric(ff_tmp.set_index("date")["RF"], errors="coerce")
+                .sort_index()
+                .reindex(exec_dates)
+                .ffill()
+                .fillna(0.0)
+            )
+            rf_arr = rf_s.to_numpy(dtype=float)
+        else:
+            rf_arr = np.zeros(len(exec_dates), dtype=float)
+
+        date_to_gidx = {pd.Timestamp(d): i for i, d in enumerate(exec_dates)}
+        sym_to_sidx = {s: i for i, s in enumerate(exec_syms)}
+        u_to_gidx = np.array([date_to_gidx[pd.Timestamp(d)] for d in unique_dates], dtype=int)
+        row_sidx = np.array([sym_to_sidx[str(s).upper()] for s in clean["symbol"]], dtype=int)
+        d50_all = clean["dist_50dma"].to_numpy(dtype=float) if "dist_50dma" in clean.columns else np.ones(len(clean), dtype=float)
+        desk_cfg = DeskV2Config()
+
     splits = generate_cpcv_splits(
         n_obs=int(unique_dates.size),
         n_groups=n_groups,
@@ -774,6 +1021,54 @@ def evaluate_candidates_cpcv(
     is_scores = np.zeros((n_splits, n_configs), dtype=float)
     oos_scores = np.zeros((n_splits, n_configs), dtype=float)
 
+    def _score_mask_portfolio(mask_dates_bool: np.ndarray, preds: np.ndarray, rows_mask: np.ndarray) -> float:
+        u_pos = np.flatnonzero(mask_dates_bool)
+        if u_pos.size < 3:
+            return 0.0
+        gaps = np.flatnonzero(np.diff(u_pos) > 1) + 1
+        bounds = np.concatenate([[0], gaps, [u_pos.size]])
+
+        gated = preds if trend_dist50_min is None else np.where(d50_all[rows_mask] > float(trend_dist50_min), preds, -1.0)
+        dense_scores = np.full((len(unique_dates), len(exec_syms)), np.nan, dtype=float)
+        dense_scores[date_codes[rows_mask], row_sidx[rows_mask]] = gated
+
+        seg_rets: List[np.ndarray] = []
+        seg_rfs: List[np.ndarray] = []
+        for b_i in range(len(bounds) - 1):
+            sl = slice(int(bounds[b_i]), int(bounds[b_i + 1]))
+            seg_u = u_pos[sl]
+            seg_g = u_to_gidx[seg_u]
+            if seg_g.size < 3:
+                continue
+            sim = simulate_portfolio_from_panels(
+                seg_g,
+                open_arr,
+                close_arr,
+                adv_arr,
+                atr_arr,
+                dense_scores[seg_u],
+                horizon_days=horizon_days,
+                top_k=top_k,
+                tca_multiplier=tca_multiplier,
+                inv_vol_sizing=inv_vol_sizing,
+                initial_capital=initial_capital,
+                desk_cfg=desk_cfg,
+            )
+            if sim["daily_returns"].size > 0:
+                seg_rets.append(sim["daily_returns"])
+                seg_rfs.append(rf_arr[seg_g[1:]])
+
+        if not seg_rets:
+            return 0.0
+        r_cat = np.concatenate(seg_rets)
+        rf_cat = np.concatenate(seg_rfs)
+        if r_cat.size < 2:
+            return 0.0
+        std = float(np.std(r_cat, ddof=1))
+        if std <= 1e-12:
+            return 0.0
+        return float((np.mean(r_cat - rf_cat) / std) * math.sqrt(252.0))
+
     for s_idx, (tr_date_mask, te_date_mask) in enumerate(splits):
         tr_rows = tr_date_mask[date_codes]
         te_rows = te_date_mask[date_codes]
@@ -785,12 +1080,16 @@ def evaluate_candidates_cpcv(
             model.fit(x_tr, y_tr)
             pred_tr = model.predict(x_tr)
             pred_te = model.predict(x_te)
-            is_scores[s_idx, c_idx] = _score_predictions_by_date(
-                d_tr, y_tr, pred_tr, horizon_days=horizon_days, top_k=top_k, round_trip_cost_bps=round_trip_cost_bps
-            )
-            oos_scores[s_idx, c_idx] = _score_predictions_by_date(
-                d_te, y_te, pred_te, horizon_days=horizon_days, top_k=top_k, round_trip_cost_bps=round_trip_cost_bps
-            )
+            if use_portfolio_sim:
+                is_scores[s_idx, c_idx] = _score_mask_portfolio(tr_date_mask, pred_tr, tr_rows)
+                oos_scores[s_idx, c_idx] = _score_mask_portfolio(te_date_mask, pred_te, te_rows)
+            else:
+                is_scores[s_idx, c_idx] = _score_predictions_by_date(
+                    d_tr, y_tr, pred_tr, horizon_days=horizon_days, top_k=top_k, round_trip_cost_bps=round_trip_cost_bps
+                )
+                oos_scores[s_idx, c_idx] = _score_predictions_by_date(
+                    d_te, y_te, pred_te, horizon_days=horizon_days, top_k=top_k, round_trip_cost_bps=round_trip_cost_bps
+                )
 
     pbo = compute_pbo(is_scores, oos_scores)
     summaries: List[Dict[str, Any]] = []
@@ -814,6 +1113,9 @@ def evaluate_candidates_cpcv(
             "k_test_groups": int(k_test_groups),
             "purge_bars": int(eff_purge),
             "embargo_bars": int(eff_embargo),
+            "evaluation_mode": "aligned_daily_portfolio" if use_portfolio_sim else "period_block_proxy",
+            "tca_multiplier": float(tca_multiplier) if use_portfolio_sim else None,
+            "inv_vol_sizing": bool(inv_vol_sizing) if use_portfolio_sim else None,
             "mean_is_sharpe": round(mean_is, 6),
             "mean_oos_sharpe": round(mean_oos, 6),
             "median_oos_sharpe": round(median_oos, 6),

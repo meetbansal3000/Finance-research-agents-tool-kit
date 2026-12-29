@@ -8,11 +8,10 @@ Strict Holdout Integrity:
 - Zero same-bar lookahead: signals use strictly prior bars (`date < t`), entries/exits
   execute at bar `t` Open (09:35 ET), and mark-to-market occurs at bar `t` Close (16:00 ET).
 - Runs existing `AutoPortfolioManager` rules unchanged at 1.0x and 1.5x `TCAModelV2` friction.
-- Applies two harness-only (zero rule change) adaptations inside temporary context managers:
-  1. Advances `JournalGate`'s UTC wall clock to the simulated bar date so historical trades
-     are validated against simulated `today` instead of real-world 2026.
-  2. Computes pure-NumPy parity equivalents for `compute_technical_indicators` and
-     `GsQuantBridge.analyze_return_series` (verified on sample bar) to cut runtime ~5x.
+- Applies one harness-only (zero rule change) adaptation inside a temporary context manager:
+  Computes pure-NumPy parity equivalents for `compute_technical_indicators` and
+  `GsQuantBridge.analyze_return_series` (verified on sample bar) to cut runtime ~5x,
+  while `JournalGate` uses explicit `as_of=current_time` clock injection directly in production code.
 - Outputs `reports/baseline_scorecard_2016_2024.md`.
 """
 
@@ -37,7 +36,6 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from tools import auto_portfolio_manager as apm_mod
-from tools import journal_gate as jg_mod
 from tools import paper_trading as pt_mod
 from tools.auto_portfolio_manager import AutoPilotConfig, AutoPortfolioManager
 from tools.autopilot_technicals import (
@@ -398,9 +396,8 @@ def _temp_fast_write_json(path: str, payload: Any, *, allow_inplace_fallback: bo
 
 
 @contextmanager
-def _benchmark_harness(clock_box: List[datetime.datetime]) -> Iterator[None]:
-    """Patch JournalGate clock, accelerate pure-math helpers, and skip NTFS fsync in temp worker dir."""
-    orig_dt = jg_mod.datetime.datetime
+def _benchmark_harness() -> Iterator[None]:
+    """Accelerate pure-math helpers and skip NTFS fsync in temp worker dir."""
     orig_ind = apm_mod.compute_technical_indicators
     orig_sig = apm_mod.summarize_chart_signal
     orig_gs_cm = GsQuantBridge.analyze_return_series
@@ -408,13 +405,6 @@ def _benchmark_harness(clock_box: List[datetime.datetime]) -> Iterator[None]:
     orig_log = apm_mod._append_log_record
     orig_lock = pt_mod.FileLock
 
-    class _SimulatedDateTime(orig_dt):  # type: ignore[valid-type,misc]
-        @classmethod
-        def now(cls, tz: Any = None) -> datetime.datetime:
-            cur = clock_box[0]
-            return cur.astimezone(tz) if tz is not None else cur.replace(tzinfo=None)
-
-    jg_mod.datetime.datetime = _SimulatedDateTime  # type: ignore[misc]
     apm_mod.compute_technical_indicators = lambda df: df  # type: ignore[assignment]
     apm_mod.summarize_chart_signal = _fast_summarize_from_raw  # type: ignore[assignment]
     GsQuantBridge.analyze_return_series = _fast_gs_analyze  # type: ignore[method-assign]
@@ -424,7 +414,6 @@ def _benchmark_harness(clock_box: List[datetime.datetime]) -> Iterator[None]:
     try:
         yield
     finally:
-        jg_mod.datetime.datetime = orig_dt
         apm_mod.compute_technical_indicators = orig_ind
         apm_mod.summarize_chart_signal = orig_sig
         GsQuantBridge.analyze_return_series = orig_gs_cm  # type: ignore[method-assign]
@@ -450,7 +439,6 @@ def _run_single_scenario(tca_multiplier: float) -> Dict[str, Any]:
         idx = frames[s].index
         sym_pos_maps[s] = {ts: i for i, ts in enumerate(idx)}
 
-    clock_box = [dates[WARMUP_BARS].to_pydatetime().replace(tzinfo=datetime.timezone.utc)]
     equity_vals: List[float] = [INITIAL_CAPITAL]
     spy_vals: List[float] = [INITIAL_CAPITAL]
     equity_dates: List[pd.Timestamp] = [dates[WARMUP_BARS]]
@@ -494,10 +482,9 @@ def _run_single_scenario(tca_multiplier: float) -> Dict[str, Any]:
         )
         mgr.watchlist = syms
 
-        with _benchmark_harness(clock_box), _scaled_tca_v2(tca_multiplier):
+        with _benchmark_harness(), _scaled_tca_v2(tca_multiplier):
             for d_idx in range(WARMUP_BARS, len(dates)):
                 ts = dates[d_idx]
-                clock_box[0] = ts.to_pydatetime().replace(tzinfo=datetime.timezone.utc)
                 open_et = ts.to_pydatetime().replace(tzinfo=et_tz, hour=9, minute=35)
                 close_et = ts.to_pydatetime().replace(tzinfo=et_tz, hour=16, minute=0)
 
@@ -736,7 +723,7 @@ def _render_markdown(r10: Dict[str, Any], r15: Dict[str, Any]) -> str:
         "## Methodological & Audit Notes",
         "",
         "- **Holdout Lock:** `etf_daily.parquet` and `ff_factors_daily.parquet` were filtered to `<= 2024-12-31` immediately upon load and asserted via runtime check; **2025–2026 rows were never touched.**",
-        "- **Simulated `JournalGate` Clock:** `AutoPortfolioManager` enforces `enforce_journal_gate=True` on every order and sets `review_date = eff_now_et + offset`, whereas `tools/journal_gate.py` compares `review_date` against live UTC `datetime.now()`. Inside this script only, `JournalGate` sees the simulated bar date so all 4 fiduciary rules run identically to live trading without rejecting historical dates as \"in the past\". (Flagged as a latent backtester/production note; `tools/journal_gate.py` was not modified in Stage 5.)",
+        "- **Simulated `JournalGate` Clock:** `AutoPortfolioManager` enforces `enforce_journal_gate=True` on every order and sets `review_date = eff_now_et + offset` while passing `current_time=eff_now_et`, which `PaperTradingEngine` forwards via `JournalGate.validate_trade(..., as_of=current_time)` so all 4 fiduciary rules run deterministically against historical bar timestamps without wall-clock monkeypatching.",
         "- **Runtime Parity Acceleration:** `summarize_chart_signal(compute_technical_indicators(df), sym)` used an exact scalar NumPy rewrite asserted bit-for-bit equal to production `tools/autopilot_technicals.py`, `GsQuantBridge.analyze_return_series` used NumPy fallback parity (`annualized_vol_pct`, `max_drawdown_pct`, `var_95_daily_pct`, `beta_vs_benchmark`, `correlation_vs_benchmark` exact; `gs_sharpe` is unused when `enable_mc_decision_engine=True`), and single-threaded worker temp dirs skipped `FileLock`/`fsync`/`log.jsonl` overhead (no strategy rules altered).",
         "- **Configuration Parity:** Matches `WalkForwardBacktester.run_autopilot_walk_forward` defaults (`enable_tca_v2=True`, `enable_macro_regime_gate=False`, `enable_ai_committee_gate=False`, `enable_news_due_diligence=False`, `enforce_day_trader_skill=False`, `cash_reserve_usd=20,000`, `equity_stop_loss_pct=8.0`, `equity_take_profit_pct=18.0`).",
         "- **Bootstrap Spec:** Politis & Romano (1994) stationary block bootstrap (`block_size=15`, `n_boot=2000`, `seed=42`, average FF annualized `RF` over the evaluation window).",

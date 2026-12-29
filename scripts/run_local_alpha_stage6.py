@@ -45,15 +45,16 @@ from tools.calc.local_alpha_model import (
     ModelCandidate,
     build_model,
     build_training_panel,
+    compute_lagged_exec_inputs,
     compute_lagged_features,
     default_model_candidates,
     evaluate_candidates_cpcv,
     export_model_artifact,
     load_model_artifact,
+    simulate_portfolio_from_panels,
 )
 from tools.calc.walk_forward_backtest import calculate_institutional_metrics
 from tools.desk_config import DeskV2Config
-from tools.tca_model import TCAModelV2
 
 LOCKED_START = pd.Timestamp("2016-01-01")
 LOCKED_END = pd.Timestamp("2024-12-31")
@@ -65,6 +66,8 @@ WF_WARMUP_USABLE_DATES = 252
 PBO_GATE_MAX = 0.20
 ROUND_TRIP_COST_BPS_CPCV = 12.0
 TREND_DIST50_MIN = 0.0
+INV_VOL_SIZING = True
+CPCV_TCA_MULTIPLIER = 1.5
 
 
 def _load_lake(
@@ -94,32 +97,6 @@ def _load_lake(
     )
 
 
-def _compute_lagged_exec_inputs(etf_df: pd.DataFrame) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """Compute strictly lagged (t-1) 20d ADV and 14d ATR% for TCAModelV2 inputs."""
-    df = etf_df[["date", "symbol", "high", "low", "close", "volume"]].copy()
-    df["date"] = pd.to_datetime(df["date"]).dt.normalize()
-    df["symbol"] = df["symbol"].astype(str).str.upper()
-    df = df.sort_values(["date", "symbol"]).drop_duplicates(subset=["date", "symbol"], keep="last")
-
-    close = df.pivot(index="date", columns="symbol", values="close").sort_index().astype(float).shift(1)
-    high = df.pivot(index="date", columns="symbol", values="high").sort_index().astype(float).shift(1)
-    low = df.pivot(index="date", columns="symbol", values="low").sort_index().astype(float).shift(1)
-    vol = df.pivot(index="date", columns="symbol", values="volume").sort_index().astype(float).shift(1)
-
-    adv20 = vol.rolling(20, min_periods=5).mean().fillna(500_000.0)
-    prev_c = close.shift(1)
-    tr = pd.DataFrame(
-        np.fmax(
-            (high - low).to_numpy(dtype=float),
-            np.fmax((high - prev_c).abs().to_numpy(dtype=float), (low - prev_c).abs().to_numpy(dtype=float)),
-        ),
-        index=close.index,
-        columns=close.columns,
-    )
-    atr_pct = (tr.rolling(14, min_periods=5).mean() / close.clip(lower=1e-6) * 100.0).fillna(1.5).clip(0.2, 15.0)
-    return adv20, atr_pct
-
-
 def _simulate_daily_portfolio(
     etf_df: pd.DataFrame,
     scores_by_date: Dict[pd.Timestamp, pd.Series],
@@ -130,149 +107,58 @@ def _simulate_daily_portfolio(
     tca_multiplier: float = 1.0,
     top_k: int = TOP_K,
     horizon_days: int = HORIZON_DAYS,
+    inv_vol_sizing: bool = INV_VOL_SIZING,
     initial_capital: float = INITIAL_CAPITAL,
 ) -> Dict[str, Any]:
-    """Simulate a daily-MTM long-only top-K portfolio executing at Open with TCAModelV2 friction."""
+    """Simulate a daily-MTM long-only top-K portfolio executing at Open via shared panel engine."""
     df = etf_df[["date", "symbol", "open", "high", "low", "close", "volume"]].copy()
     df["date"] = pd.to_datetime(df["date"]).dt.normalize()
     df["symbol"] = df["symbol"].astype(str).str.upper()
     df = df[df["date"] <= eval_end].copy()
     open_w = df.pivot(index="date", columns="symbol", values="open").sort_index().astype(float)
     close_w = df.pivot(index="date", columns="symbol", values="close").sort_index().astype(float)
-    adv20_w, atr_pct_w = _compute_lagged_exec_inputs(df)
+    adv20_w, atr_pct_w = compute_lagged_exec_inputs(df)
 
-    eval_dates = [d for d in close_w.index if eval_start <= d <= eval_end]
-    if len(eval_dates) < 2:
+    all_dates = list(close_w.index)
+    all_syms = list(close_w.columns)
+    eval_pos = [i for i, d in enumerate(all_dates) if eval_start <= d <= eval_end]
+    if len(eval_pos) < 2:
         raise ValueError(f"Insufficient evaluation dates in [{eval_start.date()}, {eval_end.date()}].")
 
-    desk_cfg = DeskV2Config()
-    cash = float(initial_capital)
-    positions: Dict[str, float] = {}  # symbol -> shares
-    last_close: Dict[str, float] = {}
-    equity_curve: List[float] = []
-    daily_dates: List[pd.Timestamp] = []
-    total_tca_usd = 0.0
-    trades = 0
-    turnover_dollars = 0.0
-    round_trip_pnls: List[float] = []
-    entry_basis: Dict[str, float] = {}
+    eval_dates = [all_dates[i] for i in eval_pos]
+    sym_to_idx = {s: j for j, s in enumerate(all_syms)}
+    score_mat = np.full((len(eval_dates), len(all_syms)), np.nan, dtype=float)
+    rebal_mask = np.zeros(len(eval_dates), dtype=bool)
+    for step_i in range(0, len(eval_dates), max(1, horizon_days)):
+        d = eval_dates[step_i]
+        if d in scores_by_date:
+            rebal_mask[step_i] = True
+            for sym, val in scores_by_date[d].items():
+                s_idx = sym_to_idx.get(str(sym).upper())
+                if s_idx is not None and np.isfinite(val):
+                    score_mat[step_i, s_idx] = float(val)
 
-    # Rebalance at index 0, H, 2H, ... strictly using t-1 predictions stored in scores_by_date[d].
-    rebalance_set = {eval_dates[i] for i in range(0, len(eval_dates), max(1, horizon_days)) if eval_dates[i] in scores_by_date}
-
-    for d in eval_dates:
-        row_open = open_w.loc[d]
-        row_close = close_w.loc[d]
-        row_adv = adv20_w.loc[d]
-        row_vol = atr_pct_w.loc[d]
-
-        if d in rebalance_set:
-            preds = scores_by_date[d].dropna()
-            valid_syms = [
-                s for s in preds.index
-                if s in row_open.index and np.isfinite(row_open[s]) and float(row_open[s]) > 0.0
-            ]
-            pos_preds = preds.loc[valid_syms]
-            pos_preds = pos_preds[pos_preds > 0.0].sort_values(ascending=False)
-            targets = list(pos_preds.index[:top_k])
-
-            # Pre-trade equity marked at today's Open (fallback to last known Close).
-            pre_eq = cash
-            for sym, sh in positions.items():
-                px_o = float(row_open[sym]) if (sym in row_open.index and np.isfinite(row_open[sym]) and row_open[sym] > 0) else last_close.get(sym, 0.0)
-                pre_eq += sh * px_o
-
-            target_weight = 1.0 / float(top_k) if targets else 0.0
-            target_notional = {sym: pre_eq * target_weight for sym in targets}
-
-            # Step 1: Execute sells / reductions first to free cash.
-            for sym in sorted(list(positions.keys())):
-                sh_held = positions[sym]
-                px_o = float(row_open[sym]) if (sym in row_open.index and np.isfinite(row_open[sym]) and row_open[sym] > 0) else last_close.get(sym, 0.0)
-                if px_o <= 0.0:
-                    continue
-                desired_sh = math.floor(target_notional.get(sym, 0.0) / px_o)
-                sell_sh = sh_held - desired_sh
-                if sell_sh >= 1.0:
-                    tca = TCAModelV2.calculate_execution_costs(
-                        asset_class="Equities",
-                        side="SELL",
-                        quantity=sell_sh,
-                        price=px_o,
-                        daily_volatility_pct=float(row_vol.get(sym, 1.5)),
-                        average_daily_volume=float(row_adv.get(sym, 500_000.0)),
-                        config=desk_cfg,
-                    )
-                    fee = float(tca["total_friction_usd"]) * float(tca_multiplier)
-                    cash += sell_sh * px_o - fee
-                    total_tca_usd += fee
-                    turnover_dollars += sell_sh * px_o
-                    trades += 1
-                    avg_cost = entry_basis.get(sym, px_o)
-                    round_trip_pnls.append((px_o - avg_cost) * sell_sh - fee)
-                    rem = sh_held - sell_sh
-                    if rem < 1e-6:
-                        positions.pop(sym, None)
-                        entry_basis.pop(sym, None)
-                    else:
-                        positions[sym] = rem
-
-            # Step 2: Execute buys / additions with available cash.
-            for sym in targets:
-                px_o = float(row_open[sym])
-                sh_held = positions.get(sym, 0.0)
-                desired_sh = math.floor(target_notional[sym] / px_o)
-                buy_sh = desired_sh - sh_held
-                if buy_sh < 1.0:
-                    continue
-                # Estimate TCA once to ensure cash stays non-negative.
-                tca = TCAModelV2.calculate_execution_costs(
-                    asset_class="Equities",
-                    side="BUY",
-                    quantity=buy_sh,
-                    price=px_o,
-                    daily_volatility_pct=float(row_vol.get(sym, 1.5)),
-                    average_daily_volume=float(row_adv.get(sym, 500_000.0)),
-                    config=desk_cfg,
-                )
-                fee = float(tca["total_friction_usd"]) * float(tca_multiplier)
-                while buy_sh >= 1.0 and (buy_sh * px_o + fee) > cash:
-                    buy_sh -= 1.0
-                    if buy_sh < 1.0:
-                        break
-                    tca = TCAModelV2.calculate_execution_costs(
-                        asset_class="Equities",
-                        side="BUY",
-                        quantity=buy_sh,
-                        price=px_o,
-                        daily_volatility_pct=float(row_vol.get(sym, 1.5)),
-                        average_daily_volume=float(row_adv.get(sym, 500_000.0)),
-                        config=desk_cfg,
-                    )
-                    fee = float(tca["total_friction_usd"]) * float(tca_multiplier)
-                if buy_sh < 1.0:
-                    continue
-                cash -= buy_sh * px_o + fee
-                total_tca_usd += fee
-                turnover_dollars += buy_sh * px_o
-                trades += 1
-                prev_cost = entry_basis.get(sym, px_o)
-                new_sh = sh_held + buy_sh
-                entry_basis[sym] = (prev_cost * sh_held + (buy_sh * px_o + fee)) / new_sh
-                positions[sym] = new_sh
-
-        # Mark to market at Close.
-        eq_close = cash
-        for sym, sh in positions.items():
-            px_c = float(row_close[sym]) if (sym in row_close.index and np.isfinite(row_close[sym]) and row_close[sym] > 0) else last_close.get(sym, 0.0)
-            if px_c > 0.0:
-                last_close[sym] = px_c
-            eq_close += sh * last_close.get(sym, 0.0)
-        daily_dates.append(d)
-        equity_curve.append(eq_close)
-
-    eq_s = pd.Series(equity_curve, index=pd.DatetimeIndex(daily_dates), name="equity")
+    sim = simulate_portfolio_from_panels(
+        np.asarray(eval_pos, dtype=int),
+        open_w.to_numpy(dtype=float),
+        close_w.reindex(index=all_dates, columns=all_syms).to_numpy(dtype=float),
+        adv20_w.reindex(index=all_dates, columns=all_syms).fillna(500_000.0).to_numpy(dtype=float),
+        atr_pct_w.reindex(index=all_dates, columns=all_syms).fillna(1.5).to_numpy(dtype=float),
+        score_mat,
+        horizon_days=horizon_days,
+        top_k=top_k,
+        tca_multiplier=tca_multiplier,
+        inv_vol_sizing=inv_vol_sizing,
+        initial_capital=initial_capital,
+        rebalance_mask=rebal_mask,
+        desk_cfg=DeskV2Config(),
+    )
+    eq_s = pd.Series(sim["equity_curve"], index=pd.DatetimeIndex(eval_dates), name="equity")
     daily_rets = eq_s.pct_change().dropna()
+    round_trip_pnls = list(sim["round_trip_pnls"])
+    trades = int(sim["trades"])
+    total_tca_usd = float(sim["total_tca_usd"])
+    turnover_dollars = float(sim["turnover_dollars"])
 
     ff_sub = ff_df.copy()
     ff_sub["date"] = pd.to_datetime(ff_sub["date"]).dt.normalize()
@@ -373,6 +259,40 @@ def _score_with_trend_gate(model: Any, feat_df: pd.DataFrame) -> pd.Series:
     return pd.Series(gated, index=feat_df["symbol"].astype(str).to_numpy())
 
 
+def _score_xs_momentum_with_trend_gate(feat_df: pd.DataFrame) -> pd.Series:
+    """Zero-free-parameter cross-sectional 60d momentum benchmark with lagged 50-DMA gate."""
+    mom = feat_df["xs_mom_60d"].to_numpy(dtype=float)
+    trend_ok = feat_df["dist_50dma"].to_numpy(dtype=float) > TREND_DIST50_MIN
+    gated = np.where(trend_ok & (mom > 0.0), mom, -1.0)
+    return pd.Series(gated, index=feat_df["symbol"].astype(str).to_numpy())
+
+
+def _xs_momentum_oos_predictions(
+    panel_df: pd.DataFrame,
+    feat_all_df: pd.DataFrame,
+    *,
+    horizon_days: int = HORIZON_DAYS,
+    warmup_usable_dates: int = WF_WARMUP_USABLE_DATES,
+) -> Dict[pd.Timestamp, pd.Series]:
+    """Generate zero-parameter cross-sectional momentum scores on the exact WF rebalance grid."""
+    usable_dates = np.sort(panel_df["date"].unique())
+    feat_clean = feat_all_df.dropna(subset=list(FEATURE_NAMES)).copy()
+    feat_by_date: Dict[pd.Timestamp, pd.DataFrame] = {
+        pd.Timestamp(d): grp for d, grp in feat_clean.groupby("date", sort=True)
+    }
+    eval_dates = [pd.Timestamp(d) for d in usable_dates[warmup_usable_dates:]]
+    scores_by_date: Dict[pd.Timestamp, pd.Series] = {}
+    for i in range(0, len(eval_dates), max(1, horizon_days)):
+        rebal_d = eval_dates[i]
+        rebal_pos = int(np.searchsorted(usable_dates, np.datetime64(rebal_d)))
+        if rebal_pos - horizon_days < 20:
+            continue
+        feat_day = feat_by_date.get(rebal_d)
+        if feat_day is not None and not feat_day.empty:
+            scores_by_date[rebal_d] = _score_xs_momentum_with_trend_gate(feat_day)
+    return scores_by_date
+
+
 def _expanding_oos_predictions(
     panel_df: pd.DataFrame,
     feat_all_df: pd.DataFrame,
@@ -429,6 +349,8 @@ def _write_scorecard(
     train_meta: Dict[str, Any],
     wf_1x: Dict[str, Any],
     wf_15x: Dict[str, Any],
+    xs_mom_1x: Dict[str, Any],
+    xs_mom_15x: Dict[str, Any],
     spy_wf: Dict[str, Any],
     dsr_1x: Dict[str, float],
     dsr_15x: Dict[str, float],
@@ -444,7 +366,7 @@ def _write_scorecard(
         "# Meridian V2 Stage 6 — Local Regularized Alpha Model & Holdout Scorecard (2025–2026)",
         "",
         f"- **Generated (UTC):** {now_utc}",
-        f"- **Winning Model (CPCV Mean OOS Sharpe):** `{best_s['model_type']}` `{json.dumps(best_s['hyperparams'], sort_keys=True)}` (`horizon={HORIZON_DAYS}d`, `top_k={TOP_K}`)",
+        f"- **Winning Model (Aligned CPCV Mean OOS Sharpe):** `{best_s['model_type']}` `{json.dumps(best_s['hyperparams'], sort_keys=True)}` (`horizon={HORIZON_DAYS}d`, `top_k={TOP_K}`, `sizing=inv_atr_14d`)",
         f"- **Frozen Artifact:** `config/local_alpha_weights.json` (`sha256={artifact['artifact_sha256'][:16]}...`)",
         f"- **Trial Ledger (`data/lake/experiment_trials.jsonl`):** `{cpcv_res['n_trials_logged_run']}` trials logged this run | **`N_trials={cpcv_res['n_trials_total']}` cumulative**",
         f"- **Macro Features:** `VIXCLS` available=`{train_meta['vix_available']}`, `T10Y2Y` available=`{train_meta['macro_t10y2y_available']}`",
@@ -477,23 +399,25 @@ def _write_scorecard(
         "",
         f"## 3. 2016–2024 Expanding-Window OOS Performance (`{wf_1x['eval_start']}` to `{wf_1x['eval_end']}`, `{wf_1x['n_days']}` Days)",
         "",
-        "| Metric | Local Alpha (`1.0x` TCA) | Local Alpha (`1.5x` TCA) | SPY Buy & Hold |",
-        "| :--- | ---: | ---: | ---: |",
-        f"| Ending Equity (`$200,000` start) | ${wf_1x['ending_equity']:,.2f} | ${wf_15x['ending_equity']:,.2f} | ${spy_wf['ending_equity']:,.2f} |",
-        f"| Total Return | {wf_1x['total_return_pct']:+.2f}% | {wf_15x['total_return_pct']:+.2f}% | {spy_wf['total_return_pct']:+.2f}% |",
-        f"| CAGR | {wf_1x['cagr_pct']:+.2f}% | {wf_15x['cagr_pct']:+.2f}% | {spy_wf['cagr_pct']:+.2f}% |",
-        f"| Annualized Volatility | {wf_1x['annualized_vol_pct']:.2f}% | {wf_15x['annualized_vol_pct']:.2f}% | — |",
-        f"| Net Sharpe (vs. FF RF) | {wf_1x['net_sharpe']:.2f} | {wf_15x['net_sharpe']:.2f} | {spy_wf['net_sharpe']:.2f} |",
-        f"| Sharpe 95% Bootstrap CI | [{wf_1x['bootstrap']['sharpe_ci_low']:.2f}, {wf_1x['bootstrap']['sharpe_ci_high']:.2f}] | [{wf_15x['bootstrap']['sharpe_ci_low']:.2f}, {wf_15x['bootstrap']['sharpe_ci_high']:.2f}] | — |",
-        f"| Sortino / Calmar | {wf_1x['sortino_ratio']:.2f} / {wf_1x['calmar_ratio']:.2f} | {wf_15x['sortino_ratio']:.2f} / {wf_15x['calmar_ratio']:.2f} | — |",
-        f"| Max Drawdown | {wf_1x['max_drawdown_pct']:.2f}% | {wf_15x['max_drawdown_pct']:.2f}% | {spy_wf['max_drawdown_pct']:.2f}% |",
-        f"| Max DD 95% Bootstrap CI | [{wf_1x['bootstrap']['max_drawdown_pct_ci_low']:.2f}%, {wf_1x['bootstrap']['max_drawdown_pct_ci_high']:.2f}%] | [{wf_15x['bootstrap']['max_drawdown_pct_ci_low']:.2f}%, {wf_15x['bootstrap']['max_drawdown_pct_ci_high']:.2f}%] | — |",
-        f"| Trades / Win Rate / Profit Factor | {wf_1x['trades']} / {wf_1x['win_rate_pct']:.1f}% / {_fmt_pf(wf_1x['profit_factor'])} | {wf_15x['trades']} / {wf_15x['win_rate_pct']:.1f}% / {_fmt_pf(wf_15x['profit_factor'])} | — |",
-        f"| Total TCA Friction Paid | ${wf_1x['total_tca_usd']:,.2f} | ${wf_15x['total_tca_usd']:,.2f} | $0.00 |",
-        f"| Carhart 4-Factor Alpha (OLS `t`, `p`) | {wf_1x['factor_alpha']['alpha_pct']:+.2f}% ({wf_1x['factor_alpha']['alpha_tstat']:+.2f}, {wf_1x['factor_alpha']['alpha_pvalue']:.4f}) | {wf_15x['factor_alpha']['alpha_pct']:+.2f}% ({wf_15x['factor_alpha']['alpha_tstat']:+.2f}, {wf_15x['factor_alpha']['alpha_pvalue']:.4f}) | {spy_wf['factor_alpha']['alpha_pct']:+.2f}% ({spy_wf['factor_alpha']['alpha_tstat']:+.2f}, {spy_wf['factor_alpha']['alpha_pvalue']:.4f}) |",
-        f"| Alpha HAC `t-stat` (`p-value`) | {wf_1x['factor_alpha']['alpha_tstat_hac']:+.2f} ({wf_1x['factor_alpha']['alpha_pvalue_hac']:.4f}) | {wf_15x['factor_alpha']['alpha_tstat_hac']:+.2f} ({wf_15x['factor_alpha']['alpha_pvalue_hac']:.4f}) | {spy_wf['factor_alpha']['alpha_tstat_hac']:+.2f} ({spy_wf['factor_alpha']['alpha_pvalue_hac']:.4f}) |",
-        f"| Mkt-RF Beta / `R²` | {wf_1x['factor_alpha']['mkt_beta']:.3f} / {wf_1x['factor_alpha']['r_squared']:.3f} | {wf_15x['factor_alpha']['mkt_beta']:.3f} / {wf_15x['factor_alpha']['r_squared']:.3f} | {spy_wf['factor_alpha']['mkt_beta']:.3f} / {spy_wf['factor_alpha']['r_squared']:.3f} |",
-        f"| DSR (`N_trials={cpcv_res['n_trials_total']}` from JSONL) | {dsr_1x['dsr']:.4f} (SR*={dsr_1x['expected_max_sharpe']:.2f}) | {dsr_15x['dsr']:.4f} (SR*={dsr_15x['expected_max_sharpe']:.2f}) | — |",
+        "| Metric | Local Alpha (`1.0x` TCA) | Local Alpha (`1.5x` TCA) | XS Mom+InvVol (`1.5x` TCA) | SPY Buy & Hold |",
+        "| :--- | ---: | ---: | ---: | ---: |",
+        f"| Ending Equity (`$200,000` start) | ${wf_1x['ending_equity']:,.2f} | ${wf_15x['ending_equity']:,.2f} | ${xs_mom_15x['ending_equity']:,.2f} | ${spy_wf['ending_equity']:,.2f} |",
+        f"| Total Return | {wf_1x['total_return_pct']:+.2f}% | {wf_15x['total_return_pct']:+.2f}% | {xs_mom_15x['total_return_pct']:+.2f}% | {spy_wf['total_return_pct']:+.2f}% |",
+        f"| CAGR | {wf_1x['cagr_pct']:+.2f}% | {wf_15x['cagr_pct']:+.2f}% | {xs_mom_15x['cagr_pct']:+.2f}% | {spy_wf['cagr_pct']:+.2f}% |",
+        f"| Annualized Volatility | {wf_1x['annualized_vol_pct']:.2f}% | {wf_15x['annualized_vol_pct']:.2f}% | {xs_mom_15x['annualized_vol_pct']:.2f}% | — |",
+        f"| Net Sharpe (vs. FF RF) | {wf_1x['net_sharpe']:.2f} | {wf_15x['net_sharpe']:.2f} | {xs_mom_15x['net_sharpe']:.2f} | {spy_wf['net_sharpe']:.2f} |",
+        f"| Sharpe 95% Bootstrap CI | [{wf_1x['bootstrap']['sharpe_ci_low']:.2f}, {wf_1x['bootstrap']['sharpe_ci_high']:.2f}] | [{wf_15x['bootstrap']['sharpe_ci_low']:.2f}, {wf_15x['bootstrap']['sharpe_ci_high']:.2f}] | [{xs_mom_15x['bootstrap']['sharpe_ci_low']:.2f}, {xs_mom_15x['bootstrap']['sharpe_ci_high']:.2f}] | — |",
+        f"| Sortino / Calmar | {wf_1x['sortino_ratio']:.2f} / {wf_1x['calmar_ratio']:.2f} | {wf_15x['sortino_ratio']:.2f} / {wf_15x['calmar_ratio']:.2f} | {xs_mom_15x['sortino_ratio']:.2f} / {xs_mom_15x['calmar_ratio']:.2f} | — |",
+        f"| Max Drawdown | {wf_1x['max_drawdown_pct']:.2f}% | {wf_15x['max_drawdown_pct']:.2f}% | {xs_mom_15x['max_drawdown_pct']:.2f}% | {spy_wf['max_drawdown_pct']:.2f}% |",
+        f"| Max DD 95% Bootstrap CI | [{wf_1x['bootstrap']['max_drawdown_pct_ci_low']:.2f}%, {wf_1x['bootstrap']['max_drawdown_pct_ci_high']:.2f}%] | [{wf_15x['bootstrap']['max_drawdown_pct_ci_low']:.2f}%, {wf_15x['bootstrap']['max_drawdown_pct_ci_high']:.2f}%] | [{xs_mom_15x['bootstrap']['max_drawdown_pct_ci_low']:.2f}%, {xs_mom_15x['bootstrap']['max_drawdown_pct_ci_high']:.2f}%] | — |",
+        f"| Trades / Win Rate / Profit Factor | {wf_1x['trades']} / {wf_1x['win_rate_pct']:.1f}% / {_fmt_pf(wf_1x['profit_factor'])} | {wf_15x['trades']} / {wf_15x['win_rate_pct']:.1f}% / {_fmt_pf(wf_15x['profit_factor'])} | {xs_mom_15x['trades']} / {xs_mom_15x['win_rate_pct']:.1f}% / {_fmt_pf(xs_mom_15x['profit_factor'])} | — |",
+        f"| Total TCA Friction Paid | ${wf_1x['total_tca_usd']:,.2f} | ${wf_15x['total_tca_usd']:,.2f} | ${xs_mom_15x['total_tca_usd']:,.2f} | $0.00 |",
+        f"| Carhart 4-Factor Alpha (OLS `t`, `p`) | {wf_1x['factor_alpha']['alpha_pct']:+.2f}% ({wf_1x['factor_alpha']['alpha_tstat']:+.2f}, {wf_1x['factor_alpha']['alpha_pvalue']:.4f}) | {wf_15x['factor_alpha']['alpha_pct']:+.2f}% ({wf_15x['factor_alpha']['alpha_tstat']:+.2f}, {wf_15x['factor_alpha']['alpha_pvalue']:.4f}) | {xs_mom_15x['factor_alpha']['alpha_pct']:+.2f}% ({xs_mom_15x['factor_alpha']['alpha_tstat']:+.2f}, {xs_mom_15x['factor_alpha']['alpha_pvalue']:.4f}) | {spy_wf['factor_alpha']['alpha_pct']:+.2f}% ({spy_wf['factor_alpha']['alpha_tstat']:+.2f}, {spy_wf['factor_alpha']['alpha_pvalue']:.4f}) |",
+        f"| Alpha HAC `t-stat` (`p-value`) | {wf_1x['factor_alpha']['alpha_tstat_hac']:+.2f} ({wf_1x['factor_alpha']['alpha_pvalue_hac']:.4f}) | {wf_15x['factor_alpha']['alpha_tstat_hac']:+.2f} ({wf_15x['factor_alpha']['alpha_pvalue_hac']:.4f}) | {xs_mom_15x['factor_alpha']['alpha_tstat_hac']:+.2f} ({xs_mom_15x['factor_alpha']['alpha_pvalue_hac']:.4f}) | {spy_wf['factor_alpha']['alpha_tstat_hac']:+.2f} ({spy_wf['factor_alpha']['alpha_pvalue_hac']:.4f}) |",
+        f"| Mkt-RF Beta / `R²` | {wf_1x['factor_alpha']['mkt_beta']:.3f} / {wf_1x['factor_alpha']['r_squared']:.3f} | {wf_15x['factor_alpha']['mkt_beta']:.3f} / {wf_15x['factor_alpha']['r_squared']:.3f} | {xs_mom_15x['factor_alpha']['mkt_beta']:.3f} / {xs_mom_15x['factor_alpha']['r_squared']:.3f} | {spy_wf['factor_alpha']['mkt_beta']:.3f} / {spy_wf['factor_alpha']['r_squared']:.3f} |",
+        f"| DSR (`N_trials={cpcv_res['n_trials_total']}` from JSONL) | {dsr_1x['dsr']:.4f} (SR*={dsr_1x['expected_max_sharpe']:.2f}) | {dsr_15x['dsr']:.4f} (SR*={dsr_15x['expected_max_sharpe']:.2f}) | — | — |",
+        "",
+        f"*(Zero-parameter XS Momentum + InvVol `1.0x` TCA reference: Return `{xs_mom_1x['total_return_pct']:+.2f}%`, Net Sharpe `{xs_mom_1x['net_sharpe']:.2f}`, Max DD `{xs_mom_1x['max_drawdown_pct']:.2f}%`, Carhart Alpha `{xs_mom_1x['factor_alpha']['alpha_pct']:+.2f}%`.)*",
         "",
         "## 4. 2025–2026 Holdout Evaluation",
         "",
@@ -572,7 +496,7 @@ def main() -> int:
     )
     feat_locked, _ = compute_lagged_features(etf_locked, macro_locked, end_date=LOCKED_END)
 
-    # 2. Evaluate compact regularized candidate grid under date-level CPCV (45 splits).
+    # 2. Evaluate simplified regularized linear candidate grid under aligned daily CPCV (45 splits).
     candidates = default_model_candidates()
     cpcv_res = evaluate_candidates_cpcv(
         train_panel,
@@ -585,6 +509,12 @@ def main() -> int:
         embargo_bars=HORIZON_DAYS,
         top_k=TOP_K,
         round_trip_cost_bps=ROUND_TRIP_COST_BPS_CPCV,
+        etf_df=etf_locked,
+        ff_factors_df=ff_locked,
+        tca_multiplier=CPCV_TCA_MULTIPLIER,
+        trend_dist50_min=TREND_DIST50_MIN,
+        inv_vol_sizing=INV_VOL_SIZING,
+        initial_capital=INITIAL_CAPITAL,
         trials_log_path=trials_log_path,
         holdout_locked=True,
     )
@@ -599,10 +529,22 @@ def main() -> int:
         warmup_usable_dates=WF_WARMUP_USABLE_DATES,
     )
     wf_1x = _simulate_daily_portfolio(
-        etf_locked, oos_scores, ff_locked, eval_start=wf_start, eval_end=wf_end, tca_multiplier=1.0
+        etf_locked, oos_scores, ff_locked, eval_start=wf_start, eval_end=wf_end, tca_multiplier=1.0, inv_vol_sizing=INV_VOL_SIZING
     )
     wf_15x = _simulate_daily_portfolio(
-        etf_locked, oos_scores, ff_locked, eval_start=wf_start, eval_end=wf_end, tca_multiplier=1.5
+        etf_locked, oos_scores, ff_locked, eval_start=wf_start, eval_end=wf_end, tca_multiplier=1.5, inv_vol_sizing=INV_VOL_SIZING
+    )
+    xs_mom_scores = _xs_momentum_oos_predictions(
+        train_panel,
+        feat_locked,
+        horizon_days=HORIZON_DAYS,
+        warmup_usable_dates=WF_WARMUP_USABLE_DATES,
+    )
+    xs_mom_1x = _simulate_daily_portfolio(
+        etf_locked, xs_mom_scores, ff_locked, eval_start=wf_start, eval_end=wf_end, tca_multiplier=1.0, inv_vol_sizing=INV_VOL_SIZING
+    )
+    xs_mom_15x = _simulate_daily_portfolio(
+        etf_locked, xs_mom_scores, ff_locked, eval_start=wf_start, eval_end=wf_end, tca_multiplier=1.5, inv_vol_sizing=INV_VOL_SIZING
     )
     spy_wf = _spy_buy_and_hold(etf_locked, ff_locked, eval_start=wf_start, eval_end=wf_end)
 
@@ -656,24 +598,44 @@ def main() -> int:
         "n_trials_logged_run": cpcv_res["n_trials_logged_run"],
         "n_trials_total": n_trials_total,
         "pbo": round(float(cpcv_res["pbo"]), 6),
+        "cpcv_evaluation_mode": cpcv_res["best_summary"].get("evaluation_mode", "aligned_daily_portfolio"),
+        "cpcv_tca_multiplier": CPCV_TCA_MULTIPLIER,
+        "inv_vol_sizing": INV_VOL_SIZING,
         "cpcv_mean_is_sharpe": cpcv_res["best_summary"]["mean_is_sharpe"],
         "cpcv_mean_oos_sharpe": cpcv_res["best_summary"]["mean_oos_sharpe"],
+        "cpcv_median_oos_sharpe": cpcv_res["best_summary"]["median_oos_sharpe"],
+        "cpcv_oos_positive_split_pct": cpcv_res["best_summary"]["oos_positive_split_pct"],
         "wf_window": {"start": wf_1x["eval_start"], "end": wf_1x["eval_end"], "n_days": wf_1x["n_days"]},
         "wf_1_0x": {
             "total_return_pct": wf_1x["total_return_pct"],
+            "cagr_pct": wf_1x["cagr_pct"],
             "net_sharpe": wf_1x["net_sharpe"],
             "max_drawdown_pct": wf_1x["max_drawdown_pct"],
             "alpha_pct": round(float(wf_1x["factor_alpha"]["alpha_pct"]), 4),
             "alpha_tstat": round(float(wf_1x["factor_alpha"]["alpha_tstat"]), 4),
+            "alpha_tstat_hac": round(float(wf_1x["factor_alpha"]["alpha_tstat_hac"]), 4),
+            "mkt_beta": round(float(wf_1x["factor_alpha"]["mkt_beta"]), 4),
             "dsr": round(float(dsr_1x["dsr"]), 6),
         },
         "wf_1_5x": {
             "total_return_pct": wf_15x["total_return_pct"],
+            "cagr_pct": wf_15x["cagr_pct"],
             "net_sharpe": wf_15x["net_sharpe"],
             "max_drawdown_pct": wf_15x["max_drawdown_pct"],
             "alpha_pct": round(float(wf_15x["factor_alpha"]["alpha_pct"]), 4),
             "alpha_tstat": round(float(wf_15x["factor_alpha"]["alpha_tstat"]), 4),
+            "alpha_tstat_hac": round(float(wf_15x["factor_alpha"]["alpha_tstat_hac"]), 4),
+            "mkt_beta": round(float(wf_15x["factor_alpha"]["mkt_beta"]), 4),
             "dsr": round(float(dsr_15x["dsr"]), 6),
+        },
+        "xs_momentum_inv_vol_1_5x": {
+            "total_return_pct": xs_mom_15x["total_return_pct"],
+            "cagr_pct": xs_mom_15x["cagr_pct"],
+            "net_sharpe": xs_mom_15x["net_sharpe"],
+            "max_drawdown_pct": xs_mom_15x["max_drawdown_pct"],
+            "alpha_pct": round(float(xs_mom_15x["factor_alpha"]["alpha_pct"]), 4),
+            "alpha_tstat": round(float(xs_mom_15x["factor_alpha"]["alpha_tstat"]), 4),
+            "mkt_beta": round(float(xs_mom_15x["factor_alpha"]["mkt_beta"]), 4),
         },
     }
     artifact = export_model_artifact(
@@ -723,6 +685,8 @@ def main() -> int:
         train_meta=train_meta,
         wf_1x=wf_1x,
         wf_15x=wf_15x,
+        xs_mom_1x=xs_mom_1x,
+        xs_mom_15x=xs_mom_15x,
         spy_wf=spy_wf,
         dsr_1x=dsr_1x,
         dsr_15x=dsr_15x,
@@ -737,8 +701,10 @@ def main() -> int:
         "winner": {"model_type": winner.model_type, "hyperparams": winner.hyperparams},
         "pbo": round(float(cpcv_res["pbo"]), 6),
         "n_trials_total": n_trials_total,
+        "cpcv_best": cpcv_res["best_summary"],
         "wf_1x": validation_summary["wf_1_0x"],
         "wf_15x": validation_summary["wf_1_5x"],
+        "xs_momentum_inv_vol_15x": validation_summary["xs_momentum_inv_vol_1_5x"],
         "gate": gate,
         "holdout_status": "UNLOCKED_EVALUATED" if gate["passed"] else "LOCKED",
         "holdout_1x": (
