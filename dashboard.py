@@ -13,6 +13,8 @@ import sys
 import datetime
 import json
 import glob
+import hashlib
+import html
 import re
 import pandas as pd
 import numpy as np
@@ -34,6 +36,7 @@ from tools.ticker_search import (
     compute_ticker_scorecard_metrics,
     DEFAULT_WATCHLIST
 )
+from tools.broker_client import AlpacaBrokerClient
 from tools.paper_trading import get_paper_trading_engine
 
 from tools.tradingview import (
@@ -71,6 +74,32 @@ except ImportError:
     HAS_STREAMLIT = False
 
 
+def _normalize_alpaca_env_aliases() -> None:
+    """Map ALPACA_API_KEY / ALPACA_SECRET_KEY / ALPACA_BASE_URL aliases cleanly to APCA_* (and vice-versa)."""
+    apca_key = os.environ.get("APCA_API_KEY_ID", "").strip()
+    alpaca_key = os.environ.get("ALPACA_API_KEY", "").strip()
+    if not apca_key and alpaca_key:
+        os.environ["APCA_API_KEY_ID"] = alpaca_key
+    elif apca_key and not alpaca_key:
+        os.environ["ALPACA_API_KEY"] = apca_key
+
+    apca_sec = os.environ.get("APCA_API_SECRET_KEY", "").strip()
+    alpaca_sec = os.environ.get("ALPACA_SECRET_KEY", "").strip()
+    if not apca_sec and alpaca_sec:
+        os.environ["APCA_API_SECRET_KEY"] = alpaca_sec
+    elif apca_sec and not alpaca_sec:
+        os.environ["ALPACA_SECRET_KEY"] = apca_sec
+
+    apca_url = os.environ.get("APCA_API_BASE_URL", "").strip()
+    alpaca_url = (
+        os.environ.get("ALPACA_API_BASE_URL")
+        or os.environ.get("ALPACA_BASE_URL")
+        or ""
+    ).strip()
+    if not apca_url and alpaca_url:
+        os.environ["APCA_API_BASE_URL"] = alpaca_url
+
+
 def _bootstrap_secrets_into_env() -> None:
     """Load local .env and bridge Streamlit st.secrets into os.environ (never hardcoding keys in code/Git)."""
     try:
@@ -81,56 +110,60 @@ def _bootstrap_secrets_into_env() -> None:
     except Exception:
         pass
 
-    if not HAS_STREAMLIT:
-        return
+    if HAS_STREAMLIT:
+        secret_keys = (
+            "NVIDIA_API_KEY",
+            "NVIDIA_API_KEYS",
+            "NVIDIA_PARSE_API_KEY",
+            "NVAPI_KEY",
+            "NVIDIA_BASE_URL",
+            "NVIDIA_MODEL",
+            "ENABLE_NVIDIA_AGENTS",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "SEC_EDGAR_USER_AGENT",
+            "FRED_API_KEY",
+            "FINNHUB_API_KEY",
+            "FMP_API_KEY",
+            "ALPHA_VANTAGE_API_KEY",
+            "X_AUTH_TOKEN",
+            "X_CT0",
+            "MARKETAUX_API_KEY",
+            "SUPABASE_URL",
+            "SUPABASE_SERVICE_ROLE_KEY",
+            "SUPABASE_KEY",
+            "AI_GATEWAY_API_KEY",
+            "VERCEL_AI_GATEWAY_BASE_URL",
+            "VERCEL_FREE_MODEL",
+            "DEEP_RESEARCHER_SERVER_URL",
+            "CHARTQA_DATA_DIR",
+            "APCA_API_KEY_ID",
+            "APCA_API_SECRET_KEY",
+            "APCA_API_BASE_URL",
+            "ALPACA_API_KEY",
+            "ALPACA_SECRET_KEY",
+            "ALPACA_API_BASE_URL",
+            "ALPACA_BASE_URL",
+        )
+        try:
+            for k in secret_keys:
+                if not os.environ.get(k) and k in st.secrets:
+                    val = str(st.secrets[k] or "").strip()
+                    if val:
+                        os.environ[k] = val
+        except Exception:
+            pass
 
-    secret_keys = (
-        "NVIDIA_API_KEY",
-        "NVIDIA_API_KEYS",
-        "NVIDIA_PARSE_API_KEY",
-        "NVAPI_KEY",
-        "NVIDIA_BASE_URL",
-        "NVIDIA_MODEL",
-        "ENABLE_NVIDIA_AGENTS",
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-        "SEC_EDGAR_USER_AGENT",
-        "FRED_API_KEY",
-        "FINNHUB_API_KEY",
-        "FMP_API_KEY",
-        "ALPHA_VANTAGE_API_KEY",
-        "X_AUTH_TOKEN",
-        "X_CT0",
-        "MARKETAUX_API_KEY",
-        "SUPABASE_URL",
-        "SUPABASE_SERVICE_ROLE_KEY",
-        "SUPABASE_KEY",
-        "AI_GATEWAY_API_KEY",
-        "VERCEL_AI_GATEWAY_BASE_URL",
-        "VERCEL_FREE_MODEL",
-        "DEEP_RESEARCHER_SERVER_URL",
-        "CHARTQA_DATA_DIR",
-        "APCA_API_KEY_ID",
-        "APCA_API_SECRET_KEY",
-        "APCA_API_BASE_URL",
-    )
-    try:
-        for k in secret_keys:
-            if not os.environ.get(k) and k in st.secrets:
-                val = str(st.secrets[k] or "").strip()
-                if val:
-                    os.environ[k] = val
-    except Exception:
-        pass
+        # Re-apply any keys entered in the current interactive browser session
+        try:
+            for k in secret_keys:
+                ss_key = f"_user_secret_{k}"
+                if ss_key in st.session_state and str(st.session_state[ss_key] or "").strip():
+                    os.environ[k] = str(st.session_state[ss_key]).strip()
+        except Exception:
+            pass
 
-    # Re-apply any keys entered in the current interactive browser session
-    try:
-        for k in secret_keys:
-            ss_key = f"_user_secret_{k}"
-            if ss_key in st.session_state and str(st.session_state[ss_key] or "").strip():
-                os.environ[k] = str(st.session_state[ss_key]).strip()
-    except Exception:
-        pass
+    _normalize_alpaca_env_aliases()
 
 
 _bootstrap_secrets_into_env()
@@ -675,10 +708,132 @@ def _render_stock_liquidity_strip(symbol: str, order_shares: float = 0.0) -> Non
     )
 
 
+@st.cache_data(ttl=30, show_spinner=False)
+def _cached_fetch_alpaca_paper_account(env_fingerprint: str, timeout_seconds: float = 3.0) -> dict:
+    """Short-TTL (30s) cached Alpaca Paper account lookup with strict timeout and graceful fallback."""
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+
+    client = AlpacaBrokerClient(is_paper=True)
+    if not client.is_configured:
+        return {
+            "configured": False,
+            "connected": False,
+            "status": "NOT_CONFIGURED",
+            "broker": "Alpaca Paper",
+            "equity_usd": 0.0,
+            "cash_usd": 0.0,
+            "buying_power_usd": 0.0,
+            "base_url": client.base_url,
+            "error": "",
+        }
+
+    pool = ThreadPoolExecutor(max_workers=1)
+    fut = pool.submit(client.get_account)
+    try:
+        acct = fut.result(timeout=max(0.5, float(timeout_seconds)))
+    except FuturesTimeoutError:
+        pool.shutdown(wait=False, cancel_futures=True)
+        return {
+            "configured": True,
+            "connected": False,
+            "status": "TIMEOUT",
+            "broker": "Alpaca Paper",
+            "equity_usd": 0.0,
+            "cash_usd": 0.0,
+            "buying_power_usd": 0.0,
+            "base_url": client.base_url,
+            "error": f"Timed out after {float(timeout_seconds):.1f}s",
+        }
+    except Exception as exc:
+        pool.shutdown(wait=False, cancel_futures=True)
+        return {
+            "configured": True,
+            "connected": False,
+            "status": "CONNECTION_ERROR",
+            "broker": "Alpaca Paper",
+            "equity_usd": 0.0,
+            "cash_usd": 0.0,
+            "buying_power_usd": 0.0,
+            "base_url": client.base_url,
+            "error": str(exc),
+        }
+    finally:
+        pool.shutdown(wait=False)
+
+    raw_status = str(acct.get("status") or "UNKNOWN").upper()
+    is_connected = bool(acct.get("configured", True)) and raw_status not in (
+        "CONNECTION_ERROR",
+        "SIMULATED_ACTIVE",
+        "TIMEOUT",
+    )
+    return {
+        "configured": True,
+        "connected": is_connected,
+        "status": raw_status,
+        "broker": str(acct.get("broker") or "Alpaca Markets"),
+        "equity_usd": float(acct.get("equity_usd") or 0.0),
+        "cash_usd": float(acct.get("cash_usd") or 0.0),
+        "buying_power_usd": float(acct.get("buying_power_usd") or 0.0),
+        "base_url": client.base_url,
+        "error": str(acct.get("error") or ""),
+    }
+
+
+def get_alpaca_paper_status(timeout_seconds: float = 3.0) -> dict:
+    """Resolve live Alpaca Paper account/connection status without network calls when unconfigured."""
+    _normalize_alpaca_env_aliases()
+    client = AlpacaBrokerClient(is_paper=True)
+    if not client.is_configured:
+        return {
+            "configured": False,
+            "connected": False,
+            "status": "NOT_CONFIGURED",
+            "broker": "Alpaca Paper",
+            "equity_usd": 0.0,
+            "cash_usd": 0.0,
+            "buying_power_usd": 0.0,
+            "base_url": client.base_url,
+            "error": "",
+        }
+    sig_src = f"{client.api_key}:{client.secret_key}:{client.base_url}"
+    env_fp = hashlib.sha256(sig_src.encode("utf-8")).hexdigest()[:12]
+    return _cached_fetch_alpaca_paper_account(env_fp, timeout_seconds=timeout_seconds)
+
+
+def format_alpaca_command_bar_html(alpaca_status: dict) -> str:
+    """Render the Alpaca Paper connection/equity segment for the global top command bar."""
+    st_info = alpaca_status or {}
+    if st_info.get("connected"):
+        eq = float(st_info.get("equity_usd") or 0.0)
+        st_lbl = html.escape(str(st_info.get("status") or "ACTIVE"))
+        return (
+            "<div>"
+            '<span style="color:#64748B; font-weight:600;">ALPACA PAPER:</span>'
+            f'<span style="color:#F8FAFC; font-family:var(--font-mono); font-weight:700; margin-left:4px;">${eq:,.2f}</span>'
+            f'<span style="color:#10B981; font-weight:700; margin-left:6px;">● {st_lbl}</span>'
+            "</div>"
+        )
+    if st_info.get("configured"):
+        st_lbl = html.escape(str(st_info.get("status") or "OFFLINE"))
+        return (
+            "<div>"
+            '<span style="color:#64748B; font-weight:600;">ALPACA PAPER:</span>'
+            f'<span style="color:#F59E0B; font-weight:700; margin-left:4px;">● {st_lbl}</span>'
+            "</div>"
+        )
+    return (
+        "<div>"
+        '<span style="color:#64748B; font-weight:600;">ALPACA PAPER:</span>'
+        '<span style="color:#64748B; font-weight:600; margin-left:4px;">NOT CONFIGURED</span>'
+        "</div>"
+    )
+
+
 def _refresh_live_market_caches() -> None:
     """Clear Streamlit quote/price caches and disk quote cache entries on user refresh."""
     for fn_name in (
         "get_cached_fast_quotes",
+        "_cached_fetch_alpaca_paper_account",
         "get_dcf_company_profile",
         "load_historical_prices",
         "get_agent_and_market_prediction",
@@ -1228,6 +1383,19 @@ try:
 except Exception:
     st.sidebar.caption("💾 Storage: **Local SQLite**")
 
+try:
+    _sb_alpaca = get_alpaca_paper_status()
+    if _sb_alpaca.get("connected"):
+        st.sidebar.caption(
+            f"🦙 Alpaca Paper: **{_sb_alpaca.get('status', 'ACTIVE')}** (`${float(_sb_alpaca.get('equity_usd') or 0.0):,.2f}`)"
+        )
+    elif _sb_alpaca.get("configured"):
+        st.sidebar.caption(f"🟡 Alpaca Paper: **{_sb_alpaca.get('status', 'OFFLINE')}**")
+    else:
+        st.sidebar.caption("⚪ Alpaca Paper: **Not Configured**")
+except Exception:
+    pass
+
 
 # =============================================================================
 # GLOBAL TOP COMMAND BAR (Always Visible Active Ticker, Live Quote & Paper Equity)
@@ -1242,6 +1410,7 @@ try:
     _cmd_eq = float(_cmd_pe.get("total_equity", 100000.0))
     _cmd_ret = float(_cmd_pe.get("portfolio_return_pct", 0.0))
     _cmd_c_sym = _cmd_pe.get("currency_symbol", "$")
+    _cmd_alpaca_html = format_alpaca_command_bar_html(get_alpaca_paper_status())
     _cmd_bar_col, _cmd_ref_col = st.columns([5.3, 0.7])
     with _cmd_bar_col:
         st.markdown(
@@ -1262,6 +1431,7 @@ try:
                     <span style="color:#F8FAFC; font-family:var(--font-mono); font-weight:700; margin-left:4px;">{_cmd_c_sym}{_cmd_eq:,.2f}</span>
                     <span style="color:{'#10B981' if _cmd_ret >= 0 else '#F43F5E'}; font-weight:700; margin-left:6px;">({_cmd_ret:+.2f}%)</span>
                 </div>
+                {_cmd_alpaca_html}
             </div>
             """,
             unsafe_allow_html=True,

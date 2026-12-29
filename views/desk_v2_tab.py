@@ -8,6 +8,9 @@ where local `journal/` runtime dumps do not exist.
 from __future__ import annotations
 
 import datetime
+import hashlib
+import html
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from zoneinfo import ZoneInfo
@@ -15,6 +18,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import streamlit as st
 
+from tools.broker_client import AlpacaBrokerClient
 from tools.desk_config import DeskV2Config, load_desk_v2_config
 from tools.desk_data_loader import DEFAULT_JOURNAL_DIR, load_desk_v2_dashboard_bundle
 from tools.eod_report import generate_eod_report
@@ -41,22 +45,90 @@ def _status_badge_html(label: str, tone: str = "green") -> str:
     )
 
 
+@st.cache_data(ttl=30, show_spinner=False)
+def _cached_fetch_desk_alpaca_snapshot(
+    env_fingerprint: str,
+    timeout_seconds: float = 3.5,
+) -> Dict[str, Any]:
+    """Fetch live Alpaca Paper account and positions with 30s TTL cache and strict timeout."""
+    client = AlpacaBrokerClient(is_paper=True)
+    if not client.is_configured:
+        return {"configured": False, "connected": False, "account": None, "positions": [], "error": ""}
+
+    def _fetch() -> Dict[str, Any]:
+        acct = client.get_account()
+        status_u = str(acct.get("status") or "").upper()
+        pos = client.get_positions() if status_u not in ("CONNECTION_ERROR", "SIMULATED_ACTIVE") else []
+        return {"account": acct, "positions": pos}
+
+    pool = ThreadPoolExecutor(max_workers=1)
+    fut = pool.submit(_fetch)
+    try:
+        res = fut.result(timeout=max(0.5, float(timeout_seconds)))
+    except FuturesTimeoutError:
+        pool.shutdown(wait=False, cancel_futures=True)
+        return {
+            "configured": True,
+            "connected": False,
+            "account": None,
+            "positions": [],
+            "error": f"Timed out after {float(timeout_seconds):.1f}s",
+        }
+    except Exception as exc:
+        pool.shutdown(wait=False, cancel_futures=True)
+        return {
+            "configured": True,
+            "connected": False,
+            "account": None,
+            "positions": [],
+            "error": str(exc),
+        }
+    finally:
+        pool.shutdown(wait=False)
+
+    acct = res.get("account") or {}
+    pos = list(res.get("positions") or [])
+    raw_status = str(acct.get("status") or "").upper()
+    connected = bool(acct.get("configured", True)) and raw_status not in ("CONNECTION_ERROR", "SIMULATED_ACTIVE")
+    return {
+        "configured": True,
+        "connected": connected,
+        "account": acct if connected else None,
+        "positions": pos if connected else [],
+        "error": str(acct.get("error") or ""),
+    }
+
+
+def get_desk_alpaca_snapshot(timeout_seconds: float = 3.5) -> Dict[str, Any]:
+    """Return cached live Alpaca Paper account & positions, skipping network when keys are absent."""
+    client = AlpacaBrokerClient(is_paper=True)
+    if not client.is_configured:
+        return {"configured": False, "connected": False, "account": None, "positions": [], "error": ""}
+    sig_src = f"{client.api_key}:{client.secret_key}:{client.base_url}"
+    env_fp = hashlib.sha256(sig_src.encode("utf-8")).hexdigest()[:12]
+    return _cached_fetch_desk_alpaca_snapshot(env_fp, timeout_seconds=timeout_seconds)
+
+
 def render_desk_v2_tab(
     *,
     render_tab_info_guide: Optional[Callable[..., Any]] = None,
     journal_dir: Optional[Path] = None,
     storage: Any = None,
     desk_config: Optional[DeskV2Config] = None,
-    include_live_alpaca: bool = False,
+    include_live_alpaca: Optional[bool] = None,
     key_prefix: str = "dv2",
 ) -> Dict[str, Any]:
     """
     Render the Desk Risk & Attribution (V2) dashboard tab safely with empty-journal fallbacks.
+    Auto-enables live Alpaca Paper reconciliation whenever API keys are configured unless
+    explicitly overridden via ``include_live_alpaca``.
     Returns the computed summary dict so smoke tests can verify headless execution directly.
     """
     j_dir = Path(journal_dir) if journal_dir is not None else DEFAULT_JOURNAL_DIR
     cfg = desk_config or load_desk_v2_config()
     bundle = load_desk_v2_dashboard_bundle(journal_dir=j_dir, storage=storage)
+    alpaca_configured = bool(AlpacaBrokerClient(is_paper=True).is_configured)
+    default_fetch_alpaca = alpaca_configured if include_live_alpaca is None else bool(include_live_alpaca)
 
     col_head, col_info = st.columns([4.2, 1.3])
     with col_head:
@@ -87,19 +159,45 @@ def render_desk_v2_tab(
             "All Desk V2 controls are calibrated and ready; execute paper trades or start the Fast Risk Daemon to populate live metrics."
         )
 
-    fetch_alpaca = st.checkbox(
-        "Query live Alpaca Paper reconciliation (requires API keys)",
-        value=bool(include_live_alpaca),
-        key=f"{key_prefix}_query_alpaca",
-    )
+    col_chk, col_ref = st.columns([4.5, 1.0])
+    with col_chk:
+        fetch_alpaca = st.checkbox(
+            "Query live Alpaca Paper reconciliation (auto-enabled when API keys are configured)",
+            value=default_fetch_alpaca,
+            key=f"{key_prefix}_query_alpaca",
+        )
+    with col_ref:
+        if st.button(
+            "🔄 Refresh Alpaca",
+            key=f"{key_prefix}_refresh_alpaca",
+            width="stretch",
+            disabled=not alpaca_configured,
+        ):
+            try:
+                _cached_fetch_desk_alpaca_snapshot.clear()
+            except Exception:
+                pass
+
+    alpaca_snap: Dict[str, Any] = {
+        "configured": alpaca_configured,
+        "connected": False,
+        "account": None,
+        "positions": [],
+        "error": "",
+    }
+    if fetch_alpaca and alpaca_configured:
+        alpaca_snap = get_desk_alpaca_snapshot()
+
     eod_report = generate_eod_report(
         journal_dir=j_dir,
         portfolio_state=bundle["portfolio"],
+        alpaca_account=alpaca_snap.get("account"),
+        alpaca_positions=alpaca_snap.get("positions") if alpaca_snap.get("connected") else None,
         drift_summary=(bundle["drift_summaries"][0] if bundle.get("drift_summaries") else {}),
         shadow_trades=bundle.get("shadow_trades") or [],
         blocked_trades=bundle.get("blocked_trades") or [],
         desk_v2_config=cfg,
-        skip_alpaca_api=not fetch_alpaca,
+        skip_alpaca_api=not (fetch_alpaca and alpaca_configured and alpaca_snap.get("connected")),
         persist=False,
     )
 
@@ -113,8 +211,26 @@ def render_desk_v2_tab(
         allow_after_hours=False,
     )
 
+    recons = eod_report["reconciliation"]
+    alpaca_recon = recons[0]
+    meridian_recon = recons[1] if len(recons) > 1 else recons[0]
+    pos_recon = eod_report.get("position_reconciliation") or {}
+
+    if alpaca_recon.get("available"):
+        alpaca_badge = _status_badge_html(
+            f"ALPACA PAPER: LIVE (${alpaca_recon['current_equity']:,.2f})",
+            "green",
+        )
+    elif alpaca_configured and not fetch_alpaca:
+        alpaca_badge = _status_badge_html("ALPACA PAPER: PAUSED", "amber")
+    elif alpaca_configured and alpaca_snap.get("error"):
+        alpaca_badge = _status_badge_html("ALPACA PAPER: CONNECTION ERROR", "red")
+    else:
+        alpaca_badge = _status_badge_html("ALPACA PAPER: NOT CONFIGURED", "slate")
+
     badges_html = (
-        _status_badge_html(
+        alpaca_badge
+        + _status_badge_html(
             "CIRCUIT BREAKER: TRIPPED" if cb_tripped else "CIRCUIT BREAKER: ARMED",
             "red" if cb_tripped else "green",
         )
@@ -135,12 +251,13 @@ def render_desk_v2_tab(
     )
     st.markdown(f"<div style='margin:6px 0 14px 0;'>{badges_html}</div>", unsafe_allow_html=True)
 
+    if alpaca_configured and fetch_alpaca and alpaca_snap.get("error"):
+        st.warning(f"Alpaca Paper lookup degraded gracefully: {html.escape(str(alpaca_snap['error']))}")
+
     # -------------------------------------------------------------------------
     # SECTION 1: Daily Reconciliation & Exposure Strip
     # -------------------------------------------------------------------------
     st.subheader("1. Daily Reconciliation & Exposure Strip")
-    recons = eod_report["reconciliation"]
-    meridian_recon = recons[1] if len(recons) > 1 else recons[0]
     exposures = eod_report["exposure"]
     meridian_exp = exposures[1] if len(exposures) > 1 else exposures[0]
     tca_v2 = eod_report["tca_v2"]
@@ -229,6 +346,22 @@ def render_desk_v2_tab(
             for e in exposures
         ])
         st.dataframe(exp_df, width="stretch", hide_index=True)
+
+    if alpaca_recon.get("available"):
+        acct_meta = alpaca_snap.get("account") or {}
+        st.caption(
+            f"🦙 **Alpaca Paper Live Account ({html.escape(str(acct_meta.get('status') or 'ACTIVE'))}):** "
+            f"Equity `${alpaca_recon['current_equity']:,.2f}` · "
+            f"Cash `${float(acct_meta.get('cash_usd') or 0.0):,.2f}` · "
+            f"Buying Power `${float(acct_meta.get('buying_power_usd') or 0.0):,.2f}` · "
+            f"Position Recon: `{'MATCHED' if pos_recon.get('position_recon_ok') else 'DIFF'}` "
+            f"(`{pos_recon.get('matched_symbols', 0)}` matched / "
+            f"Alpaca `{pos_recon.get('alpaca_symbols', 0)}` vs Meridian `{pos_recon.get('meridian_symbols', 0)}`)"
+        )
+        discrepancies = pos_recon.get("discrepancies") or []
+        if discrepancies:
+            with st.expander(f"⚠️ Alpaca vs Meridian Position Discrepancies ({len(discrepancies)})", expanded=False):
+                st.dataframe(pd.DataFrame(discrepancies), width="stretch", hide_index=True)
 
     # -------------------------------------------------------------------------
     # SECTION 2: Strategy Sleeve Leaderboard
@@ -345,6 +478,8 @@ def render_desk_v2_tab(
     return {
         "rendered": True,
         "has_runtime_data": bool(bundle.get("has_runtime_data")),
+        "alpaca_live_enabled": bool(fetch_alpaca),
+        "alpaca_connected": bool(alpaca_recon.get("available")),
         "eod_report": eod_report,
         "attribution": attrib,
         "scorecard": scorecard,
