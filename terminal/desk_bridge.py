@@ -10,7 +10,10 @@ Read-Only Invariant:
 
 from __future__ import annotations
 
+import json
+import logging
 import os
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
@@ -18,12 +21,16 @@ from terminal.config import get_config
 from tools.desk_data_loader import (
     DEFAULT_JOURNAL_DIR,
     PROJECT_ROOT,
-    _safe_read_json,
-    load_portfolio_state,
+    _empty_portfolio_state,
+    validate_runtime_payload,
 )
+from tools.risk_engine import build_risk_telemetry
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_WATCHLIST_FILE = PROJECT_ROOT / "trader" / "watchlist.json"
 DEFAULT_DYNAMIC_WATCHLIST_FILE = DEFAULT_JOURNAL_DIR / "dynamic_watchlist.json"
+DEFAULT_MACRO_PARQUET_FILE = PROJECT_ROOT / "data" / "lake" / "macro_daily.parquet"
 DEFAULT_CORE_WATCHLIST: tuple[str, ...] = (
     "SPY",
     "QQQ",
@@ -121,6 +128,45 @@ def _extract_symbols_from_watchlist_payload(payload: Any) -> List[str]:
     return extracted
 
 
+def _read_json_readonly(
+    path: Path,
+    *,
+    max_retries: int = 3,
+    backoff_seconds: float = 0.05,
+) -> Optional[Any]:
+    """
+    Strictly read-only JSON loader with up to `max_retries` short retries on transient
+    `JSONDecodeError` / `OSError` (e.g., while `fast_risk_daemon.py` is mid-write).
+    Never acquires a write lock and never creates or modifies files on disk.
+    """
+    raw_p = str(path)
+    if "\x00" in raw_p:
+        return None
+    norm_p = os.path.normpath(os.path.abspath(raw_p))
+    if not os.path.isfile(norm_p):
+        return None
+
+    for attempt in range(max_retries + 1):
+        try:
+            with open(norm_p, "r", encoding="utf-8") as fh:
+                return json.load(fh)
+        except (json.JSONDecodeError, OSError) as exc:
+            if attempt < max_retries:
+                time.sleep(backoff_seconds)
+                continue
+            logger.warning(
+                "Read-only JSON load failed at %s after %d attempt(s): %s",
+                norm_p,
+                max_retries + 1,
+                exc,
+            )
+            return None
+        except Exception as exc:
+            logger.warning("Unexpected error reading JSON at %s: %s", norm_p, exc)
+            return None
+    return None
+
+
 def _resolve_default_portfolio_file() -> Path:
     env_override = (os.environ.get("MERIDIAN_PORTFOLIO_FILE") or "").strip()
     if env_override:
@@ -146,6 +192,7 @@ class DeskBridge:
         self,
         portfolio_file: Optional[Union[str, Path]] = None,
         watchlist_file: Optional[Union[str, Path]] = None,
+        macro_parquet_path: Optional[Union[str, Path]] = None,
     ):
         self.portfolio_file: Path = (
             Path(portfolio_file) if portfolio_file is not None else _resolve_default_portfolio_file()
@@ -154,6 +201,45 @@ class DeskBridge:
             Path(watchlist_file) if watchlist_file is not None else DEFAULT_WATCHLIST_FILE
         )
         self.dynamic_watchlist_file: Path = DEFAULT_DYNAMIC_WATCHLIST_FILE
+        self.macro_parquet_path: Path = (
+            Path(macro_parquet_path) if macro_parquet_path is not None else DEFAULT_MACRO_PARQUET_FILE
+        )
+
+    def _read_t1_macro_snapshot(self) -> Optional[Dict[str, Any]]:
+        """Read latest t-1 lagged VIXCLS and T10Y2Y from macro_daily.parquet (strictly read-only)."""
+        if not self.macro_parquet_path.is_file():
+            return None
+        try:
+            import pandas as pd
+
+            df = pd.read_parquet(self.macro_parquet_path)
+            if df is None or df.empty:
+                return None
+            if "date" in df.columns:
+                df = df.sort_values("date")
+
+            idx = -2 if len(df) >= 2 else -1
+            as_of_raw = df["date"].iloc[idx] if "date" in df.columns else ""
+            as_of = as_of_raw.strftime("%Y-%m-%d") if hasattr(as_of_raw, "strftime") else str(as_of_raw)[:10]
+
+            def _t1_val(col: str) -> Optional[float]:
+                if col not in df.columns:
+                    return None
+                series = pd.to_numeric(df[col], errors="coerce").ffill()
+                val = series.iloc[idx]
+                if pd.isna(val):
+                    return None
+                num = float(val)
+                return round(num, 4) if num == num else None
+
+            return {
+                "as_of": as_of,
+                "vix_t1": _t1_val("VIXCLS"),
+                "t10y2y_t1": _t1_val("T10Y2Y"),
+            }
+        except Exception as exc:
+            logger.debug("Read-only macro parquet load skipped: %s", exc)
+            return None
 
     def _normalize_position(self, raw: Dict[str, Any]) -> Dict[str, Any]:
         symbol = _normalize_symbol(raw.get("symbol"))
@@ -282,16 +368,30 @@ class DeskBridge:
 
         # 3. Configured watchlist file (read-only)
         if self.watchlist_file.is_file():
-            wl_payload = _safe_read_json(self.watchlist_file)
+            wl_payload = _read_json_readonly(self.watchlist_file)
             if wl_payload is not None:
                 _append_many(_extract_symbols_from_watchlist_payload(wl_payload))
 
         # 4. Dynamic watchlist file if present (read-only)
         if self.dynamic_watchlist_file.is_file() and self.dynamic_watchlist_file != self.watchlist_file:
-            dyn_payload = _safe_read_json(self.dynamic_watchlist_file)
+            dyn_payload = _read_json_readonly(self.dynamic_watchlist_file)
             if dyn_payload is not None:
                 _append_many(_extract_symbols_from_watchlist_payload(dyn_payload))
 
+        return merged
+
+    def _load_portfolio_state_readonly(self) -> Dict[str, Any]:
+        """Load portfolio JSON strictly read-only with transient retry protection."""
+        base = _empty_portfolio_state()
+        raw = _read_json_readonly(self.portfolio_file, max_retries=3, backoff_seconds=0.05)
+        if not isinstance(raw, dict):
+            return base
+
+        validate_runtime_payload("paper_portfolio", raw, strict=False)
+        merged = {**base, **raw, "_data_source": "local_journal"}
+        for list_key in ("positions", "open_orders", "closed_trades", "brokerage_events"):
+            if not isinstance(merged.get(list_key), list):
+                merged[list_key] = []
         return merged
 
     def get_desk_state(self) -> Dict[str, Any]:
@@ -302,8 +402,7 @@ class DeskBridge:
         warnings: List[str] = []
         file_exists_on_disk = self.portfolio_file.is_file()
 
-        # Delegate read to tools.desk_data_loader.load_portfolio_state (strictly read-only)
-        raw_state = load_portfolio_state(portfolio_file=self.portfolio_file)
+        raw_state = self._load_portfolio_state_readonly()
         data_source = str(raw_state.get("_data_source") or "empty_fallback")
         portfolio_exists = bool(file_exists_on_disk and data_source != "empty_fallback")
 
@@ -328,7 +427,7 @@ class DeskBridge:
 
         watchlist = self._build_watchlist(positions)
 
-        return {
+        desk_state: Dict[str, Any] = {
             "equity": round(_safe_float(raw_state.get("total_equity"), 0.0), 2),
             "cash": round(_safe_float(raw_state.get("cash_balance"), 0.0), 2),
             "initial_cash": round(_safe_float(raw_state.get("initial_cash"), 0.0), 2),
@@ -342,6 +441,9 @@ class DeskBridge:
             "portfolio_exists": portfolio_exists,
             "warnings": warnings,
         }
+        macro_snapshot = self._read_t1_macro_snapshot()
+        desk_state["risk_telemetry"] = build_risk_telemetry(desk_state, macro_snapshot=macro_snapshot)
+        return desk_state
 
     def get_symbol_overlays(self, symbol: str) -> List[Dict[str, Any]]:
         """

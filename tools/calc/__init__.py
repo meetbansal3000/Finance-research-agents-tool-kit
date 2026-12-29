@@ -59,17 +59,21 @@ from tools.calc.cpcv import (
 from tools.calc.local_alpha_model import (
     FEATURE_NAMES,
     ElasticNetAlphaModel,
+    EnsembleAlphaModel,
     RidgeAlphaModel,
     ShallowTreeAlphaModel,
+    ZeroParamMomentumAlphaModel,
     build_training_panel,
     compute_forward_excess_returns,
     compute_lagged_features,
+    compute_lagged_rf_daily,
     count_experiment_trials,
     default_model_candidates,
     evaluate_candidates_cpcv,
     export_model_artifact,
     load_model_artifact,
     log_experiment_trial,
+    simulate_portfolio_from_panels,
 )
 
 __all__ = [
@@ -110,16 +114,20 @@ __all__ = [
     "stationary_block_bootstrap",
     "FEATURE_NAMES",
     "ElasticNetAlphaModel",
+    "EnsembleAlphaModel",
     "RidgeAlphaModel",
     "ShallowTreeAlphaModel",
+    "ZeroParamMomentumAlphaModel",
     "build_training_panel",
     "compute_forward_excess_returns",
     "compute_lagged_features",
+    "compute_lagged_rf_daily",
     "count_experiment_trials",
     "default_model_candidates",
     "evaluate_candidates_cpcv",
     "export_model_artifact",
     "load_model_artifact",
     "log_experiment_trial",
+    "simulate_portfolio_from_panels",
 ]
 

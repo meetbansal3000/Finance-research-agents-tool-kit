@@ -234,35 +234,82 @@ class AlpacaMarketProvider(MarketDataProvider, NewsProvider):
         alpaca_tf = ALPACA_TIMEFRAMES[tf]
         start_iso = _compute_lookback_start(tf, limit)
         is_crypto = is_crypto_symbol(norm_sym)
+        max_pages = 20
 
-        await self.rate_limiter.acquire()
         client = self._get_client()
 
         try:
             if is_crypto:
                 url = f"{self.config.alpaca_data_base_url}/v1beta3/crypto/us/bars"
-                params: Dict[str, Any] = {
+                base_params: Dict[str, Any] = {
                     "symbols": norm_sym,
                     "timeframe": alpaca_tf,
-                    "limit": limit,
                     "start": start_iso,
-                    "sort": "asc",
+                    "sort": "desc",
                 }
             else:
                 wire_sym = _to_alpaca_wire_equity(norm_sym)
                 url = f"{self.config.alpaca_data_base_url}/v2/stocks/{wire_sym}/bars"
-                params = {
+                base_params = {
                     "timeframe": alpaca_tf,
-                    "limit": limit,
                     "feed": self.config.market_feed,
-                    "adjustment": "raw",
+                    "adjustment": "all",
                     "start": start_iso,
-                    "sort": "asc",
+                    "sort": "desc",
                 }
 
-            resp = await client.get(url, headers=self._auth_headers(), params=params)
-            if resp.status_code >= 400:
-                warnings.append(f"Alpaca bars HTTP {resp.status_code} for {norm_sym}: {resp.text[:200]}")
+            bars: List[OHLCVBar] = []
+            page_token: Optional[str] = None
+            seen_tokens: Set[str] = set()
+            http_error = False
+
+            for _ in range(max_pages):
+                await self.rate_limiter.acquire()
+                remaining = max(1, limit - len(bars))
+                params = dict(base_params)
+                params["limit"] = remaining
+                if page_token:
+                    params["page_token"] = page_token
+
+                resp = await client.get(url, headers=self._auth_headers(), params=params)
+                if resp.status_code >= 400:
+                    warnings.append(f"Alpaca bars HTTP {resp.status_code} for {norm_sym}: {resp.text[:200]}")
+                    http_error = True
+                    break
+
+                payload = resp.json()
+                if is_crypto:
+                    raw_bars = payload.get("bars", {}).get(norm_sym, []) or []
+                else:
+                    raw_bars = payload.get("bars", []) or []
+
+                for row in raw_bars:
+                    ts = _parse_timestamp_seconds(row.get("t"))
+                    if ts <= 0:
+                        continue
+                    bars.append(
+                        OHLCVBar(
+                            time=ts,
+                            open=float(row.get("o", 0.0)),
+                            high=float(row.get("h", 0.0)),
+                            low=float(row.get("l", 0.0)),
+                            close=float(row.get("c", 0.0)),
+                            volume=float(row.get("v", 0.0)),
+                            symbol=norm_sym,
+                            timeframe=tf,
+                        )
+                    )
+
+                next_token = payload.get("next_page_token")
+                if not next_token or len(bars) >= limit:
+                    break
+                token_str = str(next_token)
+                if token_str in seen_tokens:
+                    break
+                seen_tokens.add(token_str)
+                page_token = token_str
+
+            if http_error and not bars:
                 return {
                     "symbol": norm_sym,
                     "timeframe": tf,
@@ -271,40 +318,17 @@ class AlpacaMarketProvider(MarketDataProvider, NewsProvider):
                     "source": "alpaca",
                 }
 
-            payload = resp.json()
-            if is_crypto:
-                raw_bars = payload.get("bars", {}).get(norm_sym, []) or []
-            else:
-                raw_bars = payload.get("bars", []) or []
-
-            bars: List[OHLCVBar] = []
-            for row in raw_bars:
-                ts = _parse_timestamp_seconds(row.get("t"))
-                if ts <= 0:
-                    continue
-                bars.append(
-                    OHLCVBar(
-                        time=ts,
-                        open=float(row.get("o", 0.0)),
-                        high=float(row.get("h", 0.0)),
-                        low=float(row.get("l", 0.0)),
-                        close=float(row.get("c", 0.0)),
-                        volume=float(row.get("v", 0.0)),
-                        symbol=norm_sym,
-                        timeframe=tf,
-                    )
-                )
-
             bars.sort(key=lambda b: b.time)
             if len(bars) > limit:
                 bars = bars[-limit:]
 
-            ttl = 60 if tf == "1D" else 15
-            self.cache.set(
-                cache_key,
-                {"bars": [b.model_dump() for b in bars], "warnings": warnings},
-                ttl_seconds=ttl,
-            )
+            if not http_error:
+                ttl = 60 if tf == "1D" else 15
+                self.cache.set(
+                    cache_key,
+                    {"bars": [b.model_dump() for b in bars], "warnings": warnings},
+                    ttl_seconds=ttl,
+                )
             return {
                 "symbol": norm_sym,
                 "timeframe": tf,

@@ -5,12 +5,18 @@ Research Workstation, Quantitative Desks, Probability Simulator, and $1,000,000
 Paper Trading Engine to external AI clients (Claude Desktop, Claude Code, Cursor, Windsurf, Roo Code).
 """
 
-import sys
-import os
-import json
+import asyncio
+import concurrent.futures
 import datetime
+import importlib
+import inspect
+import json
+import math
+import os
+import sys
 import traceback
-from typing import Dict, Any, List, Optional
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
 # Ensure project root is in sys.path
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -26,7 +32,43 @@ from tools.calc.probability_simulator import (
 )
 from tools.paper_trading import get_paper_trading_engine, INITIAL_PORTFOLIO_CASH
 from agents.meridian_orchestrator import MeridianMultiAssetOrchestrator
+from terminal.cache import SQLiteTTLCache
+from terminal.config import get_config as get_terminal_config
+from terminal.desk_bridge import DeskBridge
+from terminal.market_hub import MarketHub, normalize_symbol as normalize_terminal_symbol
+from terminal.providers.alpaca_feed import AlpacaMarketProvider
+from terminal.providers.edgar_provider import EdgarProvider
+from terminal.providers.fred_provider import FredProvider
+from terminal.research_bridge import ResearchBridge, verify_signal_hash
+from tools.promotion_scorecard import evaluate_promotion_scorecard
 import yfinance as yf
+
+try:
+    from tools.promotion_scorecard import PaperShadowEvaluator
+except ImportError:  # pragma: no cover - optional until Phase 10A lands
+    PaperShadowEvaluator = None  # type: ignore[assignment]
+
+_ORIG_DEPS: Dict[str, Any] = {
+    "SQLiteTTLCache": SQLiteTTLCache,
+    "get_terminal_config": get_terminal_config,
+    "DeskBridge": DeskBridge,
+    "MarketHub": MarketHub,
+    "AlpacaMarketProvider": AlpacaMarketProvider,
+    "EdgarProvider": EdgarProvider,
+    "FredProvider": FredProvider,
+    "ResearchBridge": ResearchBridge,
+    "evaluate_promotion_scorecard": evaluate_promotion_scorecard,
+    "PaperShadowEvaluator": PaperShadowEvaluator,
+}
+
+READ_ONLY_MERIDIAN_TOOLS = (
+    "meridian_get_desk_risk_state",
+    "meridian_get_market_bars",
+    "meridian_get_sec_financials",
+    "meridian_get_macro_snapshot",
+    "meridian_get_research_signal",
+    "meridian_get_promotion_scorecard",
+)
 
 
 # =============================================================================
@@ -437,6 +479,105 @@ MCP_TOOLS = [
                 }
             },
             "required": ["ticker"]
+        }
+    },
+    {
+        "name": "meridian_get_desk_risk_state",
+        "description": "Strictly read-only snapshot of the Meridian trading desk portfolio state (equity, cash, positions, open orders, recent events, watchlist) plus quantitative risk_telemetry from DeskBridge.get_desk_state(). Never mutates portfolio files or executes orders.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {}
+        }
+    },
+    {
+        "name": "meridian_get_market_bars",
+        "description": "Strictly read-only fetch of cached and stitched OHLCV market bars for US equities or crypto pairs via MarketHub / AlpacaMarketProvider. Supports 1m, 5m, 15m, 1h, and 1D timeframes and degrades gracefully offline with structured warnings.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "symbol": {
+                    "type": "string",
+                    "description": "Equity or crypto ticker symbol (e.g. 'SPY', 'AAPL', 'NVDA', 'BTC/USD')"
+                },
+                "timeframe": {
+                    "type": "string",
+                    "enum": ["1m", "5m", "15m", "1h", "1D"],
+                    "description": "Bar timeframe (default: '1D')",
+                    "default": "1D"
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of bars to return (1-2000, default: 60)",
+                    "default": 60
+                }
+            },
+            "required": ["symbol"]
+        }
+    },
+    {
+        "name": "meridian_get_sec_financials",
+        "description": "Strictly read-only fetch of cached SEC EDGAR XBRL financial statements (income statement, balance sheet, cash flow), margins, and YoY growth summary via EdgarProvider (edgartools). Degrades gracefully offline with structured warnings.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "symbol": {
+                    "type": "string",
+                    "description": "US equity ticker symbol (e.g. 'AAPL', 'MSFT', 'NVDA')"
+                },
+                "period": {
+                    "type": "string",
+                    "enum": ["annual", "quarterly"],
+                    "description": "Reporting period ('annual' or 'quarterly', default: 'annual')",
+                    "default": "annual"
+                },
+                "periods": {
+                    "type": "integer",
+                    "description": "Number of reporting periods to include (1-10, default: 4)",
+                    "default": 4
+                }
+            },
+            "required": ["symbol"]
+        }
+    },
+    {
+        "name": "meridian_get_macro_snapshot",
+        "description": "Strictly read-only macroeconomic snapshot (US Treasury yield curve, 10Y-2Y spread, VIX, 3M T-bill, Fed Funds, and recent history) via FredProvider. Degrades gracefully offline using local macro_daily.parquet.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "days": {
+                    "type": "integer",
+                    "description": "Trailing days of macro history to include (1-365, default: 90)",
+                    "default": 90
+                }
+            }
+        }
+    },
+    {
+        "name": "meridian_get_research_signal",
+        "description": "Strictly read-only query of the latest Point-in-Time (PIT) ResearchSignal and recent history summary for a symbol via ResearchBridge. Never triggers LLM runs or mutates the SQLite ledger.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "symbol": {
+                    "type": "string",
+                    "description": "Ticker symbol (e.g. 'AAPL', 'NVDA', 'SPY')"
+                },
+                "history_limit": {
+                    "type": "integer",
+                    "description": "Maximum number of recent PIT signals to include in history summary (1-100, default: 10)",
+                    "default": 10
+                }
+            },
+            "required": ["symbol"]
+        }
+    },
+    {
+        "name": "meridian_get_promotion_scorecard",
+        "description": "Strictly read-only evaluation of the 20-trading-day paper shadow promotion scorecard via evaluate_promotion_scorecard and PaperShadowEvaluator. Never writes scorecard, log, or portfolio files.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {}
         }
     }
 ]
@@ -878,6 +1019,580 @@ def handle_run_ma_crossover_backtest(
     )
 
 
+def _resolve_dep(local_name: str, module_name: str, attr_name: Optional[str] = None) -> Any:
+    """Resolve dependency honoring monkeypatches on either this module or the origin module."""
+    target_attr = attr_name or local_name
+    local_val = globals().get(local_name)
+    orig_val = _ORIG_DEPS.get(local_name)
+    if local_val is not None and local_val is not orig_val:
+        return local_val
+    mod = importlib.import_module(module_name)
+    return getattr(mod, target_attr, local_val)
+
+
+def _is_dep_patched(local_name: str, module_name: str, attr_name: Optional[str] = None) -> bool:
+    """Return True if a dependency was monkeypatched locally or on its defining module."""
+    target_attr = attr_name or local_name
+    local_val = globals().get(local_name)
+    orig_val = _ORIG_DEPS.get(local_name)
+    if local_val is not None and local_val is not orig_val:
+        return True
+    try:
+        mod = importlib.import_module(module_name)
+        return getattr(mod, target_attr, None) is not orig_val
+    except Exception:
+        return False
+
+
+def _run_async_safe(coro: Any) -> Any:
+    """Execute an async coroutine safely from sync code, including when an event loop is already running."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+def _to_jsonable(obj: Any) -> Any:
+    """Recursively convert Pydantic models, dates, paths, and non-finite floats into JSON-safe values."""
+    if obj is None or isinstance(obj, (bool, str, int)):
+        return obj
+    if isinstance(obj, float):
+        if math.isnan(obj) or math.isinf(obj):
+            return None
+        return obj
+    if hasattr(obj, "model_dump") and callable(obj.model_dump):
+        try:
+            return _to_jsonable(obj.model_dump(mode="json"))
+        except TypeError:
+            return _to_jsonable(obj.model_dump())
+    if isinstance(obj, (datetime.datetime, datetime.date)):
+        return obj.isoformat()
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, dict):
+        return {str(k): _to_jsonable(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple, set)):
+        return [_to_jsonable(v) for v in obj]
+    if hasattr(obj, "item") and callable(obj.item):
+        try:
+            return _to_jsonable(obj.item())
+        except Exception:
+            return str(obj)
+    return str(obj)
+
+
+async def _aclose_if_possible(obj: Any) -> None:
+    """Safely close async/sync resources created for a single read-only tool invocation."""
+    if obj is None:
+        return
+    aclose_fn = getattr(obj, "aclose", None)
+    if callable(aclose_fn):
+        res = aclose_fn()
+        if inspect.isawaitable(res):
+            await res
+        return
+    close_fn = getattr(obj, "close", None)
+    if callable(close_fn):
+        res = close_fn()
+        if inspect.isawaitable(res):
+            await res
+
+
+def handle_meridian_get_desk_risk_state(
+    portfolio_file: Optional[str] = None,
+    watchlist_file: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Strictly read-only portfolio state + risk_telemetry via DeskBridge.get_desk_state()."""
+    try:
+        bridge_cls = _resolve_dep("DeskBridge", "terminal.desk_bridge", "DeskBridge")
+        kwargs: Dict[str, Any] = {}
+        if portfolio_file is not None:
+            kwargs["portfolio_file"] = portfolio_file
+        if watchlist_file is not None:
+            kwargs["watchlist_file"] = watchlist_file
+        bridge = bridge_cls(**kwargs)
+        raw_state = bridge.get_desk_state()
+        state = _to_jsonable(raw_state) if isinstance(raw_state, dict) else {"raw": _to_jsonable(raw_state)}
+        warnings = list(state.get("warnings") or [])
+
+        if "risk_telemetry" not in state or not isinstance(state.get("risk_telemetry"), dict):
+            try:
+                risk_mod = importlib.import_module("tools.risk_engine")
+                build_fn = getattr(risk_mod, "build_risk_telemetry", None)
+                if callable(build_fn):
+                    state["risk_telemetry"] = _to_jsonable(build_fn(state))
+                else:
+                    state["risk_telemetry"] = {}
+                    warnings.append("risk_telemetry unavailable: build_risk_telemetry not found.")
+            except Exception as exc:
+                state["risk_telemetry"] = {}
+                warnings.append(f"risk_telemetry fallback unavailable: {exc}")
+
+        state["warnings"] = warnings
+        state["read_only"] = True
+        return state
+    except Exception as exc:
+        return {
+            "available": False,
+            "read_only": True,
+            "equity": 0.0,
+            "cash": 0.0,
+            "initial_cash": 0.0,
+            "unrealized_pnl": 0.0,
+            "realized_pnl": 0.0,
+            "positions": [],
+            "open_orders": [],
+            "recent_events": [],
+            "watchlist": [],
+            "portfolio_exists": False,
+            "risk_telemetry": {},
+            "warnings": [f"Desk risk state unavailable: {exc}"],
+        }
+
+
+def handle_meridian_get_market_bars(
+    symbol: str,
+    timeframe: str = "1D",
+    limit: int = 60,
+    sim: bool = False,
+) -> Dict[str, Any]:
+    """Strictly read-only cached/stitched OHLCV bars via MarketHub / AlpacaMarketProvider."""
+    norm_sym = normalize_terminal_symbol(symbol or "")
+    clean_tf = str(timeframe or "1D").strip() or "1D"
+    try:
+        safe_limit = max(1, min(int(limit), 2000))
+    except (TypeError, ValueError):
+        safe_limit = 60
+
+    if not norm_sym:
+        return {
+            "symbol": "",
+            "timeframe": clean_tf,
+            "count": 0,
+            "bars": [],
+            "source": "none",
+            "warnings": ["Symbol must not be empty."],
+            "read_only": True,
+        }
+
+    async def _fetch() -> Dict[str, Any]:
+        cfg_fn = _resolve_dep("get_terminal_config", "terminal.config", "get_config")
+        cache_cls = _resolve_dep("SQLiteTTLCache", "terminal.cache", "SQLiteTTLCache")
+        provider_cls = _resolve_dep("AlpacaMarketProvider", "terminal.providers.alpaca_feed", "AlpacaMarketProvider")
+        hub_cls = _resolve_dep("MarketHub", "terminal.market_hub", "MarketHub")
+
+        cfg = cfg_fn()
+        cache = cache_cls(cfg.cache_db)
+        provider = None
+        try:
+            provider = provider_cls(config=cfg, cache=cache)
+            hub = hub_cls(config=cfg, cache=cache, alpaca_provider=provider)
+            res = hub.get_bars(norm_sym, timeframe=clean_tf, limit=safe_limit, sim=bool(sim))
+            payload = await res if inspect.isawaitable(res) else res
+            payload_dict = _to_jsonable(payload) if isinstance(payload, dict) else {"bars": _to_jsonable(payload)}
+
+            bars = list(payload_dict.get("bars") or [])
+            warnings = list(payload_dict.get("warnings") or [])
+            source = str(payload_dict.get("source") or "alpaca")
+            resolved_sym = str(payload_dict.get("symbol") or norm_sym)
+            resolved_tf = str(payload_dict.get("timeframe") or clean_tf)
+
+            if not bars and not sim:
+                cache_key = f"alpaca:bars:{resolved_sym}:{resolved_tf}:{safe_limit}:{getattr(cfg, 'market_feed', 'iex')}"
+                cached_entry = cache.get(cache_key)
+                if isinstance(cached_entry, dict) and cached_entry.get("bars"):
+                    bars = _to_jsonable(cached_entry.get("bars") or [])[-safe_limit:]
+                    source = "cache"
+
+            return {
+                "symbol": resolved_sym,
+                "timeframe": resolved_tf,
+                "count": len(bars),
+                "bars": bars,
+                "source": source,
+                "warnings": warnings,
+                "read_only": True,
+            }
+        finally:
+            await _aclose_if_possible(provider)
+            await _aclose_if_possible(cache)
+
+    try:
+        return _run_async_safe(_fetch())
+    except Exception as exc:
+        return {
+            "symbol": norm_sym,
+            "timeframe": clean_tf,
+            "count": 0,
+            "bars": [],
+            "source": "error",
+            "warnings": [f"Market bars unavailable for {norm_sym}: {exc}"],
+            "read_only": True,
+        }
+
+
+def handle_meridian_get_sec_financials(
+    symbol: str,
+    period: str = "annual",
+    periods: int = 4,
+) -> Dict[str, Any]:
+    """Strictly read-only cached edgartools XBRL financial statements & summary via EdgarProvider."""
+    norm_sym = (symbol or "").strip().upper()
+    clean_period = "quarterly" if str(period or "annual").strip().lower() == "quarterly" else "annual"
+    try:
+        safe_periods = max(1, min(int(periods), 10))
+    except (TypeError, ValueError):
+        safe_periods = 4
+
+    if not norm_sym:
+        return {
+            "symbol": "",
+            "available": False,
+            "period": clean_period,
+            "statements": {},
+            "margins": {},
+            "yoy_growth": {},
+            "summary": {},
+            "warnings": ["Symbol must not be empty."],
+            "source": "edgartools",
+            "read_only": True,
+        }
+
+    async def _fetch() -> Dict[str, Any]:
+        cfg_fn = _resolve_dep("get_terminal_config", "terminal.config", "get_config")
+        cache_cls = _resolve_dep("SQLiteTTLCache", "terminal.cache", "SQLiteTTLCache")
+        provider_cls = _resolve_dep("EdgarProvider", "terminal.providers.edgar_provider", "EdgarProvider")
+
+        cfg = cfg_fn()
+        cache = cache_cls(cfg.cache_db)
+        provider = None
+        try:
+            provider = provider_cls(config=cfg, cache=cache)
+            res = provider.get_financials(norm_sym, period=clean_period, periods=safe_periods)
+            raw = await res if inspect.isawaitable(res) else res
+            data = _to_jsonable(raw) if isinstance(raw, dict) else {"raw": _to_jsonable(raw)}
+            statements = data.get("statements") if isinstance(data.get("statements"), dict) else {}
+            margins = data.get("margins") if isinstance(data.get("margins"), dict) else {}
+            yoy_growth = data.get("yoy_growth") if isinstance(data.get("yoy_growth"), dict) else {}
+
+            stmt_row_counts = {
+                name: len((stmt or {}).get("rows") or [])
+                for name, stmt in statements.items()
+                if isinstance(stmt, dict)
+            }
+            latest_margin_period = max(margins.keys()) if margins else None
+            latest_growth_period = max(yoy_growth.keys()) if yoy_growth else None
+            has_data = any(cnt > 0 for cnt in stmt_row_counts.values())
+
+            data["available"] = has_data
+            data["summary"] = {
+                "latest_margin_period": latest_margin_period,
+                "latest_margins": margins.get(latest_margin_period) if latest_margin_period else {},
+                "latest_growth_period": latest_growth_period,
+                "latest_yoy_growth": yoy_growth.get(latest_growth_period) if latest_growth_period else {},
+                "statement_row_counts": stmt_row_counts,
+            }
+            data["warnings"] = list(data.get("warnings") or [])
+            data["read_only"] = True
+            return data
+        finally:
+            await _aclose_if_possible(provider)
+            await _aclose_if_possible(cache)
+
+    try:
+        return _run_async_safe(_fetch())
+    except Exception as exc:
+        return {
+            "symbol": norm_sym,
+            "available": False,
+            "cik": None,
+            "company_name": None,
+            "period": clean_period,
+            "statements": {},
+            "margins": {},
+            "yoy_growth": {},
+            "summary": {},
+            "warnings": [f"SEC financials unavailable for {norm_sym}: {exc}"],
+            "source": "edgartools",
+            "read_only": True,
+        }
+
+
+def handle_meridian_get_macro_snapshot(days: int = 90) -> Dict[str, Any]:
+    """Strictly read-only yield curve, VIX, and macro spreads via FredProvider."""
+    try:
+        safe_days = max(1, min(int(days), 365))
+    except (TypeError, ValueError):
+        safe_days = 90
+
+    async def _fetch() -> Dict[str, Any]:
+        cfg_fn = _resolve_dep("get_terminal_config", "terminal.config", "get_config")
+        cache_cls = _resolve_dep("SQLiteTTLCache", "terminal.cache", "SQLiteTTLCache")
+        provider_cls = _resolve_dep("FredProvider", "terminal.providers.fred_provider", "FredProvider")
+
+        cfg = cfg_fn()
+        cache = cache_cls(cfg.cache_db)
+        provider = None
+        try:
+            provider = provider_cls(config=cfg, cache=cache)
+            res = provider.get_macro_snapshot(days=safe_days)
+            raw = await res if inspect.isawaitable(res) else res
+            snap = _to_jsonable(raw) if not isinstance(raw, dict) else _to_jsonable(raw)
+            if not isinstance(snap, dict):
+                snap = {"raw": snap}
+
+            t10y2y = snap.get("t10y2y")
+            curve_inverted = (float(t10y2y) < 0.0) if isinstance(t10y2y, (int, float)) else None
+            history = snap.get("history") if isinstance(snap.get("history"), list) else []
+            snap["spreads"] = {
+                "t10y2y": t10y2y,
+                "curve_inverted": curve_inverted,
+            }
+            snap["history_count"] = len(history)
+            snap["warnings"] = list(snap.get("warnings") or [])
+            snap["read_only"] = True
+            return snap
+        finally:
+            await _aclose_if_possible(provider)
+            await _aclose_if_possible(cache)
+
+    try:
+        return _run_async_safe(_fetch())
+    except Exception as exc:
+        return {
+            "as_of": "",
+            "yield_curve": [],
+            "t10y2y": None,
+            "vix": None,
+            "dgs3mo": None,
+            "fed_funds": None,
+            "spreads": {"t10y2y": None, "curve_inverted": None},
+            "history": [],
+            "history_count": 0,
+            "warnings": [f"Macro snapshot unavailable: {exc}"],
+            "read_only": True,
+        }
+
+
+def handle_meridian_get_research_signal(
+    symbol: str,
+    history_limit: int = 10,
+    db_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Strictly read-only latest PIT ResearchSignal + recent history summary via ResearchBridge."""
+    norm_sym = (symbol or "").strip().upper()
+    try:
+        safe_limit = max(1, min(int(history_limit), 100))
+    except (TypeError, ValueError):
+        safe_limit = 10
+
+    if not norm_sym:
+        return {
+            "symbol": "",
+            "available": False,
+            "latest": None,
+            "ledger_hash_valid": None,
+            "recent_count": 0,
+            "history_summary": [],
+            "warnings": ["Symbol must not be empty."],
+            "read_only": True,
+        }
+
+    try:
+        cfg_fn = _resolve_dep("get_terminal_config", "terminal.config", "get_config")
+        bridge_cls = _resolve_dep("ResearchBridge", "terminal.research_bridge", "ResearchBridge")
+        bridge_patched = _is_dep_patched("ResearchBridge", "terminal.research_bridge", "ResearchBridge")
+
+        resolved_db = Path(db_path) if db_path is not None else Path(cfg_fn().cache_db)
+        if not bridge_patched and not resolved_db.is_file():
+            return {
+                "symbol": norm_sym,
+                "available": False,
+                "latest": None,
+                "ledger_hash_valid": None,
+                "recent_count": 0,
+                "history_summary": [],
+                "warnings": [f"PIT research ledger not found at {resolved_db}; returning empty read-only result."],
+                "read_only": True,
+            }
+
+        bridge = bridge_cls(db_path=resolved_db)
+        latest = bridge.get_latest_signal(norm_sym)
+        history = bridge.get_signal_history(norm_sym, limit=safe_limit) or []
+
+        warnings: List[str] = []
+        hash_valid: Optional[bool] = None
+        if latest is None:
+            warnings.append(f"No persisted PIT research signal found for {norm_sym}.")
+        else:
+            try:
+                hash_valid = bool(verify_signal_hash(latest))
+            except Exception:
+                hash_valid = None
+
+        history_summary: List[Dict[str, Any]] = []
+        for item in history:
+            d = _to_jsonable(item)
+            if isinstance(d, dict):
+                history_summary.append(
+                    {
+                        "as_of_utc": d.get("as_of_utc", ""),
+                        "conviction_score": d.get("conviction_score"),
+                        "risk_veto": d.get("risk_veto"),
+                        "model_version": d.get("model_version", ""),
+                        "catalyst_window": d.get("catalyst_window", ""),
+                        "ledger_hash": d.get("ledger_hash", ""),
+                    }
+                )
+
+        return {
+            "symbol": norm_sym,
+            "available": latest is not None,
+            "latest": _to_jsonable(latest),
+            "ledger_hash_valid": hash_valid,
+            "recent_count": len(history_summary),
+            "history_summary": history_summary,
+            "warnings": warnings,
+            "read_only": True,
+        }
+    except Exception as exc:
+        return {
+            "symbol": norm_sym,
+            "available": False,
+            "latest": None,
+            "ledger_hash_valid": None,
+            "recent_count": 0,
+            "history_summary": [],
+            "warnings": [f"Research signal unavailable for {norm_sym}: {exc}"],
+            "read_only": True,
+        }
+
+
+def _evaluate_paper_shadow_readonly(
+    evaluator_cls: Any,
+    *,
+    journal_dir: Optional[str] = None,
+    reports_dir: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Invoke PaperShadowEvaluator strictly read-only across supported method signatures."""
+    evaluator = evaluator_cls()
+    eval_fn = getattr(evaluator, "evaluate", None)
+    if not callable(eval_fn):
+        return {"available": False, "warnings": ["PaperShadowEvaluator.evaluate is not callable."]}
+
+    sig = inspect.signature(eval_fn)
+    params = sig.parameters
+    accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+    call_kwargs: Dict[str, Any] = {}
+    if journal_dir is not None and (accepts_kwargs or "journal_dir" in params):
+        call_kwargs["journal_dir"] = journal_dir
+    if reports_dir is not None and (accepts_kwargs or "reports_dir" in params):
+        call_kwargs["reports_dir"] = reports_dir
+
+    # Try calling with optional directory kwargs first; if required data args exist, load read-only data.
+    try:
+        return _to_jsonable(eval_fn(**call_kwargs))
+    except TypeError:
+        from tools.desk_data_loader import (
+            DEFAULT_JOURNAL_DIR,
+            load_drift_summaries,
+            load_portfolio_state,
+            load_shadow_trades,
+        )
+
+        j_dir = Path(journal_dir) if journal_dir is not None else DEFAULT_JOURNAL_DIR
+        pf = load_portfolio_state(journal_dir=j_dir)
+        drifts = load_drift_summaries(journal_dir=j_dir, limit=60)
+        shadows = load_shadow_trades(journal_dir=j_dir, limit=500)
+
+        candidate_args: Dict[str, Any] = {
+            "journal_dir": j_dir,
+            "portfolio_state": pf,
+            "drift_summaries": drifts,
+            "shadow_trades": shadows,
+            "closed_trades": list(pf.get("closed_trades") or []),
+            "daily_returns": [],
+            "shadow_days": len({str(d.get("session_date") or "") for d in drifts if d.get("session_date")}),
+            "empirical_slippage_bps": 0.0,
+            "ledger_drift_count": 0,
+            "risk_breach_count": 0,
+            "hot_path_p99_ms": 0.0,
+        }
+        filtered_kwargs = {
+            k: v for k, v in candidate_args.items() if accepts_kwargs or k in params
+        }
+        return _to_jsonable(eval_fn(**filtered_kwargs))
+
+
+def handle_meridian_get_promotion_scorecard(
+    journal_dir: Optional[str] = None,
+    reports_dir: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Strictly read-only 20-day shadow promotion scorecard via evaluate_promotion_scorecard + PaperShadowEvaluator."""
+    warnings: List[str] = []
+    scorecard: Dict[str, Any] = {}
+
+    try:
+        eval_scorecard_fn = _resolve_dep(
+            "evaluate_promotion_scorecard",
+            "tools.promotion_scorecard",
+            "evaluate_promotion_scorecard",
+        )
+        sc_kwargs: Dict[str, Any] = {}
+        if journal_dir is not None:
+            sc_kwargs["journal_dir"] = journal_dir
+        if reports_dir is not None:
+            sc_kwargs["reports_dir"] = reports_dir
+        raw_sc = eval_scorecard_fn(**sc_kwargs)
+        scorecard = _to_jsonable(raw_sc) if isinstance(raw_sc, dict) else {"raw": _to_jsonable(raw_sc)}
+    except Exception as exc:
+        warnings.append(f"evaluate_promotion_scorecard failed: {exc}")
+        scorecard = {
+            "available": False,
+            "status": "BLOCKED",
+            "all_gates_passed": False,
+            "gates": [],
+            "summary": {},
+        }
+
+    paper_shadow: Dict[str, Any]
+    try:
+        evaluator_cls = _resolve_dep(
+            "PaperShadowEvaluator",
+            "tools.promotion_scorecard",
+            "PaperShadowEvaluator",
+        )
+        if evaluator_cls is not None:
+            paper_shadow = _evaluate_paper_shadow_readonly(
+                evaluator_cls,
+                journal_dir=journal_dir,
+                reports_dir=reports_dir,
+            )
+        else:
+            paper_shadow = {
+                "available": False,
+                "status": scorecard.get("status", "IN_PROGRESS"),
+                "warnings": ["PaperShadowEvaluator not installed in tools.promotion_scorecard."],
+            }
+            warnings.append("PaperShadowEvaluator not available; returning base promotion scorecard only.")
+    except Exception as exc:
+        paper_shadow = {
+            "available": False,
+            "status": "IN_PROGRESS",
+            "warnings": [f"PaperShadowEvaluator read-only evaluation failed: {exc}"],
+        }
+        warnings.append(f"PaperShadowEvaluator failed: {exc}")
+
+    existing_warnings = list(scorecard.get("warnings") or [])
+    scorecard["paper_shadow"] = paper_shadow
+    scorecard["warnings"] = existing_warnings + warnings
+    scorecard["read_only"] = True
+    return scorecard
+
+
 def dispatch_tool(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
     """Execute tool by name with arguments."""
     if tool_name == "resolve_ticker":
@@ -974,6 +1689,39 @@ def dispatch_tool(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
             commission_bps=float(arguments.get("commission_bps", 1.0)),
             risk_free_rate=float(arguments.get("risk_free_rate", 0.04)),
             cash_earns_rf=bool(arguments.get("cash_earns_rf", False)),
+        )
+    elif tool_name == "meridian_get_desk_risk_state":
+        return handle_meridian_get_desk_risk_state(
+            portfolio_file=arguments.get("portfolio_file"),
+            watchlist_file=arguments.get("watchlist_file"),
+        )
+    elif tool_name == "meridian_get_market_bars":
+        return handle_meridian_get_market_bars(
+            symbol=str(arguments.get("symbol", "")),
+            timeframe=str(arguments.get("timeframe", "1D")),
+            limit=int(arguments.get("limit", 60)),
+            sim=bool(arguments.get("sim", False)),
+        )
+    elif tool_name == "meridian_get_sec_financials":
+        return handle_meridian_get_sec_financials(
+            symbol=str(arguments.get("symbol", "")),
+            period=str(arguments.get("period", "annual")),
+            periods=int(arguments.get("periods", 4)),
+        )
+    elif tool_name == "meridian_get_macro_snapshot":
+        return handle_meridian_get_macro_snapshot(
+            days=int(arguments.get("days", 90)),
+        )
+    elif tool_name == "meridian_get_research_signal":
+        return handle_meridian_get_research_signal(
+            symbol=str(arguments.get("symbol", "")),
+            history_limit=int(arguments.get("history_limit", 10)),
+            db_path=arguments.get("db_path"),
+        )
+    elif tool_name == "meridian_get_promotion_scorecard":
+        return handle_meridian_get_promotion_scorecard(
+            journal_dir=arguments.get("journal_dir"),
+            reports_dir=arguments.get("reports_dir"),
         )
     else:
         raise ValueError(f"Unknown tool '{tool_name}'")

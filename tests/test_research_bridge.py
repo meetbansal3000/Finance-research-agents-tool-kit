@@ -106,6 +106,7 @@ def test_research_bridge_pit_sqlite_immutable_hash_and_wal(tmp_path):
 
 def test_research_bridge_offline_fallback_deterministic_and_no_live_calls(tmp_path, monkeypatch):
     # Ensure no live API keys or DeepResearcher URL are active
+    monkeypatch.setenv("MERIDIAN_DEEP_RESEARCHER_URL", "")
     for env_var in ("DEEP_RESEARCHER_SERVER_URL", "NVIDIA_API_KEY", "NVIDIA_API_KEYS", "NVAPI_KEY"):
         monkeypatch.delenv(env_var, raising=False)
 
@@ -131,3 +132,80 @@ def test_research_bridge_offline_fallback_deterministic_and_no_live_calls(tmp_pa
     # Empty ticker rejected
     with pytest.raises(ValueError):
         asyncio.run(bridge.run_research("   ", offline=True))
+
+
+def test_research_bridge_meridian_deep_researcher_url_cold_path_and_unreachable_fallback(tmp_path, monkeypatch):
+    for env_var in ("NVIDIA_API_KEY", "NVIDIA_API_KEYS", "NVAPI_KEY"):
+        monkeypatch.delenv(env_var, raising=False)
+
+    monkeypatch.setenv("MERIDIAN_DEEP_RESEARCHER_URL", "http://127.0.0.1:8000")
+    monkeypatch.setenv("MERIDIAN_DEEP_RESEARCHER_TIMEOUT", "12.5")
+
+    captured_init: dict[str, object] = {}
+
+    class _FakeLiveDeepResearcherClient:
+        def __init__(self, base_url=None, timeout=90.0):
+            captured_init["base_url"] = base_url
+            captured_init["timeout"] = timeout
+
+        def check_health(self):
+            return {"reachable": True, "status": "healthy"}
+
+        def run_chat(self, query, ticker=None):
+            return {
+                "ok": True,
+                "content": (
+                    '{"conviction_score": 0.68, "risk_veto": false, '
+                    '"catalyst_window": "Q4 Earnings", '
+                    '"bull_case": ["Data center demand remains elevated"], '
+                    '"bear_case": ["Gross margin normalization risk"], '
+                    '"sources": ["nat-serve-8000"], '
+                    '"summary": "Constructive cold-path brief from DeepResearcher."}'
+                ),
+            }
+
+    monkeypatch.setattr("terminal.research_bridge.DeepResearcherClient", _FakeLiveDeepResearcherClient)
+
+    db_file = tmp_path / "terminal_cache.db"
+    bridge = ResearchBridge(db_path=db_file)
+    sig_live = asyncio.run(
+        bridge.run_research("NVDA", offline=False, sec_context={"revenue_growth_pct": 25.0}, news_context={})
+    )
+
+    assert captured_init["base_url"] == "http://127.0.0.1:8000"
+    assert captured_init["timeout"] == 12.5
+    assert sig_live.ticker == "NVDA"
+    assert sig_live.conviction_score == 0.68
+    assert sig_live.risk_veto is False
+    assert sig_live.model_version == "deep-researcher-live"
+    assert "deep-researcher" in sig_live.sources
+    assert verify_signal_hash(sig_live) is True
+
+    # Verify immutable PIT SQLite persistence
+    latest = bridge.get_latest_signal("NVDA")
+    assert latest is not None
+    assert latest.ledger_hash == sig_live.ledger_hash
+
+    # Now simulate unreachable MERIDIAN_DEEP_RESEARCHER_URL -> deterministic offline fallback
+    class _UnreachableDeepResearcherClient:
+        def __init__(self, base_url=None, timeout=90.0):
+            captured_init["fallback_base_url"] = base_url
+            captured_init["fallback_timeout"] = timeout
+
+        def check_health(self):
+            return {"reachable": False, "status": "offline"}
+
+        def run_chat(self, query, ticker=None):  # pragma: no cover - must not be called when unreachable
+            raise AssertionError("run_chat should not run when health check fails")
+
+    monkeypatch.setenv("MERIDIAN_DEEP_RESEARCHER_URL", "http://127.0.0.1:19999")
+    monkeypatch.setattr("terminal.research_bridge.DeepResearcherClient", _UnreachableDeepResearcherClient)
+
+    bridge_unreach = ResearchBridge(db_path=db_file)
+    sig_fb = asyncio.run(
+        bridge_unreach.run_research("NVDA", offline=False, sec_context={"revenue_growth_pct": 25.0}, news_context={})
+    )
+    assert captured_init["fallback_base_url"] == "http://127.0.0.1:19999"
+    assert sig_fb.model_version == "deterministic-offline-v1"
+    assert verify_signal_hash(sig_fb) is True
+    assert len(bridge_unreach.get_signal_history("NVDA", limit=10)) == 2

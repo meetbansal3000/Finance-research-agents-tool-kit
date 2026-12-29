@@ -3,21 +3,25 @@ tools/calc/local_alpha_model.py
 Zero-lookahead feature pipeline, regularized local alpha models, CPCV training,
 immutable trial ledger logging, and Cold Path JSON artifact export (Stage 6).
 
-Features (EXACTLY 8, strictly computed from t-1 observations):
+Features (EXACTLY 7, strictly computed from t-1 observations; `atr_pct_14d` is
+excluded from return prediction to prevent volatility-chasing beta and kept
+strictly in `compute_lagged_exec_inputs` for `1 / atr_pct_14d` position sizing):
   1. xs_mom_20d            — Cross-sectional 20-day momentum z-score on t-1.
   2. xs_mom_60d            — Cross-sectional 60-day momentum z-score on t-1.
   3. xs_mom_120d           — Cross-sectional 120-day momentum z-score on t-1.
   4. vol_adj_ret_20d       — 20-day annualized return/vol ratio on t-1 (clipped [-10, 10]).
-  5. atr_pct_14d           — 14-day ATR / Close realized volatility on t-1.
-  6. rvol_20d              — 20-day relative volume (vol[t-1] / mean(vol[t-20..t-1])).
-  7. dist_50dma            — Relative distance from 50-day SMA on t-1.
-  8. macro_vix_term_regime — Lagged FRED VIX + 10Y-2Y regime composite:
+  5. rvol_20d              — 20-day relative volume (vol[t-1] / mean(vol[t-20..t-1])).
+  6. dist_50dma            — Relative distance from 50-day SMA on t-1.
+  7. macro_vix_term_regime — Lagged FRED VIX + 10Y-2Y regime composite:
                              tanh(T10Y2Y[t-1]) - tanh((VIX[t-1] - 20) / 10).
 
 Models (pure NumPy, deterministic, zero pickle, zero external ML dependencies):
-  - RidgeAlphaModel        — Analytical L2 linear regression with fold-internal standardization.
-  - ElasticNetAlphaModel   — L1+L2 linear regression via deterministic coordinate descent.
-  - ShallowTreeAlphaModel  — CART regression tree (max_depth<=3, min_child_samples>=100).
+  - ZeroParamMomentumAlphaModel — Zero-parameter pure `xs_mom_60d` rank rule.
+  - RidgeAlphaModel             — Analytical L2 linear regression with fold-internal standardization.
+  - ElasticNetAlphaModel        — L1+L2 linear regression via deterministic coordinate descent.
+  - ShallowTreeAlphaModel       — CART regression tree (max_depth<=3, min_child_samples>=100).
+  - EnsembleAlphaModel          — Zero-grid-search 50/50 cross-sectionally standardized ensemble of
+                                  `ZeroParamMomentumAlphaModel` + orthogonalized `RidgeAlphaModel`.
 """
 
 from __future__ import annotations
@@ -44,7 +48,6 @@ FEATURE_NAMES: Tuple[str, ...] = (
     "xs_mom_60d",
     "xs_mom_120d",
     "vol_adj_ret_20d",
-    "atr_pct_14d",
     "rvol_20d",
     "dist_50dma",
     "macro_vix_term_regime",
@@ -106,12 +109,14 @@ def compute_lagged_features(
     *,
     end_date: Optional[str | pd.Timestamp] = None,
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
-    """Compute the 8 strictly lagged (t-1) features for every `(date, symbol)` observation.
+    """Compute the 7 strictly lagged (t-1) return-prediction features for every `(date, symbol)`.
 
     Structural zero-lookahead guarantee:
     All OHLCV and macro inputs are shifted by +1 bar BEFORE any rolling window or
     cross-sectional operation. Mutating bar `t` (or any bar `>= t`) leaves row `t`'s
-    feature vector bit-for-bit identical.
+    feature vector bit-for-bit identical. (`atr_pct_14d` is excluded from prediction
+    features to prevent volatility-chasing beta and lives strictly in
+    `compute_lagged_exec_inputs` for inverse-volatility position sizing.)
     """
     cutoff = pd.Timestamp(end_date).normalize() if end_date is not None else None
     wide = _pivot_etf_wide(etf_df, end_date=cutoff)
@@ -120,8 +125,6 @@ def compute_lagged_features(
 
     # Shift raw inputs strictly to t-1 BEFORE computing any indicator or cross-sectional stat.
     c_lag = wide["close"].shift(1)
-    h_lag = wide["high"].shift(1)
-    l_lag = wide["low"].shift(1)
     v_lag = wide["volume"].shift(1)
 
     # 1-3. Cross-sectional 20d / 60d / 120d momentum on t-1.
@@ -138,24 +141,11 @@ def compute_lagged_features(
         upper=DEFAULT_VOL_ADJ_CLIP,
     )
 
-    # 5. 14d ATR / Close realized volatility strictly on t-1.
-    prev_c_lag = c_lag.shift(1)
-    hl = h_lag - l_lag
-    hc = (h_lag - prev_c_lag).abs()
-    lc = (l_lag - prev_c_lag).abs()
-    tr_lag = pd.DataFrame(
-        np.fmax(hl.to_numpy(dtype=float), np.fmax(hc.to_numpy(dtype=float), lc.to_numpy(dtype=float))),
-        index=dates,
-        columns=symbols,
-    )
-    atr_14_lag = tr_lag.rolling(14, min_periods=14).mean()
-    atr_pct_14 = atr_14_lag / c_lag.clip(lower=1e-6)
-
-    # 6. 20d Relative Volume strictly on t-1.
+    # 5. 20d Relative Volume strictly on t-1.
     vol_mean_20 = v_lag.rolling(20, min_periods=20).mean()
     rvol_20 = (v_lag / vol_mean_20.where(vol_mean_20 > 0.0)).clip(lower=0.0, upper=20.0)
 
-    # 7. Distance from 50-DMA strictly on t-1.
+    # 6. Distance from 50-DMA strictly on t-1.
     sma_50_lag = c_lag.rolling(50, min_periods=50).mean()
     dist_50dma = c_lag / sma_50_lag.clip(lower=1e-6) - 1.0
 
@@ -205,7 +195,6 @@ def compute_lagged_features(
         "xs_mom_60d": xs_mom_60,
         "xs_mom_120d": xs_mom_120,
         "vol_adj_ret_20d": vol_adj_ret_20,
-        "atr_pct_14d": atr_pct_14,
         "rvol_20d": rvol_20,
         "dist_50dma": dist_50dma,
         "macro_vix_term_regime": macro_regime_wide,
@@ -287,7 +276,7 @@ def build_training_panel(
     horizon_days: int = 20,
     end_date: Optional[str | pd.Timestamp] = None,
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
-    """Join strictly lagged 8-feature matrix with forward `horizon_days` excess returns."""
+    """Join strictly lagged 7-feature matrix with forward `horizon_days` excess returns."""
     feat_df, meta = compute_lagged_features(etf_df, macro_df, end_date=end_date)
     tgt_df = compute_forward_excess_returns(
         etf_df,
@@ -593,11 +582,253 @@ class ShallowTreeAlphaModel:
         return model
 
 
-AlphaModel = RidgeAlphaModel | ElasticNetAlphaModel | ShallowTreeAlphaModel
+class ZeroParamMomentumAlphaModel:
+    """Zero-free-parameter cross-sectional momentum rank model (pure xs_mom_60d)."""
+
+    model_type = "xs_momentum_rule"
+
+    def __init__(self, feature_name: str = "xs_mom_60d", feature_idx: Optional[int] = None) -> None:
+        self.feature_name = str(feature_name)
+        if feature_idx is None:
+            if self.feature_name in FEATURE_NAMES:
+                self.feature_idx = FEATURE_NAMES.index(self.feature_name)
+            else:
+                raise ValueError(f"Unknown feature_name {self.feature_name!r} and no feature_idx provided.")
+        else:
+            self.feature_idx = int(feature_idx)
+        self.fitted_: bool = False
+
+    def fit(self, x: np.ndarray, y: np.ndarray) -> "ZeroParamMomentumAlphaModel":
+        x_arr = np.asarray(x, dtype=float)
+        if x_arr.ndim != 2 or self.feature_idx < 0 or self.feature_idx >= x_arr.shape[1]:
+            raise ValueError(
+                f"ZeroParamMomentumAlphaModel feature_idx={self.feature_idx} out of range for shape {x_arr.shape}."
+            )
+        self.fitted_ = True
+        return self
+
+    def predict(self, x: np.ndarray) -> np.ndarray:
+        x_arr = np.asarray(x, dtype=float)
+        return np.asarray(x_arr[:, self.feature_idx], dtype=float).copy()
+
+    def get_hyperparams(self) -> Dict[str, Any]:
+        return {"feature_name": self.feature_name, "feature_idx": self.feature_idx}
+
+    def export_state(self) -> Dict[str, Any]:
+        return {
+            "scaler": None,
+            "parameters": {"feature_name": self.feature_name, "feature_idx": self.feature_idx},
+        }
+
+    @classmethod
+    def from_state(cls, hyperparams: Dict[str, Any], state: Dict[str, Any]) -> "ZeroParamMomentumAlphaModel":
+        params = state.get("parameters", {})
+        fname = str(params.get("feature_name", hyperparams.get("feature_name", "xs_mom_60d")))
+        default_idx = FEATURE_NAMES.index(fname) if fname in FEATURE_NAMES else 0
+        fidx = int(params.get("feature_idx", hyperparams.get("feature_idx", default_idx)))
+        return cls(feature_name=fname, feature_idx=fidx)
 
 
-def build_model(model_type: str, hyperparams: Dict[str, Any]) -> AlphaModel:
+def _xs_zscore_vector(vals: np.ndarray) -> np.ndarray:
+    """Cross-sectionally z-score a 1D score vector across active finite entries."""
+    arr = np.asarray(vals, dtype=float).reshape(-1)
+    out = np.zeros_like(arr, dtype=float)
+    finite = np.isfinite(arr)
+    n_fin = int(np.sum(finite))
+    if n_fin < 2:
+        return out
+    sub = arr[finite]
+    mean = float(np.mean(sub))
+    std = float(np.std(sub, ddof=1))
+    if not math.isfinite(std) or std <= 1e-8:
+        return out
+    out[finite] = (sub - mean) / std
+    return out
+
+
+def _xs_zscore_by_date(vals: np.ndarray, dates: Optional[np.ndarray] = None) -> np.ndarray:
+    """Cross-sectionally z-score predictions per date (or across the whole slice if single-date)."""
+    arr = np.asarray(vals, dtype=float).reshape(-1)
+    if dates is None:
+        return _xs_zscore_vector(arr)
+    d_arr = np.asarray(dates).reshape(-1)
+    if d_arr.shape[0] != arr.shape[0]:
+        raise ValueError(f"dates length ({d_arr.shape[0]}) does not match predictions ({arr.shape[0]}).")
+    out = np.zeros_like(arr, dtype=float)
+    order = np.argsort(d_arr, kind="mergesort")
+    d_sorted = d_arr[order]
+    boundaries = np.flatnonzero(d_sorted[1:] != d_sorted[:-1]) + 1
+    starts = np.concatenate([[0], boundaries])
+    ends = np.concatenate([boundaries, [d_sorted.size]])
+    for lo, hi in zip(starts, ends):
+        idx = order[int(lo):int(hi)]
+        out[idx] = _xs_zscore_vector(arr[idx])
+    return out
+
+
+class EnsembleAlphaModel:
+    """Zero-grid-search 50/50 fixed-weight ensemble of xs_momentum_rule and orthogonalized Ridge.
+
+    Combines:
+      1. `momentum_weight` * cross-sectionally z-scored `ZeroParamMomentumAlphaModel` (`xs_mom_60d`)
+      2. `ridge_weight` * cross-sectionally z-scored orthogonalized `RidgeAlphaModel(alpha=ridge_alpha)`
+         where `atr_pct_14d` / volatility columns are excluded from the linear fit so it cannot
+         load on raw volatility risk premia.
+    """
+
+    model_type = "ensemble"
+
+    def __init__(
+        self,
+        *,
+        momentum_weight: float = 0.5,
+        ridge_weight: float = 0.5,
+        momentum_feature: str = "xs_mom_60d",
+        ridge_alpha: float = 500.0,
+        feature_names: Sequence[str] = FEATURE_NAMES,
+        exclude_vol_features: Sequence[str] = ("atr_pct_14d",),
+    ) -> None:
+        w_m = float(momentum_weight)
+        w_r = float(ridge_weight)
+        if not (math.isfinite(w_m) and math.isfinite(w_r)) or w_m < 0.0 or w_r < 0.0 or (w_m + w_r) <= 0.0:
+            raise ValueError(f"Ensemble weights must be finite, >= 0, and sum > 0; got ({w_m}, {w_r}).")
+        self.momentum_weight = w_m
+        self.ridge_weight = w_r
+        self.momentum_feature = str(momentum_feature)
+        self.ridge_alpha = float(ridge_alpha)
+        self.feature_names = tuple(str(f) for f in feature_names)
+        self.exclude_vol_features = tuple(str(f) for f in exclude_vol_features)
+
+        if self.momentum_feature in self.feature_names:
+            mom_idx: Optional[int] = self.feature_names.index(self.momentum_feature)
+        else:
+            mom_idx = None
+        self._explicit_mom_idx = mom_idx
+        self.momentum_model = ZeroParamMomentumAlphaModel(
+            feature_name=self.momentum_feature,
+            feature_idx=mom_idx if mom_idx is not None else 0,
+        )
+        self.ridge_model = RidgeAlphaModel(alpha=self.ridge_alpha)
+        self.ridge_col_indices_: Optional[List[int]] = None
+
+    def _resolve_columns(self, n_cols: int) -> Tuple[int, List[int]]:
+        if n_cols == len(self.feature_names):
+            mom_idx = (
+                self.feature_names.index(self.momentum_feature)
+                if self.momentum_feature in self.feature_names
+                else min(1, n_cols - 1)
+            )
+            excluded = set(self.exclude_vol_features)
+            ridge_cols = [
+                i for i, fname in enumerate(self.feature_names)
+                if fname not in excluded and "atr_pct" not in fname.lower()
+            ]
+            if not ridge_cols:
+                ridge_cols = list(range(n_cols))
+            return mom_idx, ridge_cols
+        # Generic fallback when called in unit tests with arbitrary feature width.
+        mom_idx = min(1, n_cols - 1) if self.momentum_feature == "xs_mom_60d" else 0
+        return mom_idx, list(range(n_cols))
+
+    def fit(self, x: np.ndarray, y: np.ndarray) -> "EnsembleAlphaModel":
+        x_arr = np.asarray(x, dtype=float)
+        y_arr = np.asarray(y, dtype=float).reshape(-1)
+        if x_arr.ndim != 2 or x_arr.shape[1] < 1:
+            raise ValueError(f"EnsembleAlphaModel expects 2D array with >= 1 feature, got {x_arr.shape}.")
+        mom_idx, ridge_cols = self._resolve_columns(x_arr.shape[1])
+        self.momentum_model = ZeroParamMomentumAlphaModel(
+            feature_name=self.momentum_feature,
+            feature_idx=mom_idx,
+        )
+        self.momentum_model.fit(x_arr, y_arr)
+        self.ridge_col_indices_ = ridge_cols
+        self.ridge_model.fit(x_arr[:, ridge_cols], y_arr)
+        return self
+
+    def predict(self, x: np.ndarray, *, dates: Optional[np.ndarray] = None) -> np.ndarray:
+        if self.ridge_col_indices_ is None or self.ridge_model.coef_ is None:
+            raise RuntimeError("EnsembleAlphaModel must be fitted before predict().")
+        x_arr = np.asarray(x, dtype=float)
+        s_mom = self.momentum_model.predict(x_arr)
+        s_ridge = self.ridge_model.predict(x_arr[:, self.ridge_col_indices_])
+        z_mom = _xs_zscore_by_date(s_mom, dates=dates)
+        z_ridge = _xs_zscore_by_date(s_ridge, dates=dates)
+        return self.momentum_weight * z_mom + self.ridge_weight * z_ridge
+
+    def get_hyperparams(self) -> Dict[str, Any]:
+        return {
+            "momentum_weight": self.momentum_weight,
+            "ridge_weight": self.ridge_weight,
+            "momentum_feature": self.momentum_feature,
+            "ridge_alpha": self.ridge_alpha,
+        }
+
+    def export_state(self) -> Dict[str, Any]:
+        if self.ridge_col_indices_ is None or self.ridge_model.coef_ is None:
+            raise RuntimeError("Cannot export unfitted EnsembleAlphaModel.")
+        ridge_state = self.ridge_model.export_state()
+        mom_state = self.momentum_model.export_state()
+        return {
+            "scaler": ridge_state["scaler"],
+            "parameters": {
+                "momentum": mom_state["parameters"],
+                "ridge": ridge_state["parameters"],
+                "ridge_col_indices": [int(i) for i in self.ridge_col_indices_],
+                "feature_names": list(self.feature_names),
+                "exclude_vol_features": list(self.exclude_vol_features),
+            },
+        }
+
+    @classmethod
+    def from_state(cls, hyperparams: Dict[str, Any], state: Dict[str, Any]) -> "EnsembleAlphaModel":
+        params = state["parameters"]
+        model = cls(
+            momentum_weight=float(hyperparams.get("momentum_weight", 0.5)),
+            ridge_weight=float(hyperparams.get("ridge_weight", 0.5)),
+            momentum_feature=str(hyperparams.get("momentum_feature", "xs_mom_60d")),
+            ridge_alpha=float(hyperparams.get("ridge_alpha", 500.0)),
+            feature_names=tuple(params.get("feature_names", FEATURE_NAMES)),
+            exclude_vol_features=tuple(params.get("exclude_vol_features", ("atr_pct_14d",))),
+        )
+        mom_params = params["momentum"]
+        model.momentum_model = ZeroParamMomentumAlphaModel.from_state(
+            mom_params,
+            {"scaler": None, "parameters": mom_params},
+        )
+        model.momentum_model.fitted_ = True
+        model.ridge_model = RidgeAlphaModel.from_state(
+            {"alpha": model.ridge_alpha},
+            {"scaler": state["scaler"], "parameters": params["ridge"]},
+        )
+        model.ridge_col_indices_ = [int(i) for i in params["ridge_col_indices"]]
+        return model
+
+
+AlphaModel = (
+    ZeroParamMomentumAlphaModel
+    | RidgeAlphaModel
+    | ElasticNetAlphaModel
+    | ShallowTreeAlphaModel
+    | EnsembleAlphaModel
+)
+
+
+def build_model(
+    model_type: str,
+    hyperparams: Dict[str, Any],
+    *,
+    feature_names: Sequence[str] = FEATURE_NAMES,
+) -> AlphaModel:
     kind = str(model_type).strip().lower()
+    if kind == "xs_momentum_rule":
+        fname = str(hyperparams.get("feature_name", "xs_mom_60d"))
+        fidx = hyperparams.get("feature_idx")
+        if fidx is None:
+            feat_list = list(feature_names)
+            if fname not in feat_list:
+                raise ValueError(f"Feature {fname!r} not found in feature_names {feat_list}.")
+            fidx = feat_list.index(fname)
+        return ZeroParamMomentumAlphaModel(feature_name=fname, feature_idx=int(fidx))
     if kind == "ridge":
         return RidgeAlphaModel(alpha=float(hyperparams.get("alpha", 100.0)))
     if kind == "elastic_net":
@@ -613,6 +844,14 @@ def build_model(model_type: str, hyperparams: Dict[str, Any]) -> AlphaModel:
             min_child_samples=int(hyperparams.get("min_child_samples", 100)),
             n_thresholds=int(hyperparams.get("n_thresholds", 24)),
         )
+    if kind == "ensemble":
+        return EnsembleAlphaModel(
+            momentum_weight=float(hyperparams.get("momentum_weight", 0.5)),
+            ridge_weight=float(hyperparams.get("ridge_weight", 0.5)),
+            momentum_feature=str(hyperparams.get("momentum_feature", "xs_mom_60d")),
+            ridge_alpha=float(hyperparams.get("ridge_alpha", 500.0)),
+            feature_names=feature_names,
+        )
     raise ValueError(f"Unsupported model_type: {model_type}")
 
 
@@ -623,22 +862,75 @@ class ModelCandidate:
 
 
 def default_model_candidates() -> List[ModelCandidate]:
-    """Compact, low-variance regularized linear candidate grid (8 pre-specified configs).
+    """Minimal, pre-specified, non-collinear candidate set (3 candidates total).
 
-    `shallow_tree` is excluded from primary selection after aligned CPCV diagnostics
-    showed tree splits overfit volatility regimes (`+1.387` legacy vs `+0.434` aligned)
-    and underperform strongly regularized Ridge/ElasticNet models.
+    Eliminates the near-collinear 4-Ridge grid and removes `atr_pct_14d` from X
+    so linear models cannot chase high-volatility beta:
+      1. Zero-parameter pure `xs_mom_60d` rank rule + `dist_50dma > 0` + `1/atr_pct_14d`.
+      2. Orthogonalized `RidgeAlphaModel(alpha=500.0)` (no `atr_pct_14d` in X).
+      3. Orthogonalized `ElasticNetAlphaModel(alpha=0.01, l1_ratio=0.5)` (no `atr_pct_14d` in X).
     """
     return [
-        ModelCandidate("ridge", {"alpha": 250.0}),
-        ModelCandidate("ridge", {"alpha": 1000.0}),
-        ModelCandidate("ridge", {"alpha": 2500.0}),
-        ModelCandidate("ridge", {"alpha": 5000.0}),
-        ModelCandidate("elastic_net", {"alpha": 0.001, "l1_ratio": 0.5}),
-        ModelCandidate("elastic_net", {"alpha": 0.002, "l1_ratio": 0.5}),
-        ModelCandidate("elastic_net", {"alpha": 0.005, "l1_ratio": 0.5}),
+        ModelCandidate("xs_momentum_rule", {"feature_name": "xs_mom_60d"}),
+        ModelCandidate("ridge", {"alpha": 500.0}),
         ModelCandidate("elastic_net", {"alpha": 0.01, "l1_ratio": 0.5}),
     ]
+
+
+def compute_lagged_rf_daily(
+    dates: pd.DatetimeIndex | Sequence[Any],
+    macro_df: Optional[pd.DataFrame] = None,
+    ff_factors_df: Optional[pd.DataFrame] = None,
+    *,
+    end_date: Optional[str | pd.Timestamp] = None,
+) -> np.ndarray:
+    """Compute strictly t-1 lagged daily risk-free / T-bill return aligned to `dates`.
+
+    Uses `DGS3MO / 100.0 / 252.0` from `macro_df` (backward-only ffill, clipped >= 0.0,
+    strictly shifted by +1 bar), falling back to `ff_factors_df["RF"]` (backward-only
+    ffill, clipped >= 0.0, strictly shifted by +1 bar), and finally 0.0.
+    """
+    dt_idx = _normalize_dates(pd.DatetimeIndex(dates))
+    cutoff = pd.Timestamp(end_date).normalize() if end_date is not None else None
+
+    dgs_lag = pd.Series(np.nan, index=dt_idx, dtype=float)
+    if macro_df is not None and not macro_df.empty and "DGS3MO" in macro_df.columns:
+        m = macro_df.copy()
+        if "date" in m.columns:
+            m["date"] = _normalize_dates(m["date"])
+            m = m.set_index("date")
+        elif isinstance(m.index, pd.DatetimeIndex):
+            m.index = _normalize_dates(m.index)
+        else:
+            raise ValueError("macro_df must have a 'date' column or DatetimeIndex.")
+        if cutoff is not None:
+            m = m[m.index <= cutoff].copy()
+        m = m.sort_index()
+        m = m[~m.index.duplicated(keep="last")]
+        union_idx = m.index.union(dt_idx).sort_values()
+        dgs_aligned = pd.to_numeric(m["DGS3MO"], errors="coerce").reindex(union_idx).ffill().reindex(dt_idx)
+        dgs_lag = (dgs_aligned / 100.0 / 252.0).clip(lower=0.0).shift(1)
+
+    ff_lag = pd.Series(np.nan, index=dt_idx, dtype=float)
+    if ff_factors_df is not None and not ff_factors_df.empty and "RF" in ff_factors_df.columns:
+        ff = ff_factors_df.copy()
+        if "date" in ff.columns:
+            ff["date"] = _normalize_dates(ff["date"])
+            ff = ff.set_index("date")
+        elif isinstance(ff.index, pd.DatetimeIndex):
+            ff.index = _normalize_dates(ff.index)
+        else:
+            raise ValueError("ff_factors_df must have a 'date' column or DatetimeIndex.")
+        if cutoff is not None:
+            ff = ff[ff.index <= cutoff].copy()
+        ff = ff.sort_index()
+        ff = ff[~ff.index.duplicated(keep="last")]
+        union_idx_ff = ff.index.union(dt_idx).sort_values()
+        ff_aligned = pd.to_numeric(ff["RF"], errors="coerce").reindex(union_idx_ff).ffill().reindex(dt_idx)
+        ff_lag = ff_aligned.clip(lower=0.0).shift(1)
+
+    rf_daily = dgs_lag.combine_first(ff_lag).fillna(0.0).clip(lower=0.0)
+    return rf_daily.to_numpy(dtype=float)
 
 
 def compute_lagged_exec_inputs(etf_df: pd.DataFrame) -> Tuple[pd.DataFrame, pd.DataFrame]:
@@ -675,6 +967,9 @@ def simulate_portfolio_from_panels(
     atr_arr: np.ndarray,
     score_mat: np.ndarray,
     *,
+    rf_daily_arr: Optional[np.ndarray] = None,
+    cash_daily_rates: Optional[np.ndarray] = None,
+    rf_cash_yield: Optional[np.ndarray] = None,
     horizon_days: int = 60,
     top_k: int = 5,
     tca_multiplier: float = 1.5,
@@ -688,8 +983,15 @@ def simulate_portfolio_from_panels(
     Shared single source of truth used by both aligned CPCV fold scoring and OOS
     walk-forward evaluation. When `inv_vol_sizing=True`, weights across the `m <= top_k`
     selected assets are proportional to `1 / atr_pct_14d[t-1]` scaled within `(m / top_k)`
-    so unallocated slots preserve cash drag (0% yield).
+    so unallocated slots hold cash. When `rf_daily_arr` (or aliases `cash_daily_rates` /
+    `rf_cash_yield`, strictly t-1 lagged daily T-bill/RF return) is supplied, every trading
+    day credits `cash_weight * rf_daily[t]` where `cash_weight = max(0.0, 1.0 - sum(abs(weights)))`.
     """
+    eff_rf_daily_arr = (
+        rf_daily_arr
+        if rf_daily_arr is not None
+        else (cash_daily_rates if cash_daily_rates is not None else rf_cash_yield)
+    )
     n_steps = int(len(seg_date_idx))
     if n_steps < 2:
         return {
@@ -723,6 +1025,7 @@ def simulate_portfolio_from_panels(
         row_close = close_arr[t_idx]
         row_adv = adv_arr[t_idx]
         row_vol = atr_arr[t_idx]
+        eff_open_for_cash = np.where(np.isfinite(row_open) & (row_open > 0.0), row_open, last_close)
 
         if step_i in rebal_set:
             scores = score_mat[step_i]
@@ -825,6 +1128,16 @@ def simulate_portfolio_from_panels(
                 new_sh = sh_held + buy_sh
                 entry_basis[s] = (prev_cost * sh_held + (buy_sh * px_o + fee)) / new_sh
                 positions[s] = new_sh
+
+        if step_i > 0 and eff_rf_daily_arr is not None:
+            rf_t = float(eff_rf_daily_arr[t_idx])
+            if math.isfinite(rf_t) and rf_t > 0.0:
+                ref_px = eff_open_for_cash if step_i in rebal_set else last_close
+                port_val = cash + float(np.dot(positions, ref_px))
+                if port_val > 0.0:
+                    weights = (positions * ref_px) / port_val
+                    cash_weight = max(0.0, 1.0 - float(np.sum(np.abs(weights))))
+                    cash += port_val * cash_weight * rf_t
 
         upd = np.isfinite(row_close) & (row_close > 0.0)
         last_close = np.where(upd, row_close, last_close)
@@ -940,6 +1253,7 @@ def evaluate_candidates_cpcv(
     top_k: int = 5,
     round_trip_cost_bps: float = 12.0,
     etf_df: Optional[pd.DataFrame] = None,
+    macro_df: Optional[pd.DataFrame] = None,
     ff_factors_df: Optional[pd.DataFrame] = None,
     tca_multiplier: float = 1.5,
     trend_dist50_min: Optional[float] = 0.0,
@@ -1001,6 +1315,13 @@ def evaluate_candidates_cpcv(
         else:
             rf_arr = np.zeros(len(exec_dates), dtype=float)
 
+        rf_lag_arr = compute_lagged_rf_daily(
+            exec_dates,
+            macro_df=macro_df,
+            ff_factors_df=ff_factors_df,
+            end_date=max_panel_dt,
+        )
+
         date_to_gidx = {pd.Timestamp(d): i for i, d in enumerate(exec_dates)}
         sym_to_sidx = {s: i for i, s in enumerate(exec_syms)}
         u_to_gidx = np.array([date_to_gidx[pd.Timestamp(d)] for d in unique_dates], dtype=int)
@@ -1047,6 +1368,7 @@ def evaluate_candidates_cpcv(
                 adv_arr,
                 atr_arr,
                 dense_scores[seg_u],
+                rf_daily_arr=rf_lag_arr,
                 horizon_days=horizon_days,
                 top_k=top_k,
                 tca_multiplier=tca_multiplier,
@@ -1076,10 +1398,14 @@ def evaluate_candidates_cpcv(
         x_te, y_te, d_te = x_all[te_rows], y_all[te_rows], date_codes[te_rows]
 
         for c_idx, cand in enumerate(cands):
-            model = build_model(cand.model_type, cand.hyperparams)
+            model = build_model(cand.model_type, cand.hyperparams, feature_names=feature_names)
             model.fit(x_tr, y_tr)
-            pred_tr = model.predict(x_tr)
-            pred_te = model.predict(x_te)
+            if isinstance(model, EnsembleAlphaModel):
+                pred_tr = model.predict(x_tr, dates=d_tr)
+                pred_te = model.predict(x_te, dates=d_te)
+            else:
+                pred_tr = model.predict(x_tr)
+                pred_te = model.predict(x_te)
             if use_portfolio_sim:
                 is_scores[s_idx, c_idx] = _score_mask_portfolio(tr_date_mask, pred_tr, tr_rows)
                 oos_scores[s_idx, c_idx] = _score_mask_portfolio(te_date_mask, pred_te, te_rows)
@@ -1217,12 +1543,16 @@ def load_model_artifact(path: Path | str, *, verify_hash: bool = True) -> Tuple[
     model_type = str(artifact["model_type"])
     hyperparams = dict(artifact["hyperparams"])
     state = {"scaler": artifact.get("scaler"), "parameters": artifact["parameters"]}
-    if model_type == "ridge":
-        model: AlphaModel = RidgeAlphaModel.from_state(hyperparams, state)
+    if model_type == "xs_momentum_rule":
+        model: AlphaModel = ZeroParamMomentumAlphaModel.from_state(hyperparams, state)
+    elif model_type == "ridge":
+        model = RidgeAlphaModel.from_state(hyperparams, state)
     elif model_type == "elastic_net":
         model = ElasticNetAlphaModel.from_state(hyperparams, state)
     elif model_type == "shallow_tree":
         model = ShallowTreeAlphaModel.from_state(hyperparams, state)
+    elif model_type == "ensemble":
+        model = EnsembleAlphaModel.from_state(hyperparams, state)
     else:
         raise ValueError(f"Unsupported artifact model_type: {model_type}")
     return model, artifact

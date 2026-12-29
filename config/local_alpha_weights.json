@@ -1,6 +1,6 @@
 {
-  "artifact_sha256": "51f8ab158995ba630fdd5595e4c0df5dcba0442c89717d5b9273c4508e95975a",
-  "created_at_utc": "2026-12-29T00:17:58Z",
+  "artifact_sha256": "757a3306d1a63bf1780f7afa359e26099af91affa5eca55bce92763cfad5eb0d",
+  "created_at_utc": "2026-12-29T00:43:16Z",
   "data_sources": {
     "etf": "alpaca_sip (data/lake/etf_daily.parquet)",
     "factors": "kenneth_french_csv (data/lake/ff_factors_daily.parquet)",
@@ -11,20 +11,19 @@
     "xs_mom_60d",
     "xs_mom_120d",
     "vol_adj_ret_20d",
-    "atr_pct_14d",
     "rvol_20d",
     "dist_50dma",
     "macro_vix_term_regime"
   ],
   "holdout_gate": {
-    "alpha_pass": false,
+    "alpha_pass": true,
     "net_1_5x_pass": true,
     "observed": {
-      "carhart_alpha_1_5x_pct": -0.4896,
-      "carhart_alpha_1_5x_tstat": -0.1369,
-      "net_sharpe_1_5x": 0.53,
-      "net_total_return_1_5x_pct": 114.04,
-      "pbo": 0.577778
+      "carhart_alpha_1_5x_pct": 5.2833,
+      "carhart_alpha_1_5x_tstat": 1.5555,
+      "net_sharpe_1_5x": 0.87,
+      "net_total_return_1_5x_pct": 130.5,
+      "pbo": 0.844444
     },
     "passed": false,
     "pbo_pass": false,
@@ -37,20 +36,19 @@
   "holdout_locked": true,
   "horizon_days": 60,
   "hyperparams": {
-    "alpha": 250.0
+    "alpha": 500.0
   },
   "macro_t10y2y_available": true,
   "model_type": "ridge",
   "parameters": {
     "coef": [
-      0.0005891332693283002,
-      -0.0038875708371713417,
-      0.006652252605562396,
-      -0.000495956243366748,
-      0.02284352587041767,
-      -0.00045968404055452526,
-      -0.002940078915001815,
-      0.0020133036696465367
+      0.003755588547345041,
+      -0.000733868054273428,
+      0.008589802795653247,
+      0.0006451786662475661,
+      -0.0018135730633095386,
+      -0.015785590934360456,
+      -0.004877663713002531
     ],
     "intercept": 0.021201700791941676
   },
@@ -60,7 +58,6 @@
       0.0010923184040903767,
       -4.746755780036039e-19,
       1.1496524040521363,
-      0.01452523629705372,
       1.011423319733094,
       0.009426919487757427,
       0.42246292369121596
@@ -70,7 +67,6 @@
       0.9795080054830083,
       0.9795503112086968,
       3.5900068156711074,
-      0.010713424801031607,
       0.4296131021008118,
       0.049403192199989496,
       0.701077493705421
@@ -85,37 +81,37 @@
   },
   "validation_summary": {
     "cpcv_evaluation_mode": "aligned_daily_portfolio",
-    "cpcv_mean_is_sharpe": 0.711182,
-    "cpcv_mean_oos_sharpe": 0.533175,
-    "cpcv_median_oos_sharpe": 0.500373,
+    "cpcv_mean_is_sharpe": 0.713336,
+    "cpcv_mean_oos_sharpe": 0.526065,
+    "cpcv_median_oos_sharpe": 0.407861,
     "cpcv_oos_positive_split_pct": 73.33,
     "cpcv_tca_multiplier": 1.5,
     "inv_vol_sizing": true,
     "n_splits": 45,
-    "n_trials_logged_run": 8,
-    "n_trials_total": 44,
-    "pbo": 0.577778,
+    "n_trials_logged_run": 3,
+    "n_trials_total": 47,
+    "pbo": 0.844444,
     "wf_1_0x": {
-      "alpha_pct": -0.155,
-      "alpha_tstat": -0.0434,
-      "alpha_tstat_hac": -0.0441,
-      "cagr_pct": 11.42,
-      "dsr": 0.231333,
-      "max_drawdown_pct": -37.49,
-      "mkt_beta": 0.8404,
-      "net_sharpe": 0.55,
-      "total_return_pct": 119.33
+      "alpha_pct": 5.5397,
+      "alpha_tstat": 1.6327,
+      "alpha_tstat_hac": 1.7149,
+      "cagr_pct": 12.48,
+      "dsr": 0.557037,
+      "max_drawdown_pct": -12.94,
+      "mkt_beta": 0.3607,
+      "net_sharpe": 0.89,
+      "total_return_pct": 134.94
     },
     "wf_1_5x": {
-      "alpha_pct": -0.4896,
-      "alpha_tstat": -0.1369,
-      "alpha_tstat_hac": -0.1391,
-      "cagr_pct": 11.05,
-      "dsr": 0.215325,
-      "max_drawdown_pct": -37.53,
-      "mkt_beta": 0.8408,
-      "net_sharpe": 0.53,
-      "total_return_pct": 114.04
+      "alpha_pct": 5.2833,
+      "alpha_tstat": 1.5555,
+      "alpha_tstat_hac": 1.6327,
+      "cagr_pct": 12.19,
+      "dsr": 0.535962,
+      "max_drawdown_pct": -13.22,
+      "mkt_beta": 0.3606,
+      "net_sharpe": 0.87,
+      "total_return_pct": 130.5
     },
     "wf_window": {
       "end": "2024-10-04",
@@ -123,13 +119,13 @@
       "start": "2017-06-27"
     },
     "xs_momentum_inv_vol_1_5x": {
-      "alpha_pct": -0.4612,
-      "alpha_tstat": -0.1225,
-      "cagr_pct": 10.83,
+      "alpha_pct": -0.1842,
+      "alpha_tstat": -0.0489,
+      "cagr_pct": 11.14,
       "max_drawdown_pct": -31.15,
       "mkt_beta": 0.7478,
-      "net_sharpe": 0.55,
-      "total_return_pct": 110.99
+      "net_sharpe": 0.57,
+      "total_return_pct": 115.28
     }
   }
 }

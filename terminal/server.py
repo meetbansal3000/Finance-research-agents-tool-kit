@@ -78,7 +78,11 @@ def create_app(
     )
     portfolio_path = Path(cfg.portfolio_file) if getattr(cfg, "portfolio_file", None) else None
     desk = desk_bridge or DeskBridge(portfolio_file=portfolio_path)
-    research = research_bridge or ResearchBridge(db_path=Path(cfg.cache_db))
+    research = research_bridge or ResearchBridge(
+        db_path=Path(cfg.cache_db),
+        deep_researcher_url=getattr(cfg, "deep_researcher_url", None),
+        deep_researcher_timeout=getattr(cfg, "deep_researcher_timeout", None),
+    )
 
     resolved_static_dir = Path(static_dir) if static_dir is not None else STATIC_DIR
 

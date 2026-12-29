@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import hashlib
 import json
 from pathlib import Path
@@ -11,7 +12,7 @@ from typing import Any, Dict
 from fastapi.testclient import TestClient
 
 from terminal.cache import SQLiteTTLCache
-from terminal.config import TerminalConfig
+from terminal.config import DEFAULT_DEEP_RESEARCHER_URL, DEFAULT_TERMINAL_PORT, TerminalConfig, get_config
 from terminal.desk_bridge import DeskBridge
 from terminal.market_hub import MarketHub
 from terminal.providers.base import MacroSnapshot, NewsItem
@@ -138,7 +139,6 @@ def _write_sample_portfolio(path: Path) -> str:
         "total_equity": 102500.0,
         "total_unrealized_pnl": 2500.0,
         "total_realized_pnl": 400.0,
-        "currency": "USD",
         "currency_symbol": "$",
         "positions": [
             {
@@ -167,10 +167,8 @@ def _write_sample_portfolio(path: Path) -> str:
         "open_orders": [],
         "closed_trades": [
             {
-                "position_id": "pos-aapl-0",
                 "symbol": "AAPL",
                 "side": "BUY",
-                "quantity": 50,
                 "entry_price": 210.0,
                 "exit_price": 218.0,
                 "realized_pnl": 400.0,
@@ -180,9 +178,10 @@ def _write_sample_portfolio(path: Path) -> str:
         ],
         "brokerage_events": [],
     }
-    raw_bytes = json.dumps(payload, indent=2).encode("utf-8")
+    raw = json.dumps(payload, indent=2)
+    raw_bytes = raw.encode("utf-8")
     path.write_bytes(raw_bytes)
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return hashlib.sha256(raw_bytes).hexdigest()
 
 
 def _build_test_app(tmp_path: Path, portfolio_file: Path):
@@ -405,6 +404,28 @@ def test_zero_streamlit_imports_in_terminal_package():
     assert offenders == [], f"Forbidden streamlit import(s) found in terminal/: {offenders}"
 
 
+def test_config_port_8080_and_deep_researcher_defaults(monkeypatch):
+    for key in ("MERIDIAN_TERMINAL_PORT", "TERMINAL_PORT", "MERIDIAN_DEEP_RESEARCHER_URL", "DEEP_RESEARCHER_SERVER_URL"):
+        monkeypatch.delenv(key, raising=False)
+
+    assert DEFAULT_TERMINAL_PORT == 8080
+    assert DEFAULT_DEEP_RESEARCHER_URL == "http://127.0.0.1:8000"
+    cfg_default = get_config()
+    assert cfg_default.port == 8080
+    assert cfg_default.deep_researcher_url == "http://127.0.0.1:8000"
+    assert TerminalConfig().port == 8080
+
+    monkeypatch.setenv("MERIDIAN_TERMINAL_PORT", "8088")
+    monkeypatch.setenv("MERIDIAN_DEEP_RESEARCHER_URL", "http://127.0.0.1:8001/")
+    cfg_env = get_config()
+    assert cfg_env.port == 8088
+    assert cfg_env.deep_researcher_url == "http://127.0.0.1:8001"
+
+    app_js = (TERMINAL_DIR / "static" / "app.js").read_text(encoding="utf-8")
+    assert "${proto}//${window.location.host}/ws/market" in app_js
+    assert ":8000" not in app_js
+
+
 def test_desk_bridge_strictly_read_only_never_creates_or_mutates_portfolio(tmp_path: Path):
     # 1. Missing portfolio file & missing parent directory: MUST NOT create either
     missing_dir = tmp_path / "nonexistent_journal"
@@ -441,3 +462,54 @@ def test_desk_bridge_strictly_read_only_never_creates_or_mutates_portfolio(tmp_p
             if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant):
                 mode = str(node.args[1].value)
                 assert not any(flag in mode for flag in ("w", "a", "x", "+"))
+
+
+def test_desk_bridge_readonly_retries_transient_json_and_os_errors(tmp_path: Path, monkeypatch):
+    portfolio_file = tmp_path / "paper_portfolio.json"
+    original_hash = _write_sample_portfolio(portfolio_file)
+
+    sleep_calls: list[float] = []
+    monkeypatch.setattr("terminal.desk_bridge.time.sleep", lambda sec: sleep_calls.append(sec))
+
+    real_open = builtins.open
+    attempts = {"count": 0}
+
+    def flaky_open(file, mode="r", *args, **kwargs):
+        if Path(str(file)).resolve() == portfolio_file.resolve():
+            assert mode == "r"
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise OSError("transient lock while daemon writes")
+            if attempts["count"] == 2:
+                # Simulate truncated JSON mid-write using an in-memory StringIO
+                import io
+                return io.StringIO('{"total_equity": 1000')
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", flaky_open)
+
+    bridge = DeskBridge(portfolio_file=portfolio_file, watchlist_file=tmp_path / "no_wl.json")
+    state = bridge.get_desk_state()
+    assert state["portfolio_exists"] is True
+    assert state["equity"] == 102500.0
+    assert attempts["count"] == 3
+    assert sleep_calls == [0.05, 0.05]
+    assert hashlib.sha256(portfolio_file.read_bytes()).hexdigest() == original_hash
+
+    # Persistent failure exhausts 3 retries (4 total attempts) and returns safe fallback
+    sleep_calls.clear()
+    always_bad_attempts = {"count": 0}
+
+    def always_corrupt_open(file, mode="r", *args, **kwargs):
+        if Path(str(file)).resolve() == portfolio_file.resolve():
+            assert mode == "r"
+            always_bad_attempts["count"] += 1
+            import io
+            return io.StringIO("{corrupt")
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", always_corrupt_open)
+    fallback_state = bridge.get_desk_state()
+    assert fallback_state["portfolio_exists"] is False
+    assert always_bad_attempts["count"] == 4
+    assert sleep_calls == [0.05, 0.05, 0.05]
