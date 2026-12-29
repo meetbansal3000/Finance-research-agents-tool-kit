@@ -16,6 +16,9 @@ except Exception:  # pragma: no cover - optional dotenv
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SEC_IDENTITY = "MeridianResearch desk@meridian.local"
+DEFAULT_TERMINAL_PORT = 8080
+DEFAULT_DEEP_RESEARCHER_URL = "http://127.0.0.1:8000"
+DEFAULT_DEEP_RESEARCHER_TIMEOUT = 20.0
 
 
 def _parse_bool(value: Optional[str], default: bool = False) -> bool:
@@ -38,6 +41,29 @@ def _parse_int(value: Optional[str], default: int) -> int:
         return default
 
 
+def _parse_float(value: Optional[str], default: float) -> float:
+    if value is None or not value.strip():
+        return default
+    try:
+        num = float(value.strip())
+        if num != num:  # NaN guard
+            return default
+        return num
+    except ValueError:
+        return default
+
+
+TERMINAL_PORT: int = _parse_int(
+    os.getenv("MERIDIAN_TERMINAL_PORT") or os.getenv("TERMINAL_PORT"),
+    DEFAULT_TERMINAL_PORT,
+)
+MERIDIAN_DEEP_RESEARCHER_URL: str = (
+    os.getenv("MERIDIAN_DEEP_RESEARCHER_URL")
+    or os.getenv("DEEP_RESEARCHER_SERVER_URL")
+    or DEFAULT_DEEP_RESEARCHER_URL
+).strip().rstrip("/") or DEFAULT_DEEP_RESEARCHER_URL
+
+
 def _resolve_repo_path(raw: Optional[str], default_rel: str, root: Path) -> Path:
     text = (raw or "").strip() or default_rel
     p = Path(text)
@@ -53,7 +79,7 @@ class TerminalConfig:
     repo_root: Path = REPO_ROOT
     market_feed: str = "iex"
     host: str = "127.0.0.1"
-    port: int = 8000
+    port: int = DEFAULT_TERMINAL_PORT
     cache_db: Path = REPO_ROOT / "data" / "terminal_cache.db"
 
     sec_edgar_identity: str = DEFAULT_SEC_IDENTITY
@@ -85,6 +111,8 @@ class TerminalConfig:
     # Upstream endpoints
     alpaca_data_base_url: str = "https://data.alpaca.markets"
     alpaca_stream_base_url: str = "wss://stream.data.alpaca.markets"
+    deep_researcher_url: str = DEFAULT_DEEP_RESEARCHER_URL
+    deep_researcher_timeout: float = DEFAULT_DEEP_RESEARCHER_TIMEOUT
 
     @property
     def has_alpaca_keys(self) -> bool:
@@ -116,8 +144,15 @@ def get_config() -> TerminalConfig:
     repo_root = REPO_ROOT
 
     market_feed = (os.getenv("MERIDIAN_MARKET_FEED") or "iex").strip().lower() or "iex"
-    host = (os.getenv("TERMINAL_HOST") or "127.0.0.1").strip() or "127.0.0.1"
-    port = _parse_int(os.getenv("TERMINAL_PORT"), 8000)
+    host = (
+        os.getenv("MERIDIAN_TERMINAL_HOST")
+        or os.getenv("TERMINAL_HOST")
+        or "127.0.0.1"
+    ).strip() or "127.0.0.1"
+    port = _parse_int(
+        os.getenv("MERIDIAN_TERMINAL_PORT") or os.getenv("TERMINAL_PORT"),
+        DEFAULT_TERMINAL_PORT,
+    )
     cache_db = _resolve_repo_path(os.getenv("TERMINAL_CACHE_DB"), "data/terminal_cache.db", repo_root)
 
     sec_edgar_identity = (
@@ -138,6 +173,16 @@ def get_config() -> TerminalConfig:
     if raw_portfolio:
         p = Path(raw_portfolio)
         portfolio_file = p if p.is_absolute() else (repo_root / p).resolve()
+
+    deep_researcher_url = (
+        os.getenv("MERIDIAN_DEEP_RESEARCHER_URL")
+        or os.getenv("DEEP_RESEARCHER_SERVER_URL")
+        or DEFAULT_DEEP_RESEARCHER_URL
+    ).strip().rstrip("/") or DEFAULT_DEEP_RESEARCHER_URL
+    deep_researcher_timeout = max(
+        1.0,
+        _parse_float(os.getenv("MERIDIAN_DEEP_RESEARCHER_TIMEOUT"), DEFAULT_DEEP_RESEARCHER_TIMEOUT),
+    )
 
     return TerminalConfig(
         repo_root=repo_root,
@@ -169,4 +214,6 @@ def get_config() -> TerminalConfig:
         alpaca_stream_base_url=(
             os.getenv("ALPACA_STREAM_BASE_URL") or "wss://stream.data.alpaca.markets"
         ).strip().rstrip("/"),
+        deep_researcher_url=deep_researcher_url,
+        deep_researcher_timeout=deep_researcher_timeout,
     )

@@ -518,14 +518,57 @@ class ResearchBridge:
         self,
         db_path: Optional[Union[str, Path]] = None,
         deep_researcher_url: Optional[str] = None,
+        deep_researcher_timeout: Optional[float] = None,
     ):
         resolved_db = Path(db_path) if db_path is not None else _resolve_default_db_path()
         self.db_path: Path = resolved_db
         self.deep_researcher_url: Optional[str] = (
-            str(deep_researcher_url).strip() if deep_researcher_url else None
+            str(deep_researcher_url).strip().rstrip("/")
+            if deep_researcher_url is not None
+            else None
+        )
+        self.deep_researcher_timeout: float = (
+            max(1.0, float(deep_researcher_timeout))
+            if deep_researcher_timeout is not None
+            else self._resolve_default_timeout()
         )
         self._lock = threading.RLock()
         self._init_db()
+
+    @staticmethod
+    def _resolve_default_timeout() -> float:
+        raw = (os.environ.get("MERIDIAN_DEEP_RESEARCHER_TIMEOUT") or "").strip()
+        if raw:
+            try:
+                return max(1.0, float(raw))
+            except ValueError:
+                pass
+        try:
+            cfg = get_config()
+            val = getattr(cfg, "deep_researcher_timeout", None)
+            if val is not None:
+                return max(1.0, float(val))
+        except Exception:
+            pass
+        return 20.0
+
+    def _resolve_deep_researcher_url(self) -> Optional[str]:
+        if self.deep_researcher_url is not None:
+            return self.deep_researcher_url or None
+        if "MERIDIAN_DEEP_RESEARCHER_URL" in os.environ:
+            val = (os.environ.get("MERIDIAN_DEEP_RESEARCHER_URL") or "").strip().rstrip("/")
+            return val or None
+        if "DEEP_RESEARCHER_SERVER_URL" in os.environ:
+            val = (os.environ.get("DEEP_RESEARCHER_SERVER_URL") or "").strip().rstrip("/")
+            return val or None
+        try:
+            cfg = get_config()
+            val = getattr(cfg, "deep_researcher_url", None)
+            if val:
+                return str(val).strip().rstrip("/") or None
+        except Exception:
+            pass
+        return "http://127.0.0.1:8000"
 
     def _connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -734,12 +777,12 @@ class ResearchBridge:
         as_of_utc: str,
         fallback_signal: ResearchSignal,
     ) -> Optional[ResearchSignal]:
-        """Attempt live DeepResearcher call only when an explicit server URL is configured and healthy."""
-        configured_url = self.deep_researcher_url or (os.environ.get("DEEP_RESEARCHER_SERVER_URL") or "").strip()
+        """Attempt live DeepResearcher (`nat serve`) call with strict timeout when configured and reachable."""
+        configured_url = self._resolve_deep_researcher_url()
         if not configured_url:
             return None
 
-        client = DeepResearcherClient(base_url=configured_url, timeout=45.0)
+        client = DeepResearcherClient(base_url=configured_url, timeout=self.deep_researcher_timeout)
         health = client.check_health()
         if not health.get("reachable"):
             logger.debug("DeepResearcher at %s unreachable (%s); skipping.", configured_url, health.get("status"))
@@ -749,12 +792,21 @@ class ResearchBridge:
         if not res.get("ok") or not res.get("content"):
             return None
 
+        raw_content = str(res.get("content", ""))
+        parsed = _extract_json_object(raw_content)
+        if res.get("job_id") and (
+            not isinstance(parsed, dict)
+            or not any(k in parsed for k in ("conviction_score", "summary", "bull_case", "bear_case"))
+        ):
+            logger.info("DeepResearcher escalated %s to async job %s; falling back.", ticker, res.get("job_id"))
+            return None
+
         return self._signal_from_llm_output(
             ticker=ticker,
-            raw_text=str(res.get("content", "")),
+            raw_text=raw_content,
             model_version="deep-researcher-live",
             as_of_utc=as_of_utc,
-            default_sources=["deep-researcher"],
+            default_sources=["deep-researcher", configured_url],
             fallback_signal=fallback_signal,
         )
 

@@ -10,7 +10,10 @@ Read-Only Invariant:
 
 from __future__ import annotations
 
+import json
+import logging
 import os
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
@@ -18,9 +21,11 @@ from terminal.config import get_config
 from tools.desk_data_loader import (
     DEFAULT_JOURNAL_DIR,
     PROJECT_ROOT,
-    _safe_read_json,
-    load_portfolio_state,
+    _empty_portfolio_state,
+    validate_runtime_payload,
 )
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_WATCHLIST_FILE = PROJECT_ROOT / "trader" / "watchlist.json"
 DEFAULT_DYNAMIC_WATCHLIST_FILE = DEFAULT_JOURNAL_DIR / "dynamic_watchlist.json"
@@ -119,6 +124,45 @@ def _extract_symbols_from_watchlist_payload(payload: Any) -> List[str]:
                 for sub_key in val.keys():
                     _add(sub_key)
     return extracted
+
+
+def _read_json_readonly(
+    path: Path,
+    *,
+    max_retries: int = 3,
+    backoff_seconds: float = 0.05,
+) -> Optional[Any]:
+    """
+    Strictly read-only JSON loader with up to `max_retries` short retries on transient
+    `JSONDecodeError` / `OSError` (e.g., while `fast_risk_daemon.py` is mid-write).
+    Never acquires a write lock and never creates or modifies files on disk.
+    """
+    raw_p = str(path)
+    if "\x00" in raw_p:
+        return None
+    norm_p = os.path.normpath(os.path.abspath(raw_p))
+    if not os.path.isfile(norm_p):
+        return None
+
+    for attempt in range(max_retries + 1):
+        try:
+            with open(norm_p, "r", encoding="utf-8") as fh:
+                return json.load(fh)
+        except (json.JSONDecodeError, OSError) as exc:
+            if attempt < max_retries:
+                time.sleep(backoff_seconds)
+                continue
+            logger.warning(
+                "Read-only JSON load failed at %s after %d attempt(s): %s",
+                norm_p,
+                max_retries + 1,
+                exc,
+            )
+            return None
+        except Exception as exc:
+            logger.warning("Unexpected error reading JSON at %s: %s", norm_p, exc)
+            return None
+    return None
 
 
 def _resolve_default_portfolio_file() -> Path:
@@ -282,16 +326,30 @@ class DeskBridge:
 
         # 3. Configured watchlist file (read-only)
         if self.watchlist_file.is_file():
-            wl_payload = _safe_read_json(self.watchlist_file)
+            wl_payload = _read_json_readonly(self.watchlist_file)
             if wl_payload is not None:
                 _append_many(_extract_symbols_from_watchlist_payload(wl_payload))
 
         # 4. Dynamic watchlist file if present (read-only)
         if self.dynamic_watchlist_file.is_file() and self.dynamic_watchlist_file != self.watchlist_file:
-            dyn_payload = _safe_read_json(self.dynamic_watchlist_file)
+            dyn_payload = _read_json_readonly(self.dynamic_watchlist_file)
             if dyn_payload is not None:
                 _append_many(_extract_symbols_from_watchlist_payload(dyn_payload))
 
+        return merged
+
+    def _load_portfolio_state_readonly(self) -> Dict[str, Any]:
+        """Load portfolio JSON strictly read-only with transient retry protection."""
+        base = _empty_portfolio_state()
+        raw = _read_json_readonly(self.portfolio_file, max_retries=3, backoff_seconds=0.05)
+        if not isinstance(raw, dict):
+            return base
+
+        validate_runtime_payload("paper_portfolio", raw, strict=False)
+        merged = {**base, **raw, "_data_source": "local_journal"}
+        for list_key in ("positions", "open_orders", "closed_trades", "brokerage_events"):
+            if not isinstance(merged.get(list_key), list):
+                merged[list_key] = []
         return merged
 
     def get_desk_state(self) -> Dict[str, Any]:
@@ -302,8 +360,7 @@ class DeskBridge:
         warnings: List[str] = []
         file_exists_on_disk = self.portfolio_file.is_file()
 
-        # Delegate read to tools.desk_data_loader.load_portfolio_state (strictly read-only)
-        raw_state = load_portfolio_state(portfolio_file=self.portfolio_file)
+        raw_state = self._load_portfolio_state_readonly()
         data_source = str(raw_state.get("_data_source") or "empty_fallback")
         portfolio_exists = bool(file_exists_on_disk and data_source != "empty_fallback")
 
