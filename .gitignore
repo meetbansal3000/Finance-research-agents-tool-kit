@@ -24,8 +24,12 @@ reports/*
 !reports/watchlist_memo.py
 !reports/backtest_memo.py
 *.db
+*.db-shm
+*.db-wal
 data/sentiment_cache.db
 data/*.db
+data/*.db-shm
+data/*.db-wal
 data/chart_snapshots/
 *.sec
 .provenance_key.sec

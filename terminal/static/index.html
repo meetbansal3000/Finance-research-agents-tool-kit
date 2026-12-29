@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MERIDIAN TERMINAL // Live Market &amp; Research Workspace</title>
+  <link rel="stylesheet" href="/static/terminal.css" />
+  <script src="https://unpkg.com/lightweight-charts@5/dist/lightweight-charts.standalone.production.js"></script>
+</head>
+<body>
+  <div id="terminal-shell" class="terminal-shell">
+    <!-- TOP <GO> COMMAND BAR -->
+    <header class="topbar" role="banner">
+      <div class="brand">
+        <span class="brand-mark">M</span>
+        <div class="brand-text">
+          <span class="brand-title">MERIDIAN</span>
+          <span class="brand-sub">TERMINAL v3</span>
+        </div>
+      </div>
+
+      <form id="go-form" class="go-form" autocomplete="off">
+        <span class="go-prompt" aria-hidden="true">&gt;</span>
+        <input
+          id="go-input"
+          class="go-input"
+          type="text"
+          spellcheck="false"
+          placeholder="CMD: NVDA GP | BTC/USD GP | AAPL FA | AAPL FILINGS | NVDA NEWS | NVDA AI | MACRO | DESK (Ctrl+K or /)"
+          aria-label="Terminal GO command bar"
+        />
+        <button id="go-btn" class="go-btn" type="submit">&lt;GO&gt;</button>
+      </form>
+
+      <div class="topbar-status">
+        <button id="global-sim-btn" class="pill-btn" type="button" title="Toggle Synthetic SIM Market Data Mode">
+          SIM: OFF
+        </button>
+        <div id="ws-status" class="status-pill status-disconnected" title="WebSocket /ws/market status">
+          <span class="status-dot"></span>
+          <span id="ws-status-text">WS: INIT</span>
+        </div>
+        <div id="clock-utc" class="clock-utc tabular-nums">--:--:-- UTC</div>
+      </div>
+    </header>
+
+    <!-- LEFT RAIL WATCHLIST TAPE -->
+    <aside class="watchlist-rail" aria-label="Live Watchlist Tape">
+      <div class="rail-header">
+        <span class="rail-title">WATCHLIST TAPE</span>
+        <span id="watchlist-count" class="rail-badge tabular-nums">0</span>
+      </div>
+      <div class="rail-columns">
+        <span>SYMBOL</span>
+        <span class="align-right">LAST</span>
+        <span class="align-right">CHG%</span>
+      </div>
+      <div id="watchlist-list" class="watchlist-list" role="list"></div>
+      <div class="rail-footer">
+        <div class="rail-meta-row">
+          <span class="muted">FEED</span>
+          <span id="feed-label" class="amber tabular-nums">--</span>
+        </div>
+        <div class="rail-meta-row">
+          <span class="muted">DESK EQ</span>
+          <span id="rail-equity" class="tabular-nums">--</span>
+        </div>
+        <div class="rail-meta-row">
+          <span class="muted">UNREAL PNL</span>
+          <span id="rail-pnl" class="tabular-nums">--</span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- MAIN WORKSPACE -->
+    <main class="workspace" role="main">
+      <!-- PANEL NAVIGATION & ACTIVE CONTEXT BAR -->
+      <div class="workspace-header">
+        <div class="active-security">
+          <span id="active-symbol-badge" class="symbol-badge">SPY</span>
+          <span id="active-price" class="active-price tabular-nums">--</span>
+          <span id="active-change" class="active-change tabular-nums">--</span>
+          <span id="active-source-tag" class="source-tag">--</span>
+        </div>
+
+        <nav class="panel-tabs" role="tablist" aria-label="Terminal Panels">
+          <button class="panel-tab active" data-view="GP" role="tab" aria-selected="true">
+            <span class="tab-key">1</span> GP
+          </button>
+          <button class="panel-tab" data-view="FA" role="tab" aria-selected="false">
+            <span class="tab-key">2</span> FA
+          </button>
+          <button class="panel-tab" data-view="FILINGS" role="tab" aria-selected="false">
+            <span class="tab-key">3</span> FILINGS
+          </button>
+          <button class="panel-tab" data-view="NEWS" role="tab" aria-selected="false">
+            <span class="tab-key">4</span> NEWS
+          </button>
+          <button class="panel-tab" data-view="AI" role="tab" aria-selected="false">
+            <span class="tab-key">5</span> AI
+          </button>
+          <button class="panel-tab" data-view="MACRO" role="tab" aria-selected="false">
+            <span class="tab-key">6</span> MACRO
+          </button>
+          <button class="panel-tab" data-view="DESK" role="tab" aria-selected="false">
+            <span class="tab-key">7</span> DESK
+          </button>
+        </nav>
+      </div>
+
+      <!-- VIEW 1: GP (LIVE PRICE CHART) -->
+      <section id="view-GP" class="panel-view active" data-view-panel="GP">
+        <div class="panel-toolbar">
+          <div class="toolbar-group" role="group" aria-label="Timeframe Selector">
+            <span class="toolbar-label">TF</span>
+            <button class="tf-btn" data-tf="1m" type="button">1m</button>
+            <button class="tf-btn" data-tf="5m" type="button">5m</button>
+            <button class="tf-btn" data-tf="15m" type="button">15m</button>
+            <button class="tf-btn" data-tf="1h" type="button">1h</button>
+            <button class="tf-btn active" data-tf="1D" type="button">1D</button>
+          </div>
+
+          <div class="toolbar-group" role="group" aria-label="Indicators & Simulation">
+            <span class="toolbar-label">OVL</span>
+            <button id="toggle-sma20" class="toggle-btn" type="button">SMA 20</button>
+            <button id="toggle-sma50" class="toggle-btn" type="button">SMA 50</button>
+            <button id="gp-sim-btn" class="toggle-btn sim-toggle" type="button">SIM</button>
+            <button id="gp-reload-btn" class="action-btn-sm" type="button" title="Reload historical bars">RELOAD</button>
+          </div>
+
+          <div id="gp-ohlc-readout" class="ohlc-readout tabular-nums">
+            O: -- &nbsp; H: -- &nbsp; L: -- &nbsp; C: -- &nbsp; V: --
+          </div>
+        </div>
+
+        <div id="gp-warning-banner" class="warning-banner hidden"></div>
+        <div id="gp-overlays-strip" class="overlays-strip hidden"></div>
+
+        <div class="chart-stage">
+          <div id="gp-chart-container" class="chart-container"></div>
+          <div id="gp-empty-overlay" class="empty-overlay hidden">
+            No historical bars returned. Toggle <strong>SIM</strong> for live synthetic market streaming.
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 2: FA (FINANCIAL ANALYSIS) -->
+      <section id="view-FA" class="panel-view" data-view-panel="FA">
+        <div class="panel-toolbar">
+          <div class="toolbar-group">
+            <span class="toolbar-title">FUNDAMENTAL ANALYSIS // SEC EDGAR XBRL</span>
+            <span id="fa-symbol-label" class="amber-chip">SPY</span>
+          </div>
+          <div class="toolbar-group">
+            <button class="fa-subtab active" data-stmt="all" type="button">ALL</button>
+            <button class="fa-subtab" data-stmt="income" type="button">INCOME</button>
+            <button class="fa-subtab" data-stmt="balance" type="button">BALANCE</button>
+            <button class="fa-subtab" data-stmt="cashflow" type="button">CASH FLOW</button>
+            <button id="fa-refresh-btn" class="action-btn-sm" type="button">REFRESH</button>
+          </div>
+        </div>
+        <div id="fa-warnings" class="warning-banner hidden"></div>
+        <div id="fa-content" class="panel-scroll">
+          <div class="placeholder-box">Select a ticker and run &lt;TICKER&gt; FA to load SEC financial statements.</div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: FILINGS (SEC EDGAR FILINGS) -->
+      <section id="view-FILINGS" class="panel-view" data-view-panel="FILINGS">
+        <div class="panel-toolbar">
+          <div class="toolbar-group">
+            <span class="toolbar-title">SEC EDGAR FILINGS // 10-K &bull; 10-Q &bull; 8-K &bull; DEF 14A</span>
+            <span id="filings-symbol-label" class="amber-chip">SPY</span>
+          </div>
+          <div class="toolbar-group">
+            <button class="filing-filter active" data-form="ALL" type="button">ALL</button>
+            <button class="filing-filter" data-form="10-K" type="button">10-K</button>
+            <button class="filing-filter" data-form="10-Q" type="button">10-Q</button>
+            <button class="filing-filter" data-form="8-K" type="button">8-K</button>
+            <button class="filing-filter" data-form="DEF 14A" type="button">DEF 14A</button>
+            <button id="filings-refresh-btn" class="action-btn-sm" type="button">REFRESH</button>
+          </div>
+        </div>
+        <div id="filings-warnings" class="warning-banner hidden"></div>
+        <div id="filings-content" class="panel-scroll">
+          <div class="placeholder-box">Loading SEC filings...</div>
+        </div>
+      </section>
+
+      <!-- VIEW 4: NEWS (HEADLINES + FINNHUB ANALYTICS) -->
+      <section id="view-NEWS" class="panel-view" data-view-panel="NEWS">
+        <div class="panel-toolbar">
+          <div class="toolbar-group">
+            <span class="toolbar-title">MARKET NEWS &amp; STREET INTEL</span>
+            <span id="news-symbol-label" class="amber-chip">SPY</span>
+            <span id="finnhub-status-badge" class="status-chip">FINNHUB: --</span>
+          </div>
+          <div class="toolbar-group">
+            <button id="news-refresh-btn" class="action-btn-sm" type="button">REFRESH</button>
+          </div>
+        </div>
+        <div id="news-warnings" class="warning-banner hidden"></div>
+        <div id="news-content" class="panel-scroll news-grid">
+          <div class="placeholder-box">Loading live news and Finnhub bundle...</div>
+        </div>
+      </section>
+
+      <!-- VIEW 5: AI (DEEPRESEARCHER PIT TEAR SHEET) -->
+      <section id="view-AI" class="panel-view" data-view-panel="AI">
+        <div class="panel-toolbar">
+          <div class="toolbar-group">
+            <span class="toolbar-title">COLD-PATH AI RESEARCH // PIT LEDGER</span>
+            <span id="ai-symbol-label" class="amber-chip">SPY</span>
+          </div>
+          <div class="toolbar-group">
+            <label class="checkbox-label" title="Run deterministic offline synthesis without external LLM call">
+              <input id="ai-offline-toggle" type="checkbox" />
+              <span>OFFLINE</span>
+            </label>
+            <button id="ai-run-btn" class="primary-amber-btn" type="button">Run Cold-Path Brief</button>
+            <button id="ai-refresh-btn" class="action-btn-sm" type="button">REFRESH</button>
+          </div>
+        </div>
+        <div id="ai-warnings" class="warning-banner hidden"></div>
+        <div id="ai-content" class="panel-scroll">
+          <div class="placeholder-box">Loading PIT ResearchSignal tear sheet...</div>
+        </div>
+      </section>
+
+      <!-- VIEW 6: MACRO (YIELD CURVE & VOLATILITY) -->
+      <section id="view-MACRO" class="panel-view" data-view-panel="MACRO">
+        <div class="panel-toolbar">
+          <div class="toolbar-group">
+            <span class="toolbar-title">US TREASURY YIELD CURVE &amp; MACRO REGIME</span>
+            <span id="macro-asof" class="amber-chip tabular-nums">AS OF: --</span>
+          </div>
+          <div class="toolbar-group">
+            <button id="macro-refresh-btn" class="action-btn-sm" type="button">REFRESH</button>
+          </div>
+        </div>
+        <div id="macro-warnings" class="warning-banner hidden"></div>
+        <div id="macro-content" class="panel-scroll">
+          <div class="placeholder-box">Loading FRED macro telemetry...</div>
+        </div>
+      </section>
+
+      <!-- VIEW 7: DESK (READ-ONLY LIVE PORTFOLIO & RISK) -->
+      <section id="view-DESK" class="panel-view" data-view-panel="DESK">
+        <div class="panel-toolbar">
+          <div class="toolbar-group">
+            <span class="toolbar-title">PAPER TRADING DESK // LIVE PORTFOLIO TELEMETRY</span>
+            <span class="readonly-badge">READ-ONLY MIRROR</span>
+          </div>
+          <div class="toolbar-group">
+            <button id="desk-refresh-btn" class="action-btn-sm" type="button">REFRESH</button>
+          </div>
+        </div>
+        <div id="desk-warnings" class="warning-banner hidden"></div>
+        <div id="desk-content" class="panel-scroll">
+          <div class="placeholder-box">Loading read-only desk state...</div>
+        </div>
+      </section>
+    </main>
+
+    <!-- BOTTOM STATUS BAR -->
+    <footer class="statusbar" role="contentinfo">
+      <div class="status-left">
+        <span class="kbd-hint"><kbd>Ctrl+K</kbd> / <kbd>/</kbd> Command</span>
+        <span class="kbd-hint"><kbd>1</kbd>-<kbd>7</kbd> Panels</span>
+        <span class="kbd-hint"><kbd>Esc</kbd> Blur</span>
+      </div>
+      <div class="status-right tabular-nums">
+        <span id="status-message" class="status-msg">READY</span>
+        <span class="sep">|</span>
+        <span id="status-health">API: --</span>
+        <span class="sep">|</span>
+        <span id="status-last-tick">LAST TICK: --</span>
+      </div>
+    </footer>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
