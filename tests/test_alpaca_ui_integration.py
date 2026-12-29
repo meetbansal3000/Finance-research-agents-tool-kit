@@ -11,6 +11,7 @@ import pytest
 
 from data.storage import SQLiteStorage
 import tools.broker_client as broker_mod
+import views.alpaca_ui_helpers as alpaca_ui_helpers
 import views.auto_portfolio_tab as ap_tab
 import views.desk_v2_tab as dv2_tab
 
@@ -29,13 +30,7 @@ def _clear_alpaca_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _clear_streamlit_caches() -> None:
-    for mod, fn_name in (
-        (dv2_tab, "_cached_fetch_desk_alpaca_snapshot"),
-        (ap_tab, "_cached_fetch_alpaca_desk_snapshot"),
-    ):
-        fn = getattr(mod, fn_name, None)
-        if fn is not None and hasattr(fn, "clear"):
-            fn.clear()
+    alpaca_ui_helpers.clear_alpaca_paper_cache()
 
 
 def test_bootstrap_secrets_maps_alpaca_aliases_both_ways(monkeypatch: pytest.MonkeyPatch):
@@ -67,7 +62,7 @@ def test_bootstrap_secrets_maps_alpaca_aliases_both_ways(monkeypatch: pytest.Mon
 def test_dashboard_alpaca_status_and_command_bar_offline_and_mocked(monkeypatch: pytest.MonkeyPatch):
     import dashboard
 
-    dashboard._cached_fetch_alpaca_paper_account.clear()
+    _clear_streamlit_caches()
     _clear_alpaca_env(monkeypatch)
 
     # 1. Keys absent -> zero network calls, NOT_CONFIGURED
@@ -86,7 +81,7 @@ def test_dashboard_alpaca_status_and_command_bar_offline_and_mocked(monkeypatch:
     # 2. Keys present + mocked ACTIVE account -> displays live equity & ACTIVE
     monkeypatch.setenv("ALPACA_API_KEY", "PKTESTLIVE123")
     monkeypatch.setenv("ALPACA_SECRET_KEY", "SKTESTLIVE123")
-    dashboard._cached_fetch_alpaca_paper_account.clear()
+    _clear_streamlit_caches()
     monkeypatch.setattr(
         broker_mod.AlpacaBrokerClient,
         "get_account",
@@ -109,7 +104,7 @@ def test_dashboard_alpaca_status_and_command_bar_offline_and_mocked(monkeypatch:
     assert "ACTIVE" in bar_on
 
     # 3. Timeout -> graceful fallback without hanging
-    dashboard._cached_fetch_alpaca_paper_account.clear()
+    _clear_streamlit_caches()
 
     def _slow_acct(self):
         time.sleep(1.5)
@@ -196,6 +191,22 @@ def test_desk_v2_tab_auto_enables_live_alpaca_when_configured(tmp_path: Path, mo
     )
     assert res_opt_out["alpaca_live_enabled"] is False
     assert res_opt_out["alpaca_connected"] is False
+
+    # 4. TIMEOUT in desk_v2_tab also degrades gracefully without crashing
+    _clear_streamlit_caches()
+
+    def _slow_desk_acct(self):
+        time.sleep(1.2)
+        return {"status": "ACTIVE", "equity_usd": 100_000.0, "configured": True}
+
+    monkeypatch.setattr(broker_mod.AlpacaBrokerClient, "get_account", _slow_desk_acct)
+    snap_to = dv2_tab.get_desk_alpaca_snapshot(timeout_seconds=0.5)
+    assert snap_to["connected"] is False
+    assert snap_to["status"] == "TIMEOUT"
+
+    # 5. Global refresh clears the shared Alpaca cache
+    dashboard_mod = __import__("dashboard")
+    dashboard_mod._refresh_live_market_caches()
 
 
 def test_auto_portfolio_tab_stream_status_reflects_daemon_and_in_process(monkeypatch: pytest.MonkeyPatch):
