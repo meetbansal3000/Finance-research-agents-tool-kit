@@ -50,6 +50,60 @@ DEFAULT_TIMEFRAMES: Tuple[str, ...] = (
     "ALL",
 )
 
+_YF_VOLUME_PARAMS: Dict[str, Tuple[str, str]] = {
+    "1D": ("2y", "1d"),
+    "1W": ("5y", "1wk"),
+    "1M": ("3mo", "1d"),
+    "3M": ("6mo", "1d"),
+    "6M": ("1y", "1d"),
+    "ALL": ("max", "1mo"),
+}
+
+
+def _volume_bucket_key(ts: Any, timeframe: str) -> str:
+    """Map a timestamp or pandas index entry to a cross-provider date/period key."""
+    if isinstance(ts, (int, float)):
+        d = dt.datetime.fromtimestamp(int(ts), tz=dt.timezone.utc).date()
+    elif hasattr(ts, "date"):
+        d = ts.date()
+    else:
+        return str(ts)[:10]
+    if timeframe == "ALL":
+        return f"{d.year:04d}-{d.month:02d}"
+    if timeframe == "1W":
+        iso = d.isocalendar()
+        return f"{iso[0]:04d}-W{iso[1]:02d}"
+    return f"{d.year:04d}-{d.month:02d}-{d.day:02d}"
+
+
+def _fetch_yf_consolidated_volumes(symbol: str, timeframe: str) -> Dict[str, float]:
+    """Fetch full-market consolidated US equity volumes from yfinance (sync, thread-safe)."""
+    params = _YF_VOLUME_PARAMS.get(timeframe)
+    if not params:
+        return {}
+    try:
+        import yfinance as yf
+    except Exception:
+        return {}
+
+    period, interval = params
+    yf_sym = symbol.strip().upper().replace(".", "-")
+    df = yf.Ticker(yf_sym).history(period=period, interval=interval, auto_adjust=False)
+    if df is None or df.empty or "Volume" not in df.columns:
+        return {}
+
+    out: Dict[str, float] = {}
+    for idx, vol in zip(df.index, df["Volume"]):
+        try:
+            v = float(vol)
+        except (TypeError, ValueError):
+            continue
+        if v > 0.0:
+            key = _volume_bucket_key(idx, timeframe)
+            out[key] = max(out.get(key, 0.0), v)
+    return out
+
+
 _SIM_SEED_PRICES: Dict[str, float] = {
     "SPY": 585.0,
     "QQQ": 505.0,
@@ -106,6 +160,10 @@ class LiveBarAggregator:
             if existing is None or int(latest.time) > int(existing.time):
                 self._forming[(sym, timeframe)] = latest.model_copy(
                     update={"symbol": sym, "timeframe": timeframe}
+                )
+            elif int(latest.time) == int(existing.time) and float(latest.volume) > float(existing.volume):
+                self._forming[(sym, timeframe)] = existing.model_copy(
+                    update={"volume": float(latest.volume)}
                 )
 
     def ingest_tick(
@@ -253,6 +311,7 @@ class MarketHub:
         self._upstream_connected = False
         self._sim_task: Optional[asyncio.Task[None]] = None
         self._stream_task: Optional[asyncio.Task[None]] = None
+        self._vol_tasks: Dict[Tuple[str, str], asyncio.Task[None]] = {}
         self._last_prices: Dict[str, float] = {}
         self._sim_rng = random.Random(42)
 
@@ -309,7 +368,7 @@ class MarketHub:
     async def stop(self) -> None:
         """Stop background tasks, close upstream stream, and release owned resources."""
         self._started = False
-        for task in (self._sim_task, self._stream_task):
+        for task in [self._sim_task, self._stream_task, *self._vol_tasks.values()]:
             if task is not None and not task.done():
                 task.cancel()
                 try:
@@ -318,6 +377,7 @@ class MarketHub:
                     pass
         self._sim_task = None
         self._stream_task = None
+        self._vol_tasks.clear()
 
         if self.stream_client is not None:
             for method_name in ("stop", "close"):
@@ -666,7 +726,20 @@ class MarketHub:
             source = "none"
 
         if bars:
+            if (
+                source == "alpaca"
+                and not use_sim
+                and not is_crypto_symbol(sym)
+                and tf in _YF_VOLUME_PARAMS
+                and str(getattr(self.config, "market_feed", "iex")).lower() == "iex"
+                and isinstance(self.alpaca_provider, AlpacaMarketProvider)
+            ):
+                bars, vol_source = self._apply_consolidated_volume(sym, tf, bars)
+            else:
+                vol_source = source
             self.aggregator.seed_bars(sym, tf, bars)
+        else:
+            vol_source = source
         stitched = self.aggregator.stitch_bars(sym, tf, bars)
         if len(stitched) > limit:
             stitched = stitched[-limit:]
@@ -677,7 +750,60 @@ class MarketHub:
             "bars": [b.model_dump() for b in stitched],
             "warnings": warnings,
             "source": source,
+            "volume_source": vol_source,
         }
+
+    def _apply_consolidated_volume(
+        self,
+        symbol: str,
+        timeframe: str,
+        bars: List[OHLCVBar],
+    ) -> Tuple[List[OHLCVBar], str]:
+        """Overlay cached consolidated yfinance volumes onto daily+ IEX bars without blocking."""
+        cache_key = f"yf:vol:{symbol}:{timeframe}"
+        cached = self.cache.get(cache_key)
+        if isinstance(cached, dict) and cached:
+            if "__empty__" in cached:
+                return bars, "alpaca_iex"
+            enriched = [
+                b.model_copy(
+                    update={
+                        "volume": max(
+                            float(b.volume),
+                            float(cached.get(_volume_bucket_key(b.time, timeframe), 0.0)),
+                        )
+                    }
+                )
+                for b in bars
+            ]
+            return enriched, "consolidated_yfinance"
+
+        # Warm the consolidated volume cache asynchronously so current bar render stays zero-wait.
+        self._schedule_volume_warm(symbol, timeframe, cache_key)
+        return bars, "alpaca_iex"
+
+    def _schedule_volume_warm(self, symbol: str, timeframe: str, cache_key: str) -> None:
+        """Launch at most one deduplicated background yfinance volume fetch per (symbol, tf)."""
+        task_key = (symbol, timeframe)
+        existing = self._vol_tasks.get(task_key)
+        if existing is not None and not existing.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _warm() -> None:
+            try:
+                vols = await asyncio.to_thread(_fetch_yf_consolidated_volumes, symbol, timeframe)
+                ttl = 300 if timeframe == "1D" else 3600
+                self.cache.set(cache_key, vols if vols else {"__empty__": 0.0}, ttl_seconds=ttl if vols else 120)
+            except Exception as exc:
+                logger.debug("Background consolidated volume warm failed for %s (%s): %s", symbol, timeframe, exc)
+            finally:
+                self._vol_tasks.pop(task_key, None)
+
+        self._vol_tasks[task_key] = loop.create_task(_warm(), name=f"yf-vol-{symbol}-{timeframe}")
 
     def status(self) -> Dict[str, Any]:
         """Return current MarketHub health and subscription metadata."""
