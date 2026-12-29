@@ -48,12 +48,17 @@ def _is_process_alive(pid: int) -> bool:
     if sys.platform == "win32":
         try:
             import ctypes
-            kernel32 = ctypes.windll.kernel32
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
             handle = kernel32.OpenProcess(0x1000, False, pid)
             if handle:
-                kernel32.CloseHandle(handle)
-                return True
-            return False
+                try:
+                    exit_code = ctypes.c_ulong()
+                    if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                        return exit_code.value == 259  # STILL_ACTIVE
+                    return True
+                finally:
+                    kernel32.CloseHandle(handle)
+            return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED => alive
         except Exception:
             return False
     else:
@@ -82,7 +87,7 @@ def _replace_with_retry(src: str, dst: str, attempts: int = 6) -> None:
 # -----------------------------------------------------------------------------
 class FileLock:
     """Advisory inter-process file lock with process-liveness recovery."""
-    def __init__(self, lock_file: str, timeout: float = 10.0, retry_delay: float = 0.05, stale_timeout: float = 30.0):
+    def __init__(self, lock_file: str, timeout: float = 10.0, retry_delay: float = 0.01, stale_timeout: float = 30.0):
         self.lock_file = lock_file
         self.timeout = timeout
         self.retry_delay = retry_delay
@@ -90,7 +95,11 @@ class FileLock:
         self.fd: Optional[int] = None
 
     def acquire(self) -> bool:
-        start_time = time.time()
+        lock_dir = os.path.dirname(os.path.abspath(self.lock_file))
+        if lock_dir:
+            os.makedirs(lock_dir, exist_ok=True)
+        start_time = time.monotonic()
+        last_inspect = start_time
         while True:
             try:
                 self.fd = os.open(self.lock_file, os.O_CREAT | os.O_EXCL | os.O_RDWR)
@@ -98,25 +107,35 @@ class FileLock:
                 os.write(self.fd, payload.encode("utf-8"))
                 return True
             except (FileExistsError, OSError):
-                # Inspect lock file for dead or terminated owner process
-                # Never break a lock held by an actively running process!
-                try:
-                    if os.path.exists(self.lock_file):
-                        with open(self.lock_file, "r", encoding="utf-8") as f_lk:
-                            lk_content = f_lk.read().strip()
-                        if lk_content and ":" in lk_content:
-                            owner_pid_str, lk_time_str = lk_content.split(":", 1)
-                            owner_pid = int(owner_pid_str)
-                            if not _is_process_alive(owner_pid):
-                                # Owner process is confirmed dead; clear stranded lock safely
-                                try:
-                                    os.remove(self.lock_file)
-                                except OSError:
-                                    pass
-                except Exception:
-                    pass
+                now_mono = time.monotonic()
+                # Inspect lock file only periodically so we don't hold a Windows read handle
+                # across the owner's os.remove() in release(). Never break a live owner's lock!
+                if (now_mono - last_inspect) >= 0.25:
+                    last_inspect = now_mono
+                    try:
+                        if os.path.exists(self.lock_file):
+                            with open(self.lock_file, "r", encoding="utf-8") as f_lk:
+                                lk_content = f_lk.read().strip()
+                            if lk_content and ":" in lk_content:
+                                owner_pid_str, _lk_time_str = lk_content.split(":", 1)
+                                owner_pid = int(owner_pid_str)
+                                if not _is_process_alive(owner_pid):
+                                    # Owner process is confirmed dead; clear stranded lock safely
+                                    try:
+                                        os.remove(self.lock_file)
+                                    except OSError:
+                                        pass
+                            elif self.stale_timeout > 0:
+                                age = time.time() - os.path.getmtime(self.lock_file)
+                                if age >= self.stale_timeout:
+                                    try:
+                                        os.remove(self.lock_file)
+                                    except OSError:
+                                        pass
+                    except Exception:
+                        pass
 
-                if time.time() - start_time >= self.timeout:
+                if (now_mono - start_time) >= self.timeout:
                     return False
                 time.sleep(self.retry_delay)
 
@@ -127,11 +146,14 @@ class FileLock:
             except OSError:
                 pass
             self.fd = None
-            try:
-                if os.path.exists(self.lock_file):
-                    os.remove(self.lock_file)
-            except OSError:
-                pass
+            for attempt in range(20):
+                try:
+                    if os.path.exists(self.lock_file):
+                        os.remove(self.lock_file)
+                    break
+                except OSError:
+                    if attempt < 19:
+                        time.sleep(0.005)
 
     def __enter__(self):
         if not self.acquire():
@@ -186,7 +208,7 @@ class DiskCache:
 
     def set(self, key: str, payload: Any, ttl_seconds: int = 86400) -> None:
         path = self._get_path(key)
-        temp_path = f"{path}.tmp.{os.getpid()}.{time.time_ns()}"
+        temp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}"
         now = time.time()
         try:
             data = {
@@ -199,6 +221,8 @@ class DiskCache:
             }
             with open(temp_path, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
             _replace_with_retry(temp_path, path)
             self.last_error = None
         except Exception as e:
@@ -252,6 +276,7 @@ class TokenBucketRateLimiter:
     """
     def __init__(self, cache_dir: str = CACHE_DIR):
         self.cache_dir = cache_dir
+        os.makedirs(self.cache_dir, exist_ok=True)
         self.last_call: Dict[str, float] = {}
         self._lock = threading.Lock()
         self.min_intervals = {
@@ -264,68 +289,89 @@ class TokenBucketRateLimiter:
 
     def wait_if_needed(self, provider: str) -> None:
         min_int = self.min_intervals.get(provider, 0.0)
+        os.makedirs(self.cache_dir, exist_ok=True)
         state_file = os.path.join(self.cache_dir, "rate_limiter_state.json")
         lock_file = f"{state_file}.lock"
+        wait_seconds = 0.0
 
+        # Reserve the next permitted timestamp atomically under FileLock without holding
+        # the lock across time.sleep(), preventing multi-process TimeoutError on slow tiers.
         with self._lock:
             last = self.last_call.get(provider, 0.0)
-            now = time.time()
             try:
-                with FileLock(lock_file, timeout=5.0, stale_timeout=3.0):
-                    data = {}
+                with FileLock(lock_file, timeout=10.0, stale_timeout=3.0):
+                    data: Dict[str, Any] = {}
                     if os.path.exists(state_file):
                         try:
                             with open(state_file, "r", encoding="utf-8") as f:
-                                data = json.load(f)
+                                loaded = json.load(f)
+                            if isinstance(loaded, dict):
+                                data = loaded
                         except Exception:
                             data = {}
-                    file_last = float(data.get(provider, 0.0))
+                    now = time.time()
+                    try:
+                        file_last = float(data.get(provider, 0.0) or 0.0)
+                    except (TypeError, ValueError):
+                        file_last = 0.0
                     effective_last = max(last, file_last)
-                    elapsed = now - effective_last
-                    if elapsed < min_int:
-                        time.sleep(min_int - elapsed)
-                    now_updated = time.time()
-                    data[provider] = now_updated
-                    self.last_call[provider] = now_updated
-                    temp_f = f"{state_file}.tmp.{os.getpid()}"
+                    scheduled_time = max(now, effective_last + min_int)
+                    wait_seconds = max(0.0, scheduled_time - now)
+                    data[provider] = scheduled_time
+                    self.last_call[provider] = scheduled_time
+                    temp_f = f"{state_file}.tmp.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}"
                     try:
                         with open(temp_f, "w", encoding="utf-8") as f:
                             json.dump(data, f)
+                            f.flush()
+                            os.fsync(f.fileno())
                         _replace_with_retry(temp_f, state_file)
                     except Exception as e:
                         if os.path.exists(temp_f):
-                            os.remove(temp_f)
+                            try:
+                                os.remove(temp_f)
+                            except OSError:
+                                pass
                         raise RuntimeError(f"Institutional Concurrency Violation: Failed to persist rate limit state for '{provider}': {e}")
             except TimeoutError:
                 # Strictly fail-closed to prevent uncoordinated concurrent requests across processes
                 raise TimeoutError(f"Institutional Concurrency Violation: Cross-process rate limit state lock timed out for '{provider}'. Operation halted under fail-closed concurrency policy.")
 
-    def check_alpha_vantage_quota(self) -> Tuple[bool, int]:
+        if wait_seconds > 0.0:
+            time.sleep(wait_seconds)
+
+    def check_alpha_vantage_quota(self, daily_limit: int = 25) -> Tuple[bool, int]:
         """Tracks daily calls to Alpha Vantage against the 25 calls/day free tier limit with file-locking safety."""
         today_str = datetime.date.today().isoformat()
+        os.makedirs(self.cache_dir, exist_ok=True)
         state_file = os.path.join(self.cache_dir, "alpha_vantage_daily_quota.json")
         lock_file = f"{state_file}.lock"
 
         with self._lock:
             try:
-                with FileLock(lock_file, timeout=5.0):
+                with FileLock(lock_file, timeout=10.0, stale_timeout=3.0):
                     data = {"date": today_str, "calls": 0}
                     if os.path.exists(state_file):
                         try:
                             with open(state_file, "r", encoding="utf-8") as f:
                                 data = json.load(f)
-                            if not isinstance(data, dict) or not isinstance(data.get("calls"), int) or not isinstance(data.get("date"), str):
+                            if (
+                                not isinstance(data, dict)
+                                or not isinstance(data.get("calls"), int)
+                                or isinstance(data.get("calls"), bool)
+                                or not isinstance(data.get("date"), str)
+                            ):
                                 raise ValueError(f"Invalid schema structure in '{state_file}': expected dict with string 'date' and integer 'calls'.")
                             if data.get("date") != today_str:
                                 data = {"date": today_str, "calls": 0}
                         except Exception as e:
                             raise RuntimeError(f"Institutional Quota State Violation: Corrupted or invalid quota state in '{state_file}': {e}")
 
-                    if data.get("calls", 0) >= 25:
+                    if data.get("calls", 0) >= daily_limit:
                         return False, data.get("calls", 0)
 
                     data["calls"] = data.get("calls", 0) + 1
-                    temp_file = f"{state_file}.tmp.{os.getpid()}"
+                    temp_file = f"{state_file}.tmp.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}"
                     try:
                         with open(temp_file, "w", encoding="utf-8") as f:
                             json.dump(data, f, indent=2)
@@ -472,12 +518,19 @@ class DataLayer:
         """
         ticker = ticker.strip().upper()
         cache_key = f"quote_{ticker}"
-        cached = None if force_refresh else self.cache.get(cache_key)
-        if cached:
+        cached_entry = None if force_refresh else self.cache.get_with_metadata(cache_key)
+        if cached_entry is not None:
+            cached, cache_meta = cached_entry
             l_id = None
             if ledger:
                 l_id = self._record_quote_in_ledger(ledger, ticker, cached, source=f"Cache ({cached['source']})")
-            return {**cached, "cached": True, "ledger_id": l_id}
+            return {
+                **cached,
+                "cached": True,
+                "cached_at": cache_meta.get("cached_at"),
+                "cache_age_seconds": cache_meta.get("cache_age_seconds"),
+                "ledger_id": l_id,
+            }
 
         errors = []
 
@@ -490,7 +543,7 @@ class DataLayer:
                 l_id = None
                 if ledger:
                     l_id = self._record_quote_in_ledger(ledger, ticker, res, source="Yahoo Finance Market Quote")
-                return {**res, "cached": False, "ledger_id": l_id}
+                return {**res, "cached": False, "cached_at": res.get("timestamp"), "cache_age_seconds": 0.0, "ledger_id": l_id}
         except Exception as e:
             errors.append(f"yfinance failed: {e}")
 
@@ -504,7 +557,7 @@ class DataLayer:
                     l_id = None
                     if ledger:
                         l_id = self._record_quote_in_ledger(ledger, ticker, res, source="Finnhub Quote API")
-                    return {**res, "cached": False, "ledger_id": l_id}
+                    return {**res, "cached": False, "cached_at": res.get("timestamp"), "cache_age_seconds": 0.0, "ledger_id": l_id}
             except Exception as e:
                 errors.append(f"Finnhub failed: {e}")
 
@@ -518,7 +571,7 @@ class DataLayer:
                     l_id = None
                     if ledger:
                         l_id = self._record_quote_in_ledger(ledger, ticker, res, source="Financial Modeling Prep Quote API")
-                    return {**res, "cached": False, "ledger_id": l_id}
+                    return {**res, "cached": False, "cached_at": res.get("timestamp"), "cache_age_seconds": 0.0, "ledger_id": l_id}
             except Exception as e:
                 errors.append(f"FMP failed: {e}")
 
@@ -534,7 +587,7 @@ class DataLayer:
                         l_id = None
                         if ledger:
                             l_id = self._record_quote_in_ledger(ledger, ticker, res, source="Alpha Vantage Global Quote API")
-                        return {**res, "cached": False, "ledger_id": l_id}
+                        return {**res, "cached": False, "cached_at": res.get("timestamp"), "cache_age_seconds": 0.0, "ledger_id": l_id}
                 except Exception as e:
                     errors.append(f"Alpha Vantage failed: {e}")
             else:
@@ -542,40 +595,76 @@ class DataLayer:
 
         raise RuntimeError(f"All quote sources exhausted for {ticker}. Errors: {'; '.join(errors)}")
 
-    def get_quotes_batch(self, tickers: List[str], ledger: Optional[ProvenanceLedger] = None) -> Dict[str, Dict[str, Any]]:
+    @staticmethod
+    def _ledger_source_label(provider_source: str) -> str:
+        low = str(provider_source or "").lower()
+        if "yfinance" in low:
+            return "Yahoo Finance Market Quote"
+        if "finnhub" in low:
+            return "Finnhub Quote API"
+        if "fmp" in low:
+            return "Financial Modeling Prep Quote API"
+        if "alpha vantage" in low:
+            return "Alpha Vantage Global Quote API"
+        return provider_source or "Market Quote"
+
+    def get_quotes_batch(
+        self,
+        tickers: List[str],
+        ledger: Optional[ProvenanceLedger] = None,
+        max_workers: int = 8,
+    ) -> Dict[str, Dict[str, Any]]:
         """
         Fetch quotes for multiple tickers (e.g. 50+ universe screening) resiliently:
-        - Reads available quotes from DiskCache first
-        - Paces external requests with TokenBucketRateLimiter to eliminate HTTP 429 errors
-        - Returns mapping of ticker -> quote_result
+        - Reads available quotes from DiskCache first (exposing cached_at & cache_age_seconds)
+        - Fetches uncached tickers concurrently with a bounded ThreadPoolExecutor
+        - Records provenance and orders results deterministically by input ticker order
         """
-        results = {}
-        missing_tickers = []
+        unique_tickers = list(dict.fromkeys(t.strip().upper() for t in tickers if t and t.strip()))
+        results: Dict[str, Dict[str, Any]] = {}
+        missing_tickers: List[str] = []
 
-        for t in tickers:
-            clean = t.strip().upper()
+        for clean in unique_tickers:
             cache_key = f"quote_{clean}"
-            cached = self.cache.get(cache_key)
-            if cached:
+            cached_entry = self.cache.get_with_metadata(cache_key)
+            if cached_entry is not None:
+                cached, cache_meta = cached_entry
+                l_id = None
                 if ledger:
-                    self._record_quote_in_ledger(ledger, clean, cached, source=f"Cache ({cached['source']})")
-                results[clean] = {**cached, "cached": True}
+                    l_id = self._record_quote_in_ledger(ledger, clean, cached, source=f"Cache ({cached['source']})")
+                results[clean] = {
+                    **cached,
+                    "cached": True,
+                    "cached_at": cache_meta.get("cached_at"),
+                    "cache_age_seconds": cache_meta.get("cache_age_seconds"),
+                    "ledger_id": l_id,
+                }
             else:
                 missing_tickers.append(clean)
 
         if missing_tickers:
             import concurrent.futures
-            max_workers = min(8, len(missing_tickers))
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-                future_to_sym = {executor.submit(self.get_quote, sym, ledger): sym for sym in missing_tickers}
-                for future in concurrent.futures.as_completed(future_to_sym):
-                    sym = future_to_sym[future]
+            bounded_workers = max(1, min(int(max_workers), len(missing_tickers)))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=bounded_workers) as executor:
+                ordered_futures = [
+                    (sym, executor.submit(self.get_quote, sym))
+                    for sym in missing_tickers
+                ]
+                for sym, future in ordered_futures:
                     try:
-                        results[sym] = future.result()
+                        res = dict(future.result())
                     except Exception as e:
-                        results[sym] = {"ticker": sym, "error": str(e), "price": None}
+                        res = {"ticker": sym, "error": str(e), "price": None}
+                    if ledger and res.get("price") is not None and "error" not in res:
+                        src_label = (
+                            f"Cache ({res['source']})"
+                            if res.get("cached")
+                            else self._ledger_source_label(res.get("source", ""))
+                        )
+                        res["ledger_id"] = self._record_quote_in_ledger(ledger, sym, res, source=src_label)
+                    results[sym] = res
 
-        return results
+        return {sym: results[sym] for sym in unique_tickers}
 
     def _fetch_yfinance_quote(self, ticker: str) -> Dict[str, Any]:
         t = yf.Ticker(ticker)
@@ -771,11 +860,17 @@ class DataLayer:
         3. Yahoo Finance Rate Proxy (e.g. ^TNX for 10Y Treasury, ^IRX for 3M T-bill)
         """
         cache_key = f"macro_{series_id}"
-        cached = self.cache.get(cache_key)
-        if cached:
+        cached_entry = self.cache.get_with_metadata(cache_key)
+        if cached_entry is not None:
+            cached, cache_meta = cached_entry
             if ledger:
                 self._record_macro_in_ledger(ledger, series_id, cached, source=f"Cache ({cached['source']})")
-            return {**cached, "cached": True}
+            return {
+                **cached,
+                "cached": True,
+                "cached_at": cache_meta.get("cached_at"),
+                "cache_age_seconds": cache_meta.get("cache_age_seconds"),
+            }
 
         # Step 1: FRED API if key present
         if self.fred_key:
@@ -855,8 +950,9 @@ class DataLayer:
         """
         clean_ticker = ticker.strip().upper()
         cache_key = f"fundamentals_{clean_ticker}"
-        cached = self.cache.get(cache_key)
-        if cached:
+        cached_entry = self.cache.get_with_metadata(cache_key)
+        if cached_entry is not None:
+            cached, cache_meta = cached_entry
             # Revalidate cached fundamentals to ensure complete required fields and verified source/period
             required_numeric = ["revenue", "operating_income", "net_income", "operating_cash_flow"]
             all_numeric_valid = all(
@@ -884,7 +980,12 @@ class DataLayer:
                                 notes=f"Cached fundamental metric {met_k} for {clean_ticker}: {met_v:,.0f}" if isinstance(met_v, (int, float)) else f"Cached metric {met_k}",
                                 source_tag=cached.get("source_tag", "VERIFIED_PRIMARY_FILING" if cached.get("accession") else "MARKET_DATA_SUMMARY")
                             )
-                return {**cached, "cached": True}
+                return {
+                    **cached,
+                    "cached": True,
+                    "cached_at": cache_meta.get("cached_at"),
+                    "cache_age_seconds": cache_meta.get("cache_age_seconds"),
+                }
 
         # For US (AAPL) and Indian (TCS.NS), we integrate directly with primary verified tools
         from agents.analyst import AnalystAgent
