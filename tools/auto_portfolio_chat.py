@@ -280,7 +280,7 @@ def explain_position_thesis(symbol: str, diag: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def format_portfolio_status_summary(diag: Dict[str, Any]) -> str:
+def format_portfolio_status_summary(diag: Dict[str, Any], *, include_live_alpaca: bool = True) -> str:
     """Format exact live portfolio positions, invested capital, cash, buying power, and leverage."""
     p = diag.get("portfolio") or {}
     eq = float(p.get("total_equity") or 0.0)
@@ -312,18 +312,19 @@ def format_portfolio_status_summary(diag: Dict[str, Any]) -> str:
         f"Pending Open Orders: {len(open_orders)}.",
     ]
 
-    try:
-        from views.alpaca_ui_helpers import get_alpaca_paper_snapshot
-        alp = get_alpaca_paper_snapshot(include_positions=True, include_orders=True, timeout_seconds=1.5)
-        if alp.get("configured") and alp.get("connected"):
-            alp_pos = alp.get("positions") or []
-            parts.append(
-                f"Alpaca Paper Live: Equity ${float(alp.get('equity_usd') or 0.0):,.2f}, "
-                f"Cash ${float(alp.get('cash_usd') or 0.0):,.2f}, Buying Power ${float(alp.get('buying_power_usd') or 0.0):,.2f}, "
-                f"Open Positions ({len(alp_pos)})."
-            )
-    except Exception:
-        pass
+    if include_live_alpaca:
+        try:
+            from views.alpaca_ui_helpers import get_alpaca_paper_snapshot
+            alp = get_alpaca_paper_snapshot(include_positions=True, include_orders=True, timeout_seconds=0.8)
+            if alp.get("configured") and alp.get("connected"):
+                alp_pos = alp.get("positions") or []
+                parts.append(
+                    f"Alpaca Paper Live: Equity ${float(alp.get('equity_usd') or 0.0):,.2f}, "
+                    f"Cash ${float(alp.get('cash_usd') or 0.0):,.2f}, Buying Power ${float(alp.get('buying_power_usd') or 0.0):,.2f}, "
+                    f"Open Positions ({len(alp_pos)})."
+                )
+        except Exception:
+            pass
 
     return " ".join(parts)
 

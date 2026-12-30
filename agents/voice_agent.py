@@ -556,9 +556,41 @@ class VoiceDeskAgent:
             and not _SHORT_RE.search(raw)
         )
         if is_portfolio_query:
-            diag = collect_system_diagnostics(self.project_dir, active_ticker=target_sym)
+            pe = self.trade_engine
+            if pe is None:
+                from tools.paper_trading import get_paper_trading_engine
+                pe = get_paper_trading_engine()
+            try:
+                pf = pe.load_portfolio()
+            except Exception as exc:
+                pf = {"error": str(exc), "positions": [], "total_equity": 0.0}
+            fast_diag = {
+                "portfolio": {
+                    "total_equity": float(pf.get("total_equity") or 0.0),
+                    "cash_balance": float(pf.get("cash_balance") or 0.0),
+                    "buying_power": float(pf.get("buying_power") or pf.get("cash_balance") or 0.0),
+                    "total_invested": float(pf.get("total_invested") or 0.0),
+                    "total_open_value": float(pf.get("total_open_value") or 0.0),
+                    "gross_exposure": float(pf.get("gross_exposure") or 0.0),
+                    "leverage_ratio": float(pf.get("leverage_ratio") or 0.0),
+                    "max_leverage": float(pf.get("max_leverage") or 1.0),
+                    "return_pct": float(pf.get("portfolio_return_pct") or 0.0),
+                    "positions": [
+                        {
+                            "symbol": p.get("symbol"),
+                            "side": p.get("side", "BUY"),
+                            "qty": p.get("quantity"),
+                            "entry_price": p.get("entry_price"),
+                            "current_price": p.get("current_price"),
+                            "pnl_pct": p.get("unrealized_pnl_pct"),
+                        }
+                        for p in (pf.get("positions") or [])[:10]
+                    ],
+                    "open_orders": list(pf.get("open_orders") or [])[:10],
+                }
+            }
             result["intent"] = "PORTFOLIO_STATUS"
-            result["reply"] = format_portfolio_status_summary(diag)
+            result["reply"] = format_portfolio_status_summary(fast_diag, include_live_alpaca=use_llm)
             return _finish(result)
 
         # 3c. Supported Commands Inventory
