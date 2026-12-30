@@ -8,6 +8,7 @@ Enables bidirectional communication between Autonomous Agents and OpenAI Codex C
 """
 
 import os
+import re
 import sys
 import subprocess
 import datetime
@@ -27,6 +28,13 @@ if hasattr(sys.stdout, "reconfigure"):
         pass
 
 from tools.ledger import ProvenanceLedger
+
+
+_ALLOWED_SANDBOXES = frozenset({"read-only", "workspace-write", "danger-full-access"})
+_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
+_ALLOWED_REVIEW_FLAGS = frozenset({"--uncommitted"})
+_SAFE_REVIEW_TARGET_RE = re.compile(r"^[A-Za-z0-9._:/~-]+$")
+_CMD_META_RE = re.compile(r'[&|<>^%!"\r\n\x00]')
 
 
 class CodexBridge:
@@ -55,15 +63,29 @@ class CodexBridge:
     ) -> Dict[str, Any]:
         """
         Executes a prompt non-interactively using 'codex exec'.
-        Pipes DEVNULL to stdin to prevent interactive prompts from blocking.
+        Passes the prompt via stdin ('-') so untrusted text never hits cmd.exe /c or argv.
         """
-        cmd = [self.codex_cmd, "-C", self.working_dir, "exec", "--sandbox", sandbox]
-        if model:
-            cmd.extend(["-m", model])
-        cmd.append(prompt)
+        clean_sandbox = str(sandbox).strip()
+        if clean_sandbox not in _ALLOWED_SANDBOXES:
+            raise ValueError(f"Unsupported sandbox mode: {sandbox!r}")
+
+        clean_model: Optional[str] = None
+        if model is not None:
+            clean_model = str(model).strip()
+            if not clean_model or not _MODEL_RE.fullmatch(clean_model):
+                raise ValueError(f"Invalid model identifier: {model!r}")
+
+        is_batch_wrapper = sys.platform == "win32" and str(self.codex_cmd).lower().endswith((".cmd", ".bat"))
+        if is_batch_wrapper and _CMD_META_RE.search(str(self.working_dir)):
+            raise ValueError(f"Unsafe characters in working_dir for batch wrapper: {self.working_dir!r}")
+
+        cmd = [self.codex_cmd, "-C", self.working_dir, "exec", "--sandbox", clean_sandbox]
+        if clean_model is not None:
+            cmd.extend(["-m", clean_model])
+        cmd.append("-")
 
         full_cmd = list(cmd)
-        if sys.platform == "win32" and (str(self.codex_cmd).lower().endswith(".cmd") or str(self.codex_cmd).lower().endswith(".bat")):
+        if is_batch_wrapper:
             full_cmd = ["cmd.exe", "/c"] + full_cmd
 
         start_time = datetime.datetime.now()
@@ -74,7 +96,7 @@ class CodexBridge:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                stdin=subprocess.DEVNULL,
+                input=str(prompt),
                 timeout=timeout,
                 shell=False,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
@@ -130,9 +152,20 @@ class CodexBridge:
 
     def review_codebase(self, target: str = "--uncommitted", timeout: int = 180) -> Dict[str, Any]:
         """Runs non-interactive code review across the repository."""
-        cmd = [self.codex_cmd, "-C", self.working_dir, "exec", "review", target]
+        clean_target = str(target).strip()
+        if not clean_target or _CMD_META_RE.search(clean_target):
+            raise ValueError(f"Invalid review target: {target!r}")
+        if clean_target not in _ALLOWED_REVIEW_FLAGS:
+            if clean_target.startswith("-") or not _SAFE_REVIEW_TARGET_RE.fullmatch(clean_target):
+                raise ValueError(f"Invalid review target: {target!r}")
+
+        is_batch_wrapper = sys.platform == "win32" and str(self.codex_cmd).lower().endswith((".cmd", ".bat"))
+        if is_batch_wrapper and _CMD_META_RE.search(str(self.working_dir)):
+            raise ValueError(f"Unsafe characters in working_dir for batch wrapper: {self.working_dir!r}")
+
+        cmd = [self.codex_cmd, "-C", self.working_dir, "exec", "review", clean_target]
         full_cmd = list(cmd)
-        if sys.platform == "win32" and (str(self.codex_cmd).lower().endswith(".cmd") or str(self.codex_cmd).lower().endswith(".bat")):
+        if is_batch_wrapper:
             full_cmd = ["cmd.exe", "/c"] + full_cmd
         try:
             res = subprocess.run(

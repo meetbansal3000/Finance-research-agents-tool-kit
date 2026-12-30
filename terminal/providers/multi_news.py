@@ -9,9 +9,17 @@ import hashlib
 import html
 import logging
 import re
-import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote_plus
+
+try:
+    from defusedxml import ElementTree as ET
+    from defusedxml.common import DefusedXmlException
+    _HAS_DEFUSEDXML = True
+except ImportError:
+    import xml.etree.ElementTree as ET  # type: ignore[no-redef]
+    DefusedXmlException = ValueError  # type: ignore[misc,assignment]
+    _HAS_DEFUSEDXML = False
 
 import httpx
 
@@ -73,9 +81,12 @@ def _parse_rss_items(
 ) -> List[NewsItem]:
     if not xml_text or not xml_text.strip():
         return []
+    if not _HAS_DEFUSEDXML and re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", xml_text, re.IGNORECASE):
+        logger.warning("Rejected XML containing DTD/ENTITY for %s (%s)", provider_label, symbol)
+        return []
     try:
         root = ET.fromstring(xml_text)
-    except ET.ParseError as exc:
+    except (ET.ParseError, DefusedXmlException) as exc:
         logger.debug("RSS parse failed for %s (%s): %s", provider_label, symbol, exc)
         return []
 
@@ -102,7 +113,7 @@ def _parse_rss_items(
             source_label = provider_label
 
         guid = (elem.findtext("guid") or link or title).strip()
-        item_id = hashlib.sha1(f"{provider_label}:{guid}".encode("utf-8")).hexdigest()[:16]
+        item_id = hashlib.sha256(f"{provider_label}:{guid}".encode("utf-8")).hexdigest()[:16]
         items.append(
             NewsItem(
                 id=f"{provider_label.lower().replace(' ', '-')}-{item_id}",

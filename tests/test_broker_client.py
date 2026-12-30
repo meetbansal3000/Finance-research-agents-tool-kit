@@ -411,8 +411,9 @@ def test_fast_risk_daemon_strict_cloud_default_and_initial_capital_none(monkeypa
     captured_strict_cloud = []
 
     class _DummyMgr:
-        def __init__(self, engine=None):
+        def __init__(self, engine=None, market_region="US"):
             self.engine = engine
+            self.market_region = market_region
 
         def get_config(self):
             return SimpleNamespace(

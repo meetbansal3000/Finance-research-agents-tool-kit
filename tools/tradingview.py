@@ -7,8 +7,48 @@ Generates embeddable, responsive TradingView widgets for Streamlit:
 4. Company Profile & Market Overview
 """
 
-import subprocess
+import html as html_lib
+import json
 import os
+import re
+import subprocess
+from typing import Any
+from urllib.parse import quote
+
+_TV_SYMBOL_RE = re.compile(r"^[A-Z0-9:._!-]{1,40}$")
+_TV_INTERVAL_RE = re.compile(r"^[0-9A-Za-z]{1,6}$")
+
+
+def _safe_tv_symbol(raw: str) -> str:
+    """Validate and normalize a TradingView symbol, falling back to NASDAQ:AAPL."""
+    cleaned = (raw or "").strip().upper()
+    if _TV_SYMBOL_RE.match(cleaned):
+        return cleaned
+    return "NASDAQ:AAPL"
+
+
+def _safe_tv_interval(raw: str, default: str = "D") -> str:
+    """Validate a TradingView chart/technical interval string."""
+    cleaned = (raw or "").strip()
+    if _TV_INTERVAL_RE.match(cleaned):
+        return cleaned
+    return default
+
+
+def _safe_tv_height(raw: Any, default: int = 500, minimum: int = 100, maximum: int = 2000) -> int:
+    """Coerce widget height to a bounded integer."""
+    if isinstance(raw, bool):
+        return default
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(maximum, val))
+
+
+def _safe_json_for_script(obj: Any) -> str:
+    """Serialize config to JSON safe for embedding inside HTML <script> tags."""
+    return json.dumps(obj, indent=2).replace("</", "<\\/")
 
 
 def launch_tradingview_desktop() -> bool:
@@ -50,8 +90,10 @@ def launch_tradingview_desktop() -> bool:
 
 def get_tradingview_web_url(symbol: str) -> str:
     """Generate official TradingView web chart URL for any global symbol."""
-    tv_symbol = format_tradingview_symbol(symbol)
-    return f"https://www.tradingview.com/chart/?symbol={tv_symbol}"
+    tv_symbol = _safe_tv_symbol(format_tradingview_symbol(symbol))
+    # Preserve ':' (RFC 3986 safe query pchar) so existing NSE:TCS URL contract holds.
+    encoded = quote(tv_symbol, safe=":")
+    return f"https://www.tradingview.com/chart/?symbol={encoded}"
 
 
 
@@ -86,7 +128,7 @@ def format_tradingview_symbol(ticker: str) -> str:
         return "BINANCE:ETHUSDT"
 
     # Default US & general symbol
-    return clean
+    return _safe_tv_symbol(clean)
 
 
 def render_tradingview_advanced_chart(
@@ -99,41 +141,41 @@ def render_tradingview_advanced_chart(
     Generate responsive TradingView Advanced Real-Time Chart widget HTML.
     Includes full institutional indicator suite, drawing tools, and live market quotes.
     """
-    tv_symbol = format_tradingview_symbol(symbol)
-    theme_val = "dark" if theme.lower() == "dark" else "light"
+    tv_symbol = _safe_tv_symbol(format_tradingview_symbol(symbol))
+    interval_val = _safe_tv_interval(interval, default="D")
+    height_val = _safe_tv_height(height, default=650)
+    theme_val = "dark" if str(theme).lower() == "dark" else "light"
+    safe_sym_attr = html_lib.escape(quote(tv_symbol, safe=":"), quote=True)
+    safe_sym_text = html_lib.escape(tv_symbol, quote=True)
+    widget_cfg = {
+        "autosize": True,
+        "symbol": tv_symbol,
+        "interval": interval_val,
+        "timezone": "Etc/UTC",
+        "theme": theme_val,
+        "style": "1",
+        "locale": "en",
+        "toolbar_bg": "#f1f3f6",
+        "enable_publishing": False,
+        "allow_symbol_change": True,
+        "container_id": "tradingview_chart_widget",
+        "hide_side_toolbar": False,
+        "withdateranges": True,
+        "studies": ["STD;SMA", "STD;RSI", "STD;MACD"],
+    }
+    widget_json = _safe_json_for_script(widget_cfg)
 
     html = f"""
-    <div class="tradingview-widget-container" style="height:{height}px;width:100%;">
+    <div class="tradingview-widget-container" style="height:{height_val}px;width:100%;">
       <div id="tradingview_chart_widget" style="height:calc(100% - 32px);width:100%;"></div>
       <div class="tradingview-widget-copyright" style="font-size:12px;color:#888;padding:4px 0;">
-        <a href="https://www.tradingview.com/symbols/{tv_symbol}/" rel="noopener noreferrer" target="_blank" style="color:#2962FF;text-decoration:none;">
-          <span style="color:#2962FF;">{tv_symbol} Chart</span>
+        <a href="https://www.tradingview.com/symbols/{safe_sym_attr}/" rel="noopener noreferrer" target="_blank" style="color:#2962FF;text-decoration:none;">
+          <span style="color:#2962FF;">{safe_sym_text} Chart</span>
         </a> by TradingView
       </div>
       <script type="text/javascript" src="https://s3.tradingview.com/tv.js"></script>
       <script type="text/javascript">
-      new TradingView.widget(
-      {{
-        "autosize": true,
-        "symbol": "{tv_symbol}",
-        "interval": "{interval}",
-        "timezone": "Etc/UTC",
-        "theme": "{theme_val}",
-        "style": "1",
-        "locale": "en",
-        "toolbar_bg": "#f1f3f6",
-        "enable_publishing": false,
-        "allow_symbol_change": true,
-        "container_id": "tradingview_chart_widget",
-        "hide_side_toolbar": false,
-        "withdateranges": true,
-        "studies": [
-          "STD;SMA",
-          "STD;RSI",
-          "STD;MACD"
-        ]
-      }}
-      );
+      new TradingView.widget({widget_json});
       </script>
     </div>
     """
@@ -150,24 +192,27 @@ def render_tradingview_technical_analysis(
     Generate TradingView Technical Analysis Speedometer / Consensus Gauge widget HTML.
     Aggregates 26 technical indicators across Oscillators and Moving Averages.
     """
-    tv_symbol = format_tradingview_symbol(symbol)
-    theme_val = "dark" if theme.lower() == "dark" else "light"
-
-    html = f"""
-    <div class="tradingview-widget-container" style="height:{height}px;width:100%;">
-      <div class="tradingview-widget-container__widget"></div>
-      <script type="text/javascript" src="https://s3.tradingview.com/external-embedding/embed-widget-technical-analysis.js" async>
-      {{
-        "interval": "{interval}",
+    tv_symbol = _safe_tv_symbol(format_tradingview_symbol(symbol))
+    interval_val = _safe_tv_interval(interval, default="1D")
+    height_val = _safe_tv_height(height, default=460)
+    theme_val = "dark" if str(theme).lower() == "dark" else "light"
+    widget_json = _safe_json_for_script({
+        "interval": interval_val,
         "width": "100%",
-        "isTransparent": false,
-        "height": "{height}",
-        "symbol": "{tv_symbol}",
-        "showIntervalTabs": true,
+        "isTransparent": False,
+        "height": str(height_val),
+        "symbol": tv_symbol,
+        "showIntervalTabs": True,
         "displayMode": "single",
         "locale": "en",
-        "colorTheme": "{theme_val}"
-      }}
+        "colorTheme": theme_val,
+    })
+
+    html = f"""
+    <div class="tradingview-widget-container" style="height:{height_val}px;width:100%;">
+      <div class="tradingview-widget-container__widget"></div>
+      <script type="text/javascript" src="https://s3.tradingview.com/external-embedding/embed-widget-technical-analysis.js" async>
+      {widget_json}
       </script>
     </div>
     """
@@ -183,23 +228,25 @@ def render_tradingview_financials(
     Generate TradingView Financials & Valuation Multiples widget HTML.
     Displays Income Statement, Balance Sheet, and Cash Flow statements.
     """
-    tv_symbol = format_tradingview_symbol(symbol)
-    theme_val = "dark" if theme.lower() == "dark" else "light"
-
-    html = f"""
-    <div class="tradingview-widget-container" style="height:{height}px;width:100%;">
-      <div class="tradingview-widget-container__widget"></div>
-      <script type="text/javascript" src="https://s3.tradingview.com/external-embedding/embed-widget-financials.js" async>
-      {{
-        "isTransparent": false,
+    tv_symbol = _safe_tv_symbol(format_tradingview_symbol(symbol))
+    height_val = _safe_tv_height(height, default=550)
+    theme_val = "dark" if str(theme).lower() == "dark" else "light"
+    widget_json = _safe_json_for_script({
+        "isTransparent": False,
         "largeChartUrl": "",
         "displayMode": "regular",
         "width": "100%",
-        "height": "{height}",
-        "colorTheme": "{theme_val}",
-        "symbol": "{tv_symbol}",
-        "locale": "en"
-      }}
+        "height": str(height_val),
+        "colorTheme": theme_val,
+        "symbol": tv_symbol,
+        "locale": "en",
+    })
+
+    html = f"""
+    <div class="tradingview-widget-container" style="height:{height_val}px;width:100%;">
+      <div class="tradingview-widget-container__widget"></div>
+      <script type="text/javascript" src="https://s3.tradingview.com/external-embedding/embed-widget-financials.js" async>
+      {widget_json}
       </script>
     </div>
     """
@@ -215,21 +262,23 @@ def render_tradingview_company_profile(
     Generate TradingView Company Profile widget HTML.
     Shows company description, sector, industry, and corporate overview.
     """
-    tv_symbol = format_tradingview_symbol(symbol)
-    theme_val = "dark" if theme.lower() == "dark" else "light"
+    tv_symbol = _safe_tv_symbol(format_tradingview_symbol(symbol))
+    height_val = _safe_tv_height(height, default=400)
+    theme_val = "dark" if str(theme).lower() == "dark" else "light"
+    widget_json = _safe_json_for_script({
+        "width": "100%",
+        "height": str(height_val),
+        "colorTheme": theme_val,
+        "isTransparent": False,
+        "symbol": tv_symbol,
+        "locale": "en",
+    })
 
     html = f"""
-    <div class="tradingview-widget-container" style="height:{height}px;width:100%;">
+    <div class="tradingview-widget-container" style="height:{height_val}px;width:100%;">
       <div class="tradingview-widget-container__widget"></div>
       <script type="text/javascript" src="https://s3.tradingview.com/external-embedding/embed-widget-symbol-profile.js" async>
-      {{
-        "width": "100%",
-        "height": "{height}",
-        "colorTheme": "{theme_val}",
-        "isTransparent": false,
-        "symbol": "{tv_symbol}",
-        "locale": "en"
-      }}
+      {widget_json}
       </script>
     </div>
     """

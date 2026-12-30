@@ -96,7 +96,7 @@ def render_executive_summary(ctx: Dict[str, Any]) -> None:
         </div>
         <div>
             <div style="font-size:0.75rem; color:#8C94A4;">Active Focus</div>
-            <div style="font-size:1.55rem; font-weight:600; color:#FFFFFF; letter-spacing:-0.02em; margin-top:2px;">{active_sym}</div>
+            <div style="font-size:1.55rem; font-weight:600; color:#FFFFFF; letter-spacing:-0.02em; margin-top:2px;">{html.escape(str(active_sym))}</div>
             <div style="font-size:0.76rem; color:#8C94A4; margin-top:2px;">Buying Power ${cash_val:,.2f}</div>
         </div>
         <div>
@@ -107,7 +107,7 @@ def render_executive_summary(ctx: Dict[str, Any]) -> None:
         <div>
             <div style="font-size:0.75rem; color:#8C94A4;">Audited Dossiers</div>
             <div style="font-size:1.55rem; font-weight:600; color:#FFFFFF; letter-spacing:-0.02em; margin-top:2px;">{len(report_dirs)}</div>
-            <div style="font-size:0.76rem; color:#34D399; margin-top:2px;">Latest: {latest_date}</div>
+            <div style="font-size:0.76rem; color:#34D399; margin-top:2px;">Latest: {html.escape(str(latest_date))}</div>
         </div>
     </div>
     ''', unsafe_allow_html=True)
@@ -226,7 +226,7 @@ def render_executive_summary(ctx: Dict[str, Any]) -> None:
 
     with right_brief:
         with st.container(border=True):
-            st.markdown(f"<div style='font-weight:600; font-size:0.95rem; color:#FFFFFF; margin-bottom:6px;'>Cited Research & Memoranda ({active_sym})</div>", unsafe_allow_html=True)
+            st.markdown(f"<div style='font-weight:600; font-size:0.95rem; color:#FFFFFF; margin-bottom:6px;'>Cited Research & Memoranda ({html.escape(str(active_sym))})</div>", unsafe_allow_html=True)
             if report_dirs:
                 for entry in report_dirs[:5]:
                     ticker_label = entry.name.rsplit("_", 1)[0] if len(entry.name) > 11 else entry.name
@@ -236,8 +236,8 @@ def render_executive_summary(ctx: Dict[str, Any]) -> None:
                         st.markdown(f'''
                         <div style="padding:4px 0;">
                             <span style="color:#34D399; font-weight:600; font-size:0.74rem;">PASS</span>
-                            <span style="font-weight:600; color:#FFFFFF; font-size:0.86rem; margin-left:6px;">{ticker_label}</span>
-                            <span style="color:#7E8694; font-size:0.74rem;">· {updated}</span>
+                            <span style="font-weight:600; color:#FFFFFF; font-size:0.86rem; margin-left:6px;">{html.escape(str(ticker_label))}</span>
+                            <span style="color:#7E8694; font-size:0.74rem;">· {html.escape(str(updated))}</span>
                         </div>
                         ''', unsafe_allow_html=True)
                     with col_d2:

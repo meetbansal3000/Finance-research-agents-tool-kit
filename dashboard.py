@@ -1222,10 +1222,14 @@ with col_tv_desk:
         else:
             st.sidebar.warning("Desktop app not found. Opening Web chart...")
             tv_web_url = get_tradingview_web_url(st.session_state.get("active_ticker", "NVDA"))
-            st.markdown(f"<meta http-equiv='refresh' content='0; url={tv_web_url}'>", unsafe_allow_html=True)
+            if tv_web_url.startswith(("https://", "http://")):
+                safe_tv_url = html.escape(tv_web_url, quote=True)
+                st.markdown(f"<meta http-equiv='refresh' content='0; url={safe_tv_url}'>", unsafe_allow_html=True)
 with col_tv_web:
     tv_web_url = get_tradingview_web_url(st.session_state.get("active_ticker", "NVDA"))
-    st.markdown(f'<a href="{tv_web_url}" target="_blank"><button style="width:100%;min-height:2.4rem;border-radius:6px;border:1px solid #334d40;background:#24362d;color:#e4ede7;cursor:pointer;font-weight:600;font-size:0.82rem">🌐 Web</button></a>', unsafe_allow_html=True)
+    if tv_web_url.startswith(("https://", "http://")):
+        safe_tv_url = html.escape(tv_web_url, quote=True)
+        st.markdown(f'<a href="{safe_tv_url}" target="_blank" rel="noopener noreferrer"><button style="width:100%;min-height:2.4rem;border-radius:6px;border:1px solid #334d40;background:#24362d;color:#e4ede7;cursor:pointer;font-weight:600;font-size:0.82rem">🌐 Web</button></a>', unsafe_allow_html=True)
 
 # Data Access & Developer Integrations (RStudio / Python SDK / CSV / CLI)
 st.sidebar.divider()
@@ -1451,14 +1455,30 @@ if hasattr(st, "query_params") and st.query_params.get("voice_cmd"):
     except Exception:
         pass
     if _q_voice:
-        _vc_res = VoiceDeskAgent(project_dir=PROJECT_DIR).handle_utterance(
-            _q_voice,
-            active_ticker=st.session_state.get("active_ticker", "NVDA"),
-            watchlist=st.session_state.get("watchlist", DEFAULT_WATCHLIST),
-            nav_choices=NAV_CHOICES,
-        )
-        if _apply_voice_or_command_result(_vc_res):
-            st.rerun()
+        # Stage GET query commands instead of auto-executing them to prevent CSRF via crafted links.
+        st.session_state["voice_pending_cmd"] = _q_voice
+
+_pending_voice_cmd = str(st.session_state.get("voice_pending_cmd") or "").strip()
+if _pending_voice_cmd:
+    with st.container(border=True):
+        st.warning("A voice command was provided in the page URL. Confirm before running it:")
+        st.code(_pending_voice_cmd, language=None)
+        _pvc_run, _pvc_cancel = st.columns([1.4, 1.0])
+        with _pvc_run:
+            if st.button("Run voice command", key="confirm_pending_voice_cmd", width="stretch"):
+                st.session_state.pop("voice_pending_cmd", None)
+                _vc_res = VoiceDeskAgent(project_dir=PROJECT_DIR).handle_utterance(
+                    _pending_voice_cmd,
+                    active_ticker=st.session_state.get("active_ticker", "NVDA"),
+                    watchlist=st.session_state.get("watchlist", DEFAULT_WATCHLIST),
+                    nav_choices=NAV_CHOICES,
+                )
+                _apply_voice_or_command_result(_vc_res, prompt_text=_pending_voice_cmd)
+                st.rerun()
+        with _pvc_cancel:
+            if st.button("Dismiss", key="dismiss_pending_voice_cmd", width="stretch"):
+                st.session_state.pop("voice_pending_cmd", None)
+                st.rerun()
 
 _fragment_decorator = getattr(st, "fragment", lambda fn: fn)
 
@@ -1480,15 +1500,19 @@ def _render_live_command_bar_fragment(active_nav_choice: str) -> None:
         _cmd_alpaca_html = format_alpaca_command_bar_html(get_alpaca_paper_status())
         _cmd_ms = round((time.perf_counter() - _t0_q) * 1000.0, 1)
         _cmd_bar_col, _cmd_ref_col = st.columns([5.0, 1.0])
+        _cmd_sym_esc = html.escape(str(_cmd_sym))
+        _cmd_src_esc = html.escape(str(_cmd_src_str))
+        _cmd_ts_esc = html.escape(str(_cmd_ts_str))
+        _cmd_c_sym_esc = html.escape(str(_cmd_c_sym))
         with _cmd_bar_col:
             st.markdown(
                 f"""
                 <div class="meridian-cmd-strip">
                     <div>
                         <span style="color:#8C94A4; font-weight:500;">Focus</span>
-                        <span style="color:#FFFFFF; font-weight:600; margin-left:6px;">{_cmd_sym}</span>
+                        <span style="color:#FFFFFF; font-weight:600; margin-left:6px;">{_cmd_sym_esc}</span>
                         <span style="color:#EAECEF; font-variant-numeric:tabular-nums; margin-left:6px;">{_cmd_px_str}</span>
-                        <span style="color:#7E8694; font-size:0.74rem; margin-left:6px;">({_cmd_src_str}{(' · ' + _cmd_ts_str) if _cmd_ts_str else ''} · {_cmd_ms} ms)</span>
+                        <span style="color:#7E8694; font-size:0.74rem; margin-left:6px;">({_cmd_src_esc}{(' · ' + _cmd_ts_esc) if _cmd_ts_esc else ''} · {_cmd_ms} ms)</span>
                     </div>
                     <div>
                         <span style="color:#8C94A4; font-weight:500;">View</span>
@@ -1496,7 +1520,7 @@ def _render_live_command_bar_fragment(active_nav_choice: str) -> None:
                     </div>
                     <div>
                         <span style="color:#8C94A4; font-weight:500;">Paper Equity</span>
-                        <span style="color:#FFFFFF; font-variant-numeric:tabular-nums; font-weight:600; margin-left:6px;">{_cmd_c_sym}{_cmd_eq:,.2f}</span>
+                        <span style="color:#FFFFFF; font-variant-numeric:tabular-nums; font-weight:600; margin-left:6px;">{_cmd_c_sym_esc}{_cmd_eq:,.2f}</span>
                         <span style="color:{'#34D399' if _cmd_ret >= 0 else '#F87171'}; font-weight:600; margin-left:6px;">({_cmd_ret:+.2f}%)</span>
                     </div>
                     {_cmd_alpaca_html}
@@ -1775,7 +1799,7 @@ if st.session_state.get("voice_tts_enabled") and st.session_state.get("_voice_la
         st.session_state["_last_tts_spoken_sig"] = _tts_sig
         try:
             _tts_clean = re.sub(r"[*`#>]+", "", str(st.session_state["_voice_last_reply"])).strip()
-            _tts_json = json.dumps(_tts_clean[:600])
+            _tts_json = json.dumps(_tts_clean[:600]).replace("</", "<\\/")
             st.html(
                 "<script>(function(){ if (window.speechSynthesis) { window.speechSynthesis.cancel(); window.speechSynthesis.speak(new SpeechSynthesisUtterance(" + _tts_json + ")); } })();</script>",
                 unsafe_allow_javascript=True,
@@ -1846,7 +1870,7 @@ if st.session_state.get("_voice_last_reply"):
 _pending_ui_act = st.session_state.pop("_voice_ui_action", None)
 if isinstance(_pending_ui_act, dict):
     try:
-        _act_json = json.dumps(_pending_ui_act)
+        _act_json = json.dumps(_pending_ui_act).replace("</", "<\\/")
         _dom_script = """
         <script>
           (function() {
@@ -2045,7 +2069,7 @@ def _render_companion_dock() -> None:
                 st.caption(f"→ {act}")
         else:
             from views.live_terminal_tab import render_live_terminal_tab
-            render_live_terminal_tab(active_ticker=active_sym)
+            render_live_terminal_tab(active_ticker=active_sym, key_prefix="split_dock_")
 
 
 if st.session_state.get("workspace_layout") == "Split View":

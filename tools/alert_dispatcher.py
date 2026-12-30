@@ -12,11 +12,14 @@ Includes deduplication cooldown throttling, mock/simulation fallback, and crypto
 """
 
 import os
+import re
 import sys
 import json
 import time
 import datetime
+import ipaddress
 import threading
+import urllib.parse
 import urllib.request
 import urllib.error
 import html
@@ -31,6 +34,35 @@ from tools.ledger import ProvenanceLedger
 DEFAULT_LEDGER = ProvenanceLedger(run_id="alert_dispatcher")
 ALERTS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "alerts"))
 DISPATCHED_WEBHOOKS_LOG = os.path.join(ALERTS_DIR, "dispatched_webhooks.jsonl")
+_TG_BOT_TOKEN_RE = re.compile(r"/bot[^/\s\"'<>]+/")
+_BLOCKED_METADATA_HOSTS = frozenset({
+    "metadata.google.internal",
+    "metadata.goog",
+    "instance-data",
+    "localhost",
+})
+
+
+def _validate_webhook_url(url: str) -> Optional[str]:
+    """Return an error reason if webhook URL is unsafe, otherwise None."""
+    raw = (url or "").strip()
+    if not raw:
+        return "Webhook URL is empty"
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme.lower() != "https":
+        return f"Webhook URL scheme '{parsed.scheme}' rejected; https:// required"
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        return "Webhook URL missing hostname"
+    if host in _BLOCKED_METADATA_HOSTS or host.endswith(".localhost"):
+        return f"Webhook host '{host}' is blocked"
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    if not ip.is_global:
+        return f"Webhook IP '{host}' is not a public routable address"
+    return None
 
 
 class WebhookAlertDispatcher:
@@ -282,15 +314,21 @@ class WebhookAlertDispatcher:
 
         # 4. Generic REST Webhook with HMAC signature
         if self.is_configured("generic"):
-            json_bytes = json.dumps(payload).encode("utf-8")
-            secret_key = os.getenv("GENERIC_WEBHOOK_SECRET", "meridian_secret").encode("utf-8")
-            sig = hmac.new(secret_key, json_bytes, hashlib.sha256).hexdigest()
-            headers = {
-                "Content-Type": "application/json",
-                "X-Signature-SHA256": sig,
-                "User-Agent": "MeridianInstitutionalDesk/2.0"
-            }
-            results["generic_rest"] = self._send_http_request(self.generic_url, json_bytes, headers)
+            secret_raw = os.getenv("GENERIC_WEBHOOK_SECRET", "").strip()
+            if not secret_raw:
+                results["generic_rest"] = {
+                    "status": "SKIPPED_NO_SECRET",
+                    "error": "GENERIC_WEBHOOK_SECRET not set",
+                }
+            else:
+                json_bytes = json.dumps(payload).encode("utf-8")
+                sig = hmac.new(secret_raw.encode("utf-8"), json_bytes, hashlib.sha256).hexdigest()
+                headers = {
+                    "Content-Type": "application/json",
+                    "X-Signature-SHA256": sig,
+                    "User-Agent": "MeridianInstitutionalDesk/2.0"
+                }
+                results["generic_rest"] = self._send_http_request(self.generic_url, json_bytes, headers)
         else:
             results["generic_rest"] = {
                 "status": "SIMULATED_DELIVERED",
@@ -408,17 +446,26 @@ class WebhookAlertDispatcher:
         }
         return self._send_http_request(url, data_bytes, headers)
 
+    def _scrub_token(self, text: str) -> str:
+        out = str(text or "")
+        if self.telegram_token:
+            out = out.replace(self.telegram_token, "***")
+        return _TG_BOT_TOKEN_RE.sub("/bot***/", out)
+
     def _send_http_request(self, url: str, data_bytes: bytes, headers: Dict[str, str]) -> Dict[str, Any]:
-        """Send raw HTTP request with exception handling."""
+        """Send raw HTTP request with URL validation and token-scrubbed error handling."""
+        url_error = _validate_webhook_url(url)
+        if url_error:
+            return {"status": "INVALID_URL", "error": self._scrub_token(url_error)}
         req = urllib.request.Request(url, data=data_bytes, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=10) as resp:
                 code = resp.getcode()
                 return {"status": "DELIVERED", "status_code": code}
         except urllib.error.HTTPError as e:
-            return {"status": "HTTP_ERROR", "status_code": e.code, "error": str(e)}
+            return {"status": "HTTP_ERROR", "status_code": e.code, "error": self._scrub_token(str(e))}
         except Exception as e:
-            return {"status": "CONNECTION_ERROR", "error": str(e)}
+            return {"status": "CONNECTION_ERROR", "error": self._scrub_token(str(e))}
 
     def _record_dispatched_alert(self, payload: Dict[str, Any], results: Dict[str, Any]) -> None:
         """Append log of all broadcast alerts to persistent storage."""

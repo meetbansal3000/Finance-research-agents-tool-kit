@@ -14,6 +14,7 @@ import html
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import threading
@@ -46,6 +47,15 @@ TELEGRAM_API_BASE = "https://api.telegram.org"
 TELEGRAM_MAX_MESSAGE_CHARS = 4096
 DEFAULT_POLL_TIMEOUT_SECONDS = 25
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 35
+_TG_BOT_TOKEN_RE = re.compile(r"/bot[^/\s\"'<>]+/")
+
+
+def _scrub_token(text: Any, token: str = "") -> str:
+    """Redact Telegram bot tokens from log/error strings."""
+    out = str(text or "")
+    if token:
+        out = out.replace(token, "***")
+    return _TG_BOT_TOKEN_RE.sub("/bot***/", out)
 
 
 def _parse_allowed_chat_ids(
@@ -486,7 +496,11 @@ class TelegramCommandBot:
                 if reply:
                     self.send_message(str(cid), reply)
             except Exception as exc:
-                logger.exception("Failed handling Telegram command for chat_id=%s: %s", cid, exc)
+                logger.error(
+                    "Failed handling Telegram command for chat_id=%s: %s",
+                    cid,
+                    _scrub_token(exc, self.token),
+                )
                 if self.is_authorized(cid):
                     try:
                         self.send_message(
@@ -514,12 +528,21 @@ class TelegramCommandBot:
                     )
                 else:
                     wait_s = min(30.0, float(2 ** min(self._consecutive_errors - 1, 4)))
-                    logger.warning("Telegram getUpdates HTTP %s: %s (retry in %.0fs)", exc.code, exc, wait_s)
+                    logger.warning(
+                        "Telegram getUpdates HTTP %s: %s (retry in %.0fs)",
+                        exc.code,
+                        _scrub_token(exc, self.token),
+                        wait_s,
+                    )
                 self._stop_event.wait(wait_s)
             except Exception as exc:
                 self._consecutive_errors += 1
                 wait_s = min(30.0, float(2 ** min(self._consecutive_errors - 1, 4)))
-                logger.warning("Telegram getUpdates error: %s (retry in %.0fs)", exc, wait_s)
+                logger.warning(
+                    "Telegram getUpdates error: %s (retry in %.0fs)",
+                    _scrub_token(exc, self.token),
+                    wait_s,
+                )
                 self._stop_event.wait(wait_s)
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import re
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -15,6 +16,14 @@ from terminal.providers.base import NewsItem, NewsProvider
 logger = logging.getLogger(__name__)
 
 FINNHUB_BASE_URL = "https://finnhub.io/api/v1"
+_SECRET_QS_RE = re.compile(r"([?&](?:token|api_key|apikey|key)=)[^&\s\"'<>]+", re.IGNORECASE)
+
+
+def _sanitize_error(exc: Exception, secret: str = "") -> str:
+    msg = str(exc)
+    if secret:
+        msg = msg.replace(secret, "***")
+    return _SECRET_QS_RE.sub(r"\1***", msg)
 
 
 def _epoch_to_iso(ts: Any) -> str:
@@ -138,9 +147,9 @@ class FinnhubProvider(NewsProvider):
                 ttl_seconds=self.config.finnhub_ttl,
             )
         except httpx.HTTPError as exc:
-            warnings.append(f"Finnhub news HTTP error for {sym}: {exc}")
+            warnings.append(f"Finnhub news HTTP error for {sym}: {_sanitize_error(exc, self.config.finnhub_api_key)}")
         except Exception as exc:
-            warnings.append(f"Finnhub news error for {sym}: {exc}")
+            warnings.append(f"Finnhub news error for {sym}: {_sanitize_error(exc, self.config.finnhub_api_key)}")
 
         return {
             "symbol": sym,
@@ -211,7 +220,9 @@ class FinnhubProvider(NewsProvider):
                         }
                     )
             except Exception as exc:
-                warnings.append(f"Finnhub insider transactions error for {sym}: {exc}")
+                warnings.append(
+                    f"Finnhub insider transactions error for {sym}: {_sanitize_error(exc, self.config.finnhub_api_key)}"
+                )
 
             # 4-quarter EPS surprises
             try:
@@ -229,7 +240,9 @@ class FinnhubProvider(NewsProvider):
                         }
                     )
             except Exception as exc:
-                warnings.append(f"Finnhub EPS surprises error for {sym}: {exc}")
+                warnings.append(
+                    f"Finnhub EPS surprises error for {sym}: {_sanitize_error(exc, self.config.finnhub_api_key)}"
+                )
 
             # Analyst recommendation trends
             try:
@@ -246,7 +259,9 @@ class FinnhubProvider(NewsProvider):
                         }
                     )
             except Exception as exc:
-                warnings.append(f"Finnhub recommendations error for {sym}: {exc}")
+                warnings.append(
+                    f"Finnhub recommendations error for {sym}: {_sanitize_error(exc, self.config.finnhub_api_key)}"
+                )
 
         bundle = {
             "symbol": sym,

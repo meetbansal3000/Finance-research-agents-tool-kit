@@ -374,8 +374,8 @@ def main() -> None:
     region = str(args.region or "US").strip().upper()
     reg_paths = get_auto_pilot_paths(region)
     status_path = reg_paths["daemon_status_path"]
-    pid_lock_path = reg_paths["daemon_pid_lock_path"]
-    stop_flag_path = reg_paths["daemon_stop_flag_path"]
+    pid_lock_path = PID_LOCK_PATH if region == "US" else reg_paths["daemon_pid_lock_path"]
+    stop_flag_path = STOP_FLAG_PATH if region == "US" else reg_paths["daemon_stop_flag_path"]
 
     singleton_lock: Optional[FileLock] = None
     if not args.once and not args.telegram_only and not os.getenv("PYTEST_CURRENT_TEST"):

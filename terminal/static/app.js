@@ -227,6 +227,21 @@
       .replace(/'/g, "&#39;");
   }
 
+  function safeUrl(raw) {
+    if (!raw) return "";
+    const str = String(raw).trim();
+    if (!str) return "";
+    try {
+      const parsed = new URL(str, window.location.origin);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return parsed.href;
+      }
+      return "";
+    } catch (_err) {
+      return "";
+    }
+  }
+
   function formatPrice(val, symbol = "") {
     if (val === null || val === undefined || Number.isNaN(Number(val))) return "--";
     const num = Number(val);
@@ -1654,8 +1669,9 @@
         const has7 = Boolean(f.item_7 && String(f.item_7).trim());
         const baseForm = String(f.form || "").replace("/A", "").trim().toUpperCase();
         const supportsItems = baseForm === "10-K" || baseForm === "10-Q";
-        const extLink = f.url
-          ? `<a class="action-btn-sm" href="${escapeHtml(f.url)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">SEC.GOV</a>`
+        const safeFilingUrl = safeUrl(f.url);
+        const extLink = safeFilingUrl
+          ? `<a class="action-btn-sm" href="${escapeHtml(safeFilingUrl)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">SEC.GOV</a>`
           : "";
         const itemChip =
           has1a || has7
@@ -1860,8 +1876,9 @@
               .join("");
             const providerLabel = item.provider || item.source || "NEWS";
             const pubLabel = item.source && item.source !== providerLabel ? item.source : "";
-            const titleEl = item.url
-              ? `<a class="news-headline" href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(
+            const safeItemUrl = safeUrl(item.url);
+            const titleEl = safeItemUrl
+              ? `<a class="news-headline" href="${escapeHtml(safeItemUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(
                   item.headline || item.title || "Untitled"
                 )}</a>`
               : `<div class="news-headline">${escapeHtml(item.headline || item.title || "Untitled")}</div>`;
@@ -1887,11 +1904,11 @@
     }</div>`;
     if (recommendations.length) {
       const latest = recommendations[0];
-      const sb = Number(latest.strong_buy ?? latest.strongBuy ?? 0);
-      const b = Number(latest.buy ?? 0);
-      const h = Number(latest.hold ?? 0);
-      const s = Number(latest.sell ?? 0);
-      const ss = Number(latest.strong_sell ?? latest.strongSell ?? 0);
+      const sb = Number(latest.strong_buy ?? latest.strongBuy ?? 0) || 0;
+      const b = Number(latest.buy ?? 0) || 0;
+      const h = Number(latest.hold ?? 0) || 0;
+      const s = Number(latest.sell ?? 0) || 0;
+      const ss = Number(latest.strong_sell ?? latest.strongSell ?? 0) || 0;
       const total = Math.max(1, sb + b + h + s + ss);
       recHtml = `
         <div class="card-body">
@@ -1912,11 +1929,11 @@
                   .map(
                     (r) =>
                       `<tr><td>${escapeHtml(r.period || "--")}</td><td class="num pos">${
-                        r.strong_buy ?? r.strongBuy ?? 0
-                      }</td><td class="num pos">${r.buy ?? 0}</td><td class="num amber">${
-                        r.hold ?? 0
-                      }</td><td class="num neg">${r.sell ?? 0}</td><td class="num neg">${
-                        r.strong_sell ?? r.strongSell ?? 0
+                        escapeHtml(Number(r.strong_buy ?? r.strongBuy ?? 0) || 0)
+                      }</td><td class="num pos">${escapeHtml(Number(r.buy ?? 0) || 0)}</td><td class="num amber">${
+                        escapeHtml(Number(r.hold ?? 0) || 0)
+                      }</td><td class="num neg">${escapeHtml(Number(r.sell ?? 0) || 0)}</td><td class="num neg">${
+                        escapeHtml(Number(r.strong_sell ?? r.strongSell ?? 0) || 0)
                       }</td></tr>`
                   )
                   .join("")}
@@ -2703,7 +2720,7 @@
       const sPct = Math.round((sQty / maxQty) * 100);
       rowsHtml.push(`
         <tr>
-          ${compact ? "" : `<td class="num muted">${b.orders ?? "--"}</td>`}
+          ${compact ? "" : `<td class="num muted">${escapeHtml(b.orders ?? "--")}</td>`}
           <td class="num">
             <span class="depth-fill-bid" style="width:${bPct}%"></span>
             ${bQty > 0 ? formatIndianQty(bQty) : "--"}
@@ -2714,7 +2731,7 @@
             ${sQty > 0 ? formatIndianQty(sQty) : "--"}
             <span class="depth-fill-ask" style="width:${sPct}%"></span>
           </td>
-          ${compact ? "" : `<td class="num muted">${s.orders ?? "--"}</td>`}
+          ${compact ? "" : `<td class="num muted">${escapeHtml(s.orders ?? "--")}</td>`}
         </tr>
       `);
     }
@@ -2929,11 +2946,11 @@
               return `
                 <tr class="${isAtm ? "oc-atm-row" : ""}">
                   <td class="num">${formatIndianQty(ceOi)}</td>
-                  <td class="num pos oc-leg-btn" data-oc-leg="${escapeHtml(ceSym)}" data-oc-ltp="${ceLtp ?? ""}" title="Preview BUY/SELL ${escapeHtml(ceSym)}">${ceLtp !== undefined && ceLtp !== null ? formatInrPrice(ceLtp) : "--"}</td>
+                  <td class="num pos oc-leg-btn" data-oc-leg="${escapeHtml(ceSym)}" data-oc-ltp="${escapeHtml(ceLtp ?? "")}" title="Preview BUY/SELL ${escapeHtml(ceSym)}">${ceLtp !== undefined && ceLtp !== null ? formatInrPrice(ceLtp) : "--"}</td>
                   <td class="num ${Number(ceChg) >= 0 ? "pos" : "neg"}">${ceChg !== undefined && ceChg !== null ? formatPct(ceChg, true) : "--"}</td>
                   <td class="oc-strike-cell">${formatIndianQty(strike)}${isAtm ? " ATM" : ""}</td>
                   <td class="num ${Number(peChg) >= 0 ? "pos" : "neg"}">${peChg !== undefined && peChg !== null ? formatPct(peChg, true) : "--"}</td>
-                  <td class="num neg oc-leg-btn" data-oc-leg="${escapeHtml(peSym)}" data-oc-ltp="${peLtp ?? ""}" title="Preview BUY/SELL ${escapeHtml(peSym)}">${peLtp !== undefined && peLtp !== null ? formatInrPrice(peLtp) : "--"}</td>
+                  <td class="num neg oc-leg-btn" data-oc-leg="${escapeHtml(peSym)}" data-oc-ltp="${escapeHtml(peLtp ?? "")}" title="Preview BUY/SELL ${escapeHtml(peSym)}">${peLtp !== undefined && peLtp !== null ? formatInrPrice(peLtp) : "--"}</td>
                   <td class="num">${formatIndianQty(peOi)}</td>
                 </tr>
               `;

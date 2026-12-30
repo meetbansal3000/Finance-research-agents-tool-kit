@@ -160,7 +160,7 @@ def start_local_terminal_server(base_url: str, *, sim_mode: bool = False) -> Tup
     return False, f"Launched server on {clean_url}, but /api/health did not respond within 4s."
 
 
-def render_live_terminal_tab(*, active_ticker: str = "SPY") -> None:
+def render_live_terminal_tab(*, active_ticker: str = "SPY", key_prefix: str = "") -> None:
     """Render the Meridian V3 HTML5 Live Terminal inside Streamlit."""
     st.markdown("### ◈ Meridian V3 Live Terminal")
     st.caption(
@@ -177,7 +177,7 @@ def render_live_terminal_tab(*, active_ticker: str = "SPY") -> None:
         raw_input = st.text_input(
             "Terminal Endpoint",
             value=st.session_state["meridian_v3_terminal_url"],
-            key="meridian_v3_terminal_url_input",
+            key=f"{key_prefix}meridian_v3_terminal_url_input",
             label_visibility="collapsed",
             help="Local or remote Meridian V3 FastAPI terminal URL (default: http://127.0.0.1:8080).",
         )
@@ -188,12 +188,12 @@ def render_live_terminal_tab(*, active_ticker: str = "SPY") -> None:
             "Height",
             options=[780, 900, 1080],
             index=1,
-            key="meridian_v3_terminal_height",
+            key=f"{key_prefix}meridian_v3_terminal_height",
             label_visibility="collapsed",
             format_func=lambda h: f"Height: {h}px",
         )
     with ctrl_refresh:
-        if st.button("🔄 Sync", key="meridian_v3_terminal_sync", width="stretch"):
+        if st.button("🔄 Sync", key=f"{key_prefix}meridian_v3_terminal_sync", width="stretch"):
             detected_url, _ = resolve_terminal_url(env_url=terminal_url)
             st.session_state["meridian_v3_terminal_url"] = detected_url
             st.rerun()
@@ -241,7 +241,7 @@ def render_live_terminal_tab(*, active_ticker: str = "SPY") -> None:
     with c_start_live:
         if st.button(
             "▶ Start Local Terminal (Live)",
-            key="meridian_v3_start_live",
+            key=f"{key_prefix}meridian_v3_start_live",
             disabled=not is_local_terminal_url(terminal_url),
             width="stretch",
         ):
@@ -254,7 +254,7 @@ def render_live_terminal_tab(*, active_ticker: str = "SPY") -> None:
     with c_start_sim:
         if st.button(
             "▶ Start Local Terminal (SIM 24/7)",
-            key="meridian_v3_start_sim",
+            key=f"{key_prefix}meridian_v3_start_sim",
             disabled=not is_local_terminal_url(terminal_url),
             width="stretch",
         ):

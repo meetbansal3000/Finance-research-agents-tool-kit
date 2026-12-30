@@ -173,6 +173,16 @@ _NSE_KNOWN_HOLIDAYS: Dict[int, Dict[tuple[int, int], str]] = {
         (11, 10): "Diwali-Balipratipada",
         (11, 24): "Prakash Gurpurb Sri Guru Nanak Dev",
     },
+    2027: {
+        (3, 10): "Id-Ul-Fitr (Ramadan Eid)",
+        (3, 22): "Holi",
+        (4, 14): "Dr. Baba Saheb Ambedkar Jayanti",
+        (4, 15): "Shri Ram Navami",
+        (4, 19): "Shri Mahavir Jayanti",
+        (5, 17): "Bakri Id",
+        (6, 16): "Muharram",
+        (10, 29): "Diwali Laxmi Pujan",
+    },
 }
 
 

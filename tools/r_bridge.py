@@ -7,8 +7,10 @@ Enables bidirectional communication between Python Agents and RStudio:
 """
 
 import os
+import re
 import sys
 import json
+import math
 import shutil
 import subprocess
 from typing import Dict, Any, Optional
@@ -28,6 +30,38 @@ from tools.ledger import ProvenanceLedger
 
 DEFAULT_R_PATH = r"D:\rstudio\R-4.6.1\bin\Rscript.exe"
 DEFAULT_RSTUDIO_EXE = r"D:\RStudio-IDE\rstudio.exe"
+
+
+def _coerce_finite_float(name: str, value: Any, *, positive: bool = False, non_negative: bool = False) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite number, not bool")
+    if isinstance(value, str) and not value.strip():
+        raise ValueError(f"{name} must be a finite number")
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite number") from exc
+    if not math.isfinite(num):
+        raise ValueError(f"{name} must be finite")
+    if positive and num <= 0:
+        raise ValueError(f"{name} must be > 0")
+    if non_negative and num < 0:
+        raise ValueError(f"{name} must be >= 0")
+    return num
+
+
+def _coerce_positive_int(name: str, value: Any, *, max_value: int = 1_000_000) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a positive integer, not bool")
+    if isinstance(value, int):
+        iv = int(value)
+    elif isinstance(value, str) and re.fullmatch(r"\d+", value.strip()):
+        iv = int(value.strip())
+    else:
+        raise ValueError(f"{name} must be a positive integer")
+    if iv <= 0 or iv > max_value:
+        raise ValueError(f"{name} must be between 1 and {max_value}")
+    return iv
 
 
 class RStudioBridge:
@@ -106,11 +140,21 @@ class RStudioBridge:
         Executes a vectorized Monte Carlo DCF simulation in R,
         computing empirical quantiles (5%, 25%, 50%, 75%, 95%) and Value-at-Risk (VaR).
         """
+        base_fcf_v = _coerce_finite_float("base_fcf", base_fcf)
+        shares_v = _coerce_finite_float("shares_outstanding", shares_outstanding, positive=True)
+        net_debt_v = _coerce_finite_float("net_debt", net_debt)
+        wacc_mean_v = _coerce_finite_float("wacc_mean", wacc_mean)
+        wacc_sd_v = _coerce_finite_float("wacc_sd", wacc_sd, non_negative=True)
+        growth_mean_v = _coerce_finite_float("growth_mean", growth_mean)
+        growth_sd_v = _coerce_finite_float("growth_sd", growth_sd, non_negative=True)
+        terminal_g_v = _coerce_finite_float("terminal_g", terminal_g)
+        n_sim_v = _coerce_positive_int("n_sim", n_sim)
+
         r_cmd = (
             f"source('r_studio/agent_bridge.R'); "
-            f"mc <- r_monte_carlo_dcf(base_fcf={base_fcf}, shares_outstanding={shares_outstanding}, "
-            f"net_debt={net_debt}, wacc_mean={wacc_mean}, wacc_sd={wacc_sd}, "
-            f"growth_mean={growth_mean}, growth_sd={growth_sd}, terminal_g={terminal_g}, n_sim={n_sim}); "
+            f"mc <- r_monte_carlo_dcf(base_fcf={base_fcf_v!r}, shares_outstanding={shares_v!r}, "
+            f"net_debt={net_debt_v!r}, wacc_mean={wacc_mean_v!r}, wacc_sd={wacc_sd_v!r}, "
+            f"growth_mean={growth_mean_v!r}, growth_sd={growth_sd_v!r}, terminal_g={terminal_g_v!r}, n_sim={n_sim_v!r}); "
             f"cat(jsonlite::toJSON(list(mean=mc$mean_fair_value, sd=mc$sd_fair_value, median=mc$median_fair_value, "
             f"q05=unname(mc$quantiles['5%']), q25=unname(mc$quantiles['25%']), q50=unname(mc$quantiles['50%']), "
             f"q75=unname(mc$quantiles['75%']), q95=unname(mc$quantiles['95%']), iterations=mc$iterations), auto_unbox=TRUE))"
@@ -132,17 +176,17 @@ class RStudioBridge:
             ledger_id = ledger.record(
                 tool="tools.r_bridge.run_monte_carlo_dcf",
                 inputs={
-                    "base_fcf": base_fcf,
-                    "shares_outstanding": shares_outstanding,
-                    "net_debt": net_debt,
-                    "wacc_mean": wacc_mean,
-                    "growth_mean": growth_mean,
-                    "iterations": n_sim
+                    "base_fcf": base_fcf_v,
+                    "shares_outstanding": shares_v,
+                    "net_debt": net_debt_v,
+                    "wacc_mean": wacc_mean_v,
+                    "growth_mean": growth_mean_v,
+                    "iterations": n_sim_v
                 },
                 output=parsed.get("median"),
                 raw_value=parsed.get("median"),
                 source=f"RStudio/R Statistical Engine ({self.rscript_path})",
-                notes=f"Monte Carlo DCF (n={n_sim}): 5% VaR=${parsed.get('q05', 0):.2f}, Median=${parsed.get('median', 0):.2f}, 95% Upside=${parsed.get('q95', 0):.2f}",
+                notes=f"Monte Carlo DCF (n={n_sim_v}): 5% VaR=${parsed.get('q05', 0):.2f}, Median=${parsed.get('median', 0):.2f}, 95% Upside=${parsed.get('q95', 0):.2f}",
                 source_tag="R_STUDIO_ECONOMETRICS"
             )
 

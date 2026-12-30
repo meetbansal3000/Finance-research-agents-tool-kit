@@ -21,6 +21,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -41,6 +42,9 @@ DEFAULT_KITE_LEDGER = ProvenanceLedger(run_id="kite_cli_client")
 KITE_LIVE_GUARD_URL = "live://kite.zerodha.com"
 
 _VALID_SEGMENTS = {"equity", "commodity"}
+_VALID_EXCHANGES = {"NSE", "BSE", "NFO", "BFO", "MCX", "CDS", "BCD", "NCO"}
+_VALID_PRODUCTS = {"CNC", "NRML", "MIS", "MTF", "BO", "CO"}
+_VALID_VALIDITIES = {"DAY", "IOC", "TTL"}
 _VALID_INTERVALS = {
     "minute",
     "3minute",
@@ -65,6 +69,13 @@ _VALIDITY_MAP = {
     "ioc": "IOC",
     "ttl": "TTL",
 }
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_TRADINGSYMBOL_RE = re.compile(r"^[A-Z0-9&._-]{1,40}$")
+_UNDERLYING_RE = re.compile(r"^[A-Z0-9&._-]{1,32}$")
+_TAG_RE = re.compile(r"^[A-Za-z0-9._-]{1,20}$")
+_EXPIRY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ORDER_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_STATUS_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 
 class KiteCLIError(RuntimeError):
@@ -129,6 +140,10 @@ class KiteCLIClient(BaseBrokerClient):
         if env_bin:
             candidates.append(env_bin)
 
+        env_path = os.environ.get("KITE_CLI_PATH", "").strip()
+        if env_path:
+            candidates.append(env_path)
+
         which_bin = shutil.which("kite")
         if which_bin:
             candidates.append(which_bin)
@@ -169,9 +184,67 @@ class KiteCLIClient(BaseBrokerClient):
         return self.find_binary() is not None
 
     @staticmethod
-    def _validate_args_safe(args: Sequence[str]) -> None:
-        """Reject forbidden interactive, credential-revealing, or TUI commands."""
-        tokens = [str(tok).strip().lower() for tok in args if str(tok).strip()]
+    def _validate_no_flag_or_ctrl(name: str, value: Any) -> str:
+        raw = str(value if value is not None else "").strip()
+        if not raw:
+            raise KiteCLIError("InvalidInput", f"{name} must not be empty.", exit_code=2)
+        if raw.startswith("-") or _CONTROL_CHARS_RE.search(raw):
+            raise KiteCLIError("InvalidInput", f"Invalid {name}: {value!r}", exit_code=2)
+        return raw
+
+    @staticmethod
+    def _validate_regex(name: str, value: Any, pattern: re.Pattern[str], *, upper: bool = False) -> str:
+        raw = str(value if value is not None else "").strip()
+        if upper:
+            raw = raw.upper()
+        if not raw or raw.startswith("-") or _CONTROL_CHARS_RE.search(raw) or not pattern.fullmatch(raw):
+            raise KiteCLIError("InvalidInput", f"Invalid {name}: {value!r}", exit_code=2)
+        return raw
+
+    @staticmethod
+    def _validate_exchange(exchange: Any) -> str:
+        clean = str(exchange if exchange is not None else "").strip().upper()
+        if clean not in _VALID_EXCHANGES:
+            raise KiteCLIError("InvalidInput", f"Unsupported exchange: {exchange!r}", exit_code=2)
+        return clean
+
+    @staticmethod
+    def _validate_positive_qty(quantity: Any) -> int:
+        if isinstance(quantity, bool):
+            raise KiteCLIError("InvalidInput", "Order quantity must be a positive integer.", exit_code=2)
+        try:
+            fval = float(quantity)
+        except (TypeError, ValueError) as exc:
+            raise KiteCLIError("InvalidInput", "Order quantity must be a positive integer.", exit_code=2) from exc
+        if not math.isfinite(fval) or fval <= 0 or not fval.is_integer():
+            raise KiteCLIError("InvalidInput", "Order quantity must be a positive integer.", exit_code=2)
+        return int(fval)
+
+    @staticmethod
+    def _validate_optional_positive_price(name: str, value: Any) -> Optional[float]:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise KiteCLIError("InvalidInput", f"{name} must be a finite positive number.", exit_code=2)
+        try:
+            fval = float(value)
+        except (TypeError, ValueError) as exc:
+            raise KiteCLIError("InvalidInput", f"{name} must be a finite positive number.", exit_code=2) from exc
+        if not math.isfinite(fval) or fval <= 0:
+            raise KiteCLIError("InvalidInput", f"{name} must be a finite positive number.", exit_code=2)
+        return fval
+
+    @staticmethod
+    def _validate_args_safe(args: Sequence[str], *, is_confirmed_write: bool = False) -> None:
+        """Reject forbidden interactive, credential-revealing, or unconfirmed live-write flags."""
+        raw_tokens = [str(tok) for tok in args if str(tok).strip()]
+        if any(_CONTROL_CHARS_RE.search(tok) for tok in raw_tokens):
+            raise KiteCLIError(
+                "InvalidInput",
+                "Control characters are forbidden in kite CLI arguments.",
+                exit_code=2,
+            )
+        tokens = [tok.strip().lower() for tok in raw_tokens]
         if not tokens:
             raise KiteCLIError(
                 "ForbiddenCommand",
@@ -198,17 +271,21 @@ class KiteCLIClient(BaseBrokerClient):
                 "`kite auth login` must be run directly by the user in their terminal.",
                 exit_code=2,
             )
-        if (
-            len(non_flag_tokens) >= 2
-            and non_flag_tokens[0] == "config"
-            and non_flag_tokens[1] == "show"
-            and "--reveal" in tokens
-        ):
-            raise KiteCLIError(
-                "ForbiddenCommand",
-                "Revealing credentials via `kite config show --reveal` is forbidden.",
-                exit_code=2,
-            )
+        for tok in tokens:
+            if tok == "--reveal" or tok.startswith("--reveal="):
+                raise KiteCLIError(
+                    "ForbiddenCommand",
+                    "Revealing credentials via `--reveal` is forbidden.",
+                    exit_code=2,
+                )
+            if not is_confirmed_write and (
+                tok == "--confirm" or tok.startswith("--confirm=") or tok == "--dry-run=false"
+            ):
+                raise KiteCLIError(
+                    "ForbiddenCommand",
+                    f"Flag `{tok}` is forbidden without confirmed live-write authorization.",
+                    exit_code=2,
+                )
 
     def _build_command(self, args: Sequence[str], *, use_json: bool = True) -> List[str]:
         binary = self.find_binary()
@@ -240,7 +317,7 @@ class KiteCLIClient(BaseBrokerClient):
         Parses exit codes (0 = success, 1 = runtime/API error, 2 = usage error)
         and structured JSON errors `{"ok": false, "error": {"type", "message", "outcome"}}`.
         """
-        self._validate_args_safe(args)
+        self._validate_args_safe(args, is_confirmed_write=is_confirmed_write)
         cmd = self._build_command(args, use_json=True)
         effective_timeout = float(timeout if timeout is not None else self.default_timeout)
 
@@ -517,23 +594,24 @@ class KiteCLIClient(BaseBrokerClient):
     ) -> List[Dict[str, Any]]:
         """Fetch today's order book, optionally filtered by status or tradingsymbol."""
         args = ["orders", "list"]
-        if status:
-            args.extend(["--status", str(status)])
-        if tradingsymbol:
-            args.extend(["--tradingsymbol", str(tradingsymbol)])
+        if status is not None and str(status).strip():
+            args.extend(["--status", self._validate_regex("status", status, _STATUS_RE)])
+        if tradingsymbol is not None and str(tradingsymbol).strip():
+            args.extend(["--tradingsymbol", self._validate_regex("tradingsymbol", tradingsymbol, _TRADINGSYMBOL_RE, upper=True)])
         res = self._run(args)
         return res if isinstance(res, list) else []
 
     def get_order_history(self, order_id: str) -> List[Dict[str, Any]]:
         """Fetch status history for a specific order ID."""
-        res = self._run(["orders", "get", str(order_id)])
+        clean_id = self._validate_regex("order_id", order_id, _ORDER_ID_RE)
+        res = self._run(["orders", "get", clean_id])
         return res if isinstance(res, list) else []
 
     def get_trades(self, order_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """Fetch today's executed trades (optionally scoped to one order ID)."""
         args = ["orders", "trades"]
-        if order_id:
-            args.extend(["--order-id", str(order_id)])
+        if order_id is not None and str(order_id).strip():
+            args.extend(["--order-id", self._validate_regex("order_id", order_id, _ORDER_ID_RE)])
         res = self._run(args)
         return res if isinstance(res, list) else []
 
@@ -545,8 +623,8 @@ class KiteCLIClient(BaseBrokerClient):
     def get_alerts(self, status: Optional[str] = None) -> List[Dict[str, Any]]:
         """Fetch server-side Kite price alerts."""
         args = ["alerts", "list"]
-        if status:
-            args.extend(["--status", str(status)])
+        if status is not None and str(status).strip():
+            args.extend(["--status", self._validate_regex("status", status, _STATUS_RE)])
         res = self._run(args)
         return res if isinstance(res, list) else []
 
@@ -576,11 +654,13 @@ class KiteCLIClient(BaseBrokerClient):
         limit: int = 20,
     ) -> Dict[str, Any]:
         """Search Kite's local instrument master cache (offline-capable once cached)."""
-        args = ["market", "search", str(query), "--limit", str(int(limit))]
-        if exchange:
-            args.extend(["--exchange", str(exchange).strip().upper()])
+        clean_query = self._validate_no_flag_or_ctrl("query", query)
+        safe_limit = self._validate_positive_qty(limit)
+        args = ["market", "search", clean_query, "--limit", str(safe_limit)]
+        if exchange is not None and str(exchange).strip():
+            args.extend(["--exchange", self._validate_exchange(exchange)])
         res = self._run(args)
-        return res if isinstance(res, dict) else {"query": query, "exchange": exchange, "matches": []}
+        return res if isinstance(res, dict) else {"query": clean_query, "exchange": exchange, "matches": []}
 
     def resolve_instrument(
         self,
@@ -589,21 +669,23 @@ class KiteCLIClient(BaseBrokerClient):
         limit: int = 20,
     ) -> Dict[str, Any]:
         """Resolve a symbol or `EXCHANGE:SYMBOL` to instrument_token and metadata."""
-        args = ["market", "resolve", str(symbol), "--limit", str(int(limit))]
-        if exchange:
-            args.extend(["--exchange", str(exchange).strip().upper()])
+        clean_symbol = self._validate_no_flag_or_ctrl("symbol", symbol)
+        safe_limit = self._validate_positive_qty(limit)
+        args = ["market", "resolve", clean_symbol, "--limit", str(safe_limit)]
+        if exchange is not None and str(exchange).strip():
+            args.extend(["--exchange", self._validate_exchange(exchange)])
         res = self._run(args, allow_exit_1_json=True)
-        return res if isinstance(res, dict) else {"symbol": symbol, "exchange": exchange, "matches": []}
+        return res if isinstance(res, dict) else {"symbol": clean_symbol, "exchange": exchange, "matches": []}
 
     @staticmethod
     def _normalize_instruments_arg(instruments: Union[str, Sequence[str]]) -> List[str]:
         if isinstance(instruments, str):
-            items = [instruments.strip()] if instruments.strip() else []
+            raw_items = [instruments.strip()] if instruments.strip() else []
         else:
-            items = [str(i).strip() for i in instruments if str(i).strip()]
-        if not items:
+            raw_items = [str(i).strip() for i in instruments if str(i).strip()]
+        if not raw_items:
             raise KiteCLIError("InvalidInput", "At least one EXCHANGE:TRADINGSYMBOL instrument is required.", exit_code=2)
-        return items
+        return [KiteCLIClient._validate_no_flag_or_ctrl("instrument", item) for item in raw_items]
 
     def get_ltp(self, instruments: Union[str, Sequence[str]]) -> Dict[str, Any]:
         """Fetch last traded prices for up to 1000 instruments."""
@@ -630,9 +712,12 @@ class KiteCLIClient(BaseBrokerClient):
         strikes: int = 10,
     ) -> Dict[str, Any]:
         """Fetch live NFO/BFO option chain around spot with window PCR."""
-        args = ["options", "chain", str(underlying).strip().upper(), "--strikes", str(int(strikes))]
-        if expiry:
-            args.extend(["--expiry", str(expiry).strip()])
+        clean_underlying = self._validate_regex("underlying", underlying, _UNDERLYING_RE, upper=True)
+        safe_strikes = self._validate_positive_qty(strikes)
+        args = ["options", "chain", clean_underlying, "--strikes", str(safe_strikes)]
+        if expiry is not None and str(expiry).strip():
+            clean_expiry = self._validate_regex("expiry", expiry, _EXPIRY_RE)
+            args.extend(["--expiry", clean_expiry])
         res = self._run(args, timeout=20.0)
         return res if isinstance(res, dict) else {}
 
@@ -731,8 +816,8 @@ class KiteCLIClient(BaseBrokerClient):
         if clean_variety not in _VALID_VARIETIES:
             raise KiteCLIError("InvalidInput", f"Unsupported variety: {variety!r}", exit_code=2)
 
-        clean_exchange = str(exchange).strip().upper()
-        clean_symbol = str(tradingsymbol).strip().upper()
+        clean_exchange = KiteCLIClient._validate_exchange(exchange)
+        clean_symbol = KiteCLIClient._validate_regex("tradingsymbol", tradingsymbol, _TRADINGSYMBOL_RE, upper=True)
         clean_side = str(transaction_type).strip().upper()
         if clean_side not in {"BUY", "SELL"}:
             raise KiteCLIError("InvalidInput", f"Unsupported transaction_type: {transaction_type!r}", exit_code=2)
@@ -742,12 +827,18 @@ class KiteCLIClient(BaseBrokerClient):
         if clean_otype not in {"MARKET", "LIMIT", "SL", "SL-M"}:
             raise KiteCLIError("InvalidInput", f"Unsupported order_type: {order_type!r}", exit_code=2)
 
-        clean_qty = int(abs(int(quantity)))
-        if clean_qty <= 0:
-            raise KiteCLIError("InvalidInput", "Order quantity must be a positive integer.", exit_code=2)
+        clean_qty = KiteCLIClient._validate_positive_qty(quantity)
 
         clean_product = str(product or "CNC").strip().upper()
+        if clean_product not in _VALID_PRODUCTS:
+            raise KiteCLIError("InvalidInput", f"Unsupported product: {product!r}", exit_code=2)
+
         clean_validity = _VALIDITY_MAP.get(str(validity or "DAY").strip().lower(), str(validity).strip().upper())
+        if clean_validity not in _VALID_VALIDITIES:
+            raise KiteCLIError("InvalidInput", f"Unsupported validity: {validity!r}", exit_code=2)
+
+        clean_price = KiteCLIClient._validate_optional_positive_price("price", price)
+        clean_trigger = KiteCLIClient._validate_optional_positive_price("trigger_price", trigger_price)
 
         args = [
             "orders",
@@ -769,19 +860,22 @@ class KiteCLIClient(BaseBrokerClient):
             "--validity",
             clean_validity,
         ]
-        if price is not None:
-            args.extend(["--price", str(float(price))])
-        if trigger_price is not None:
-            args.extend(["--trigger-price", str(float(trigger_price))])
+        if clean_price is not None:
+            args.extend(["--price", str(clean_price)])
+        if clean_trigger is not None:
+            args.extend(["--trigger-price", str(clean_trigger)])
 
         effective_mp = market_protection
         if clean_otype in {"MARKET", "SL-M"} and effective_mp is None:
             effective_mp = -1
         if effective_mp is not None:
+            if isinstance(effective_mp, bool):
+                raise KiteCLIError("InvalidInput", "market_protection must be an integer.", exit_code=2)
             args.extend(["--market-protection", str(int(effective_mp))])
 
-        if tag:
-            args.extend(["--tag", str(tag).strip()[:20]])
+        if tag is not None and str(tag) != "":
+            clean_tag = KiteCLIClient._validate_regex("tag", tag, _TAG_RE)
+            args.extend(["--tag", clean_tag])
 
         args.append("--confirm" if confirm else "--dry-run")
         return args
@@ -890,9 +984,9 @@ class KiteCLIClient(BaseBrokerClient):
         if not resolved_symbol:
             raise KiteCLIError("InvalidInput", "Order symbol must not be empty.", exit_code=2)
 
-        qty_int = int(abs(float(quantity)))
-        if qty_int <= 0:
-            raise KiteCLIError("InvalidInput", "Order quantity must be >= 1.", exit_code=2)
+        resolved_exchange = self._validate_exchange(resolved_exchange)
+        resolved_symbol = self._validate_regex("tradingsymbol", resolved_symbol, _TRADINGSYMBOL_RE, upper=True)
+        qty_int = self._validate_positive_qty(quantity)
 
         kite_side = str(side or "").strip().upper()
         kite_otype = _ORDER_TYPE_MAP.get(str(order_type).strip().lower(), str(order_type).strip().upper())
@@ -1010,9 +1104,10 @@ class KiteCLIClient(BaseBrokerClient):
         if clean_variety not in _VALID_VARIETIES:
             raise KiteCLIError("InvalidInput", f"Unsupported variety: {variety!r}", exit_code=2)
 
-        clean_order_id = str(order_id or "").strip()
-        if not clean_order_id:
-            raise KiteCLIError("InvalidInput", "order_id must not be empty.", exit_code=2)
+        clean_order_id = self._validate_regex("order_id", order_id, _ORDER_ID_RE)
+        clean_parent_id: Optional[str] = None
+        if parent_order_id is not None and str(parent_order_id).strip():
+            clean_parent_id = self._validate_regex("parent_order_id", parent_order_id, _ORDER_ID_RE)
 
         if confirm:
             validate_trading_mode_guard(
@@ -1029,8 +1124,8 @@ class KiteCLIClient(BaseBrokerClient):
             "--order-id",
             clean_order_id,
         ]
-        if parent_order_id:
-            args.extend(["--parent-order-id", str(parent_order_id).strip()])
+        if clean_parent_id:
+            args.extend(["--parent-order-id", clean_parent_id])
         args.append("--confirm" if confirm else "--dry-run")
 
         inputs = {

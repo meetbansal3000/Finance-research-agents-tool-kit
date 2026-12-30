@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import inspect
 import json
 import logging
+import math
+import os
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
@@ -38,6 +43,79 @@ from tools.kite_cli_client import KiteCLIClient, KiteCLIError
 logger = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_MAX_RESEARCH_BODY_BYTES = 16 * 1024
+_MAX_WS_MESSAGE_BYTES = 8 * 1024
+_MAX_WS_SYMBOLS = 50
+_ALLOWED_INDIA_EXCHANGES = frozenset({"NSE", "BSE", "NFO", "BFO", "MCX", "CDS", "BCD", "NCO"})
+_ALLOWED_INDIA_PRODUCTS = frozenset({"CNC", "NRML", "MIS", "MTF", "BO", "CO"})
+_ALLOWED_INDIA_VALIDITIES = frozenset({"DAY", "IOC", "TTL"})
+_ALLOWED_INDIA_VARIETIES = frozenset({"regular", "amo", "co", "iceberg", "auction"})
+_TRADINGSYMBOL_RE = re.compile(r"^[A-Z0-9][A-Z0-9&._-]{0,39}$")
+_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,19}$")
+_SECRET_QUERY_RE = re.compile(
+    r"(?i)\b(token|api[_-]?key|apikey|key|secret|password|access_token)=([^\s&;,\"']+)"
+)
+_BOT_TOKEN_RE = re.compile(r"/bot[A-Za-z0-9:_-]+/")
+
+
+def _sanitize_error_msg(text: Any, max_len: int = 240) -> str:
+    """Scrub secret query parameters and bot tokens from error strings and cap length."""
+    cleaned = str(text or "")
+    cleaned = _SECRET_QUERY_RE.sub(r"\1=[REDACTED]", cleaned)
+    cleaned = _BOT_TOKEN_RE.sub("/bot[REDACTED]/", cleaned)
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) > max_len:
+        cleaned = cleaned[: max_len - 3] + "..."
+    return cleaned
+
+
+def _is_allowed_ws_origin(origin: Optional[str]) -> bool:
+    """Allow missing Origin (CLI/tests), loopback HTTP(S) origins, or explicitly allowlisted origins."""
+    if not origin or not origin.strip():
+        return True
+    cleaned = origin.strip()
+    extra_raw = os.getenv("MERIDIAN_TERMINAL_ALLOWED_ORIGINS", "")
+    if extra_raw:
+        allowed_extra = {item.strip().rstrip("/").lower() for item in extra_raw.split(",") if item.strip()}
+        if cleaned.rstrip("/").lower() in allowed_extra:
+            return True
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in {"http", "https"}:
+        return False
+    hostname = (parsed.hostname or "").lower()
+    return hostname in _LOOPBACK_HOSTS
+
+
+def _extract_request_token(headers: Any, query_token: Optional[str] = None) -> str:
+    auth_header = str(headers.get("authorization") or "").strip()
+    if auth_header.lower().startswith("bearer "):
+        tok = auth_header[7:].strip()
+        if tok:
+            return tok
+    x_tok = str(headers.get("x-meridian-token") or "").strip()
+    if x_tok:
+        return x_tok
+    if query_token:
+        return str(query_token).strip()
+    return ""
+
+
+def _is_authorized_token(headers: Any, query_token: Optional[str] = None) -> bool:
+    """Enforce optional MERIDIAN_TERMINAL_API_TOKEN using constant-time comparison."""
+    expected = os.getenv("MERIDIAN_TERMINAL_API_TOKEN", "").strip()
+    if not expected:
+        return True
+    provided = _extract_request_token(headers, query_token=query_token)
+    if not provided:
+        return False
+    return hmac.compare_digest(provided, expected)
+
+
+def _require_api_token(request: Request) -> None:
+    if not _is_authorized_token(request.headers):
+        raise HTTPException(status_code=401, detail="Unauthorized: valid API token required.")
 
 
 def _to_jsonable(obj: Any) -> Any:
@@ -74,20 +152,20 @@ async def _call_sync_or_async(fn: Any, *args: Any, **kwargs: Any) -> Any:
 class IndiaOrderPreviewRequest(BaseModel):
     """Strictly dry-run Indian market order preview payload (never submits live)."""
 
-    exchange: str = Field(default="NSE")
-    tradingsymbol: Optional[str] = Field(default=None)
-    symbol: Optional[str] = Field(default=None)
-    transaction_type: Optional[str] = Field(default=None)
-    side: Optional[str] = Field(default=None)
-    order_type: str = Field(default="LIMIT")
+    exchange: str = Field(default="NSE", max_length=10)
+    tradingsymbol: Optional[str] = Field(default=None, max_length=40)
+    symbol: Optional[str] = Field(default=None, max_length=50)
+    transaction_type: Optional[str] = Field(default=None, max_length=10)
+    side: Optional[str] = Field(default=None, max_length=10)
+    order_type: str = Field(default="LIMIT", max_length=10)
     quantity: int = Field(default=1, ge=1)
-    product: str = Field(default="CNC")
+    product: str = Field(default="CNC", max_length=10)
     price: Optional[float] = Field(default=None)
     trigger_price: Optional[float] = Field(default=None)
-    validity: str = Field(default="DAY")
-    variety: str = Field(default="regular")
+    validity: str = Field(default="DAY", max_length=10)
+    variety: str = Field(default="regular", max_length=16)
     market_protection: Optional[int] = Field(default=None)
-    tag: Optional[str] = Field(default=None)
+    tag: Optional[str] = Field(default=None, max_length=20)
     confirm: bool = Field(default=False, description="Ignored: preview endpoint is strictly dry-run.")
 
 
@@ -319,7 +397,10 @@ def create_app(
                     "warnings": filings_res.get("warnings", []),
                     "source": filings_res.get("source", "edgartools"),
                 }
-        raise HTTPException(status_code=404, detail=f"Filing {accession_no} not found for {sym}")
+        raise HTTPException(
+            status_code=404,
+            detail=f"Filing {_sanitize_error_msg(accession_no, 80)} not found for {sym}",
+        )
 
     @fastapi_app.get("/api/filings/{symbol:path}")
     async def api_filings(
@@ -370,39 +451,39 @@ def create_app(
 
         alpaca_items: List[Dict[str, Any]] = []
         if isinstance(alpaca_res, Exception):
-            warnings.append(f"Alpaca news unavailable: {alpaca_res}")
+            warnings.append(f"Alpaca news unavailable: {_sanitize_error_msg(alpaca_res)}")
         elif isinstance(alpaca_res, tuple):
             items, w = alpaca_res
             alpaca_items = _to_jsonable(items)
-            warnings.extend(w or [])
+            warnings.extend(_sanitize_error_msg(msg) for msg in (w or []))
         elif isinstance(alpaca_res, dict):
             alpaca_items = _to_jsonable(alpaca_res.get("news", alpaca_res.get("items", [])))
-            warnings.extend(alpaca_res.get("warnings", []))
+            warnings.extend(_sanitize_error_msg(msg) for msg in alpaca_res.get("warnings", []))
         elif isinstance(alpaca_res, list):
             alpaca_items = _to_jsonable(alpaca_res)
 
         bundle: Dict[str, Any] = {}
         if isinstance(finnhub_res, Exception):
-            warnings.append(f"Finnhub unavailable: {finnhub_res}")
+            warnings.append(f"Finnhub unavailable: {_sanitize_error_msg(finnhub_res)}")
         elif isinstance(finnhub_res, dict):
             bundle = _to_jsonable(finnhub_res)
-            warnings.extend(bundle.get("warnings", []))
+            warnings.extend(_sanitize_error_msg(msg) for msg in bundle.get("warnings", []))
 
         rss_items: List[Dict[str, Any]] = []
         rss_sources_used: List[str] = []
         if isinstance(rss_res, Exception):
-            warnings.append(f"RSS news unavailable: {rss_res}")
+            warnings.append(f"RSS news unavailable: {_sanitize_error_msg(rss_res)}")
         elif isinstance(rss_res, dict):
             rss_items = _to_jsonable(rss_res.get("items", []))
             rss_sources_used = list(rss_res.get("sources_used", []))
-            warnings.extend(rss_res.get("warnings", []))
+            warnings.extend(_sanitize_error_msg(msg) for msg in rss_res.get("warnings", []))
 
         massive_items: List[Dict[str, Any]] = []
         if isinstance(massive_res, Exception):
-            warnings.append(f"Massive news unavailable: {massive_res}")
+            warnings.append(f"Massive news unavailable: {_sanitize_error_msg(massive_res)}")
         elif isinstance(massive_res, dict):
             massive_items = _to_jsonable(massive_res.get("items", []))
-            warnings.extend(massive_res.get("warnings", []))
+            warnings.extend(_sanitize_error_msg(msg) for msg in massive_res.get("warnings", []))
 
         finnhub_items = _to_jsonable(bundle.get("news", []))
         tagged_alpaca: List[Dict[str, Any]] = []
@@ -517,16 +598,34 @@ def create_app(
         request: Request,
         offline: Optional[bool] = Query(default=None),
     ) -> Dict[str, Any]:
+        _require_api_token(request)
         sym = normalize_symbol(symbol)
+        content_length_raw = request.headers.get("content-length")
+        if content_length_raw:
+            try:
+                if int(content_length_raw) > _MAX_RESEARCH_BODY_BYTES:
+                    raise HTTPException(status_code=413, detail="Request body too large (max 16 KB).")
+            except ValueError:
+                pass
         body_offline: Optional[bool] = None
-        raw_body = await request.body()
+        chunks: List[bytes] = []
+        total_bytes = 0
+        async for chunk in request.stream():
+            total_bytes += len(chunk)
+            if total_bytes > _MAX_RESEARCH_BODY_BYTES:
+                raise HTTPException(status_code=413, detail="Request body too large (max 16 KB).")
+            chunks.append(chunk)
+        raw_body = b"".join(chunks)
         if raw_body:
             try:
                 parsed = json.loads(raw_body.decode("utf-8"))
                 if isinstance(parsed, dict) and "offline" in parsed:
                     body_offline = bool(parsed["offline"])
             except Exception as exc:
-                raise HTTPException(status_code=400, detail=f"Invalid JSON body: {exc}") from exc
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid JSON body: {_sanitize_error_msg(exc)}",
+                ) from exc
 
         use_offline = (
             body_offline
@@ -680,7 +779,7 @@ def create_app(
                 limit=effective_limit,
             )
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_sanitize_error_msg(exc)) from exc
 
         result = dict(payload) if isinstance(payload, dict) else {"bars": []}
         result["days"] = days
@@ -704,7 +803,8 @@ def create_app(
         return _to_jsonable(chain)
 
     @fastapi_app.post("/api/india/order-preview")
-    async def api_india_order_preview(payload: IndiaOrderPreviewRequest) -> Dict[str, Any]:
+    async def api_india_order_preview(payload: IndiaOrderPreviewRequest, request: Request) -> Dict[str, Any]:
+        _require_api_token(request)
         raw_sym = (payload.tradingsymbol or payload.symbol or "").strip().upper()
         if not raw_sym:
             raise HTTPException(status_code=400, detail="tradingsymbol or symbol is required.")
@@ -717,20 +817,36 @@ def create_app(
             exchange = (payload.exchange or "NSE").strip().upper()
             tradingsymbol = raw_sym
 
-        if not tradingsymbol:
-            raise HTTPException(status_code=400, detail="tradingsymbol must not be empty.")
+        if exchange not in _ALLOWED_INDIA_EXCHANGES:
+            raise HTTPException(status_code=400, detail=f"Invalid exchange: {_sanitize_error_msg(exchange, 40)}")
+        if not tradingsymbol or not _TRADINGSYMBOL_RE.match(tradingsymbol):
+            raise HTTPException(status_code=400, detail="Invalid tradingsymbol format.")
 
         side = (payload.transaction_type or payload.side or "BUY").strip().upper()
         if side not in {"BUY", "SELL"}:
-            raise HTTPException(status_code=400, detail=f"Invalid transaction_type: {side}")
+            raise HTTPException(status_code=400, detail=f"Invalid transaction_type: {_sanitize_error_msg(side, 20)}")
 
         otype = payload.order_type.strip().upper()
         if otype not in {"MARKET", "LIMIT", "SL", "SL-M"}:
-            raise HTTPException(status_code=400, detail=f"Invalid order_type: {otype}")
+            raise HTTPException(status_code=400, detail=f"Invalid order_type: {_sanitize_error_msg(otype, 20)}")
 
         product = payload.product.strip().upper()
+        if product not in _ALLOWED_INDIA_PRODUCTS:
+            raise HTTPException(status_code=400, detail=f"Invalid product: {_sanitize_error_msg(product, 20)}")
         validity = payload.validity.strip().upper()
+        if validity not in _ALLOWED_INDIA_VALIDITIES:
+            raise HTTPException(status_code=400, detail=f"Invalid validity: {_sanitize_error_msg(validity, 20)}")
         variety = payload.variety.strip().lower()
+        if variety not in _ALLOWED_INDIA_VARIETIES:
+            raise HTTPException(status_code=400, detail=f"Invalid variety: {_sanitize_error_msg(variety, 20)}")
+        if payload.tag is not None and not _TAG_RE.match(payload.tag):
+            raise HTTPException(status_code=400, detail="Invalid tag format.")
+        if payload.price is not None and (not math.isfinite(payload.price) or payload.price <= 0):
+            raise HTTPException(status_code=400, detail="price must be a finite number greater than 0.")
+        if payload.trigger_price is not None and (
+            not math.isfinite(payload.trigger_price) or payload.trigger_price <= 0
+        ):
+            raise HTTPException(status_code=400, detail="trigger_price must be a finite number greater than 0.")
         kite_sym = to_kite_symbol(f"{exchange}:{tradingsymbol}")
 
         warnings: List[str] = []
@@ -787,11 +903,11 @@ def create_app(
                 try:
                     margins_res = await _call_sync_or_async(kite_cli.calculate_order_margins, [order_spec])
                 except Exception as exc:
-                    warnings.append(f"Margin calculation unavailable: {exc}")
+                    warnings.append(f"Margin calculation unavailable: {_sanitize_error_msg(exc)}")
                 try:
                     charges_res = await _call_sync_or_async(kite_cli.calculate_order_charges, [order_spec])
                 except Exception as exc:
-                    warnings.append(f"Charges calculation unavailable: {exc}")
+                    warnings.append(f"Charges calculation unavailable: {_sanitize_error_msg(exc)}")
 
                 fallback_charges = _estimate_indian_statutory_charges(
                     exchange=exchange,
@@ -837,9 +953,11 @@ def create_app(
                     }
                 )
             except KiteCLIError as exc:
-                warnings.append(f"Kite CLI dry-run fallback ({exc.error_type}): {exc.message}")
+                warnings.append(
+                    f"Kite CLI dry-run fallback ({exc.error_type}): {_sanitize_error_msg(exc.message)}"
+                )
             except Exception as exc:
-                warnings.append(f"Kite CLI dry-run fallback: {exc}")
+                warnings.append(f"Kite CLI dry-run fallback: {_sanitize_error_msg(exc)}")
 
         if not session_active:
             warnings.append("Kite session inactive — showing offline dry-run preview & estimated Indian statutory charges. Run `kite auth login` for live Kite margin/brokerage preview.")
@@ -879,13 +997,27 @@ def create_app(
         )
 
     @fastapi_app.websocket("/ws/market")
-    async def ws_market(websocket: WebSocket, sim: int = Query(default=0)) -> None:
+    async def ws_market(
+        websocket: WebSocket,
+        sim: int = Query(default=0),
+        token: Optional[str] = Query(default=None),
+    ) -> None:
+        origin = websocket.headers.get("origin")
+        if not _is_allowed_ws_origin(origin):
+            await websocket.close(code=1008)
+            return
+        if not _is_authorized_token(websocket.headers, query_token=token):
+            await websocket.close(code=1008)
+            return
         await websocket.accept()
         sim_flag = bool(sim) or bool(getattr(cfg, "sim_mode", False))
         client_id = await hub.register_client(websocket, sim=sim_flag)
         try:
             while True:
                 raw_msg = await websocket.receive_text()
+                if len(raw_msg.encode("utf-8")) > _MAX_WS_MESSAGE_BYTES:
+                    await websocket.send_json({"type": "error", "detail": "Message too large (max 8 KB)"})
+                    continue
                 try:
                     msg = json.loads(raw_msg)
                 except json.JSONDecodeError:
@@ -899,6 +1031,14 @@ def create_app(
                 symbols = msg.get("symbols") or []
                 if isinstance(symbols, str):
                     symbols = [symbols]
+                if not isinstance(symbols, list):
+                    await websocket.send_json({"type": "error", "detail": "symbols must be a list"})
+                    continue
+                if len(symbols) > _MAX_WS_SYMBOLS:
+                    await websocket.send_json(
+                        {"type": "error", "detail": f"Too many symbols (max {_MAX_WS_SYMBOLS})"}
+                    )
+                    continue
                 timeframe = str(msg.get("timeframe", "1m"))
 
                 if action == "subscribe":

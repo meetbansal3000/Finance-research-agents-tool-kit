@@ -17,12 +17,14 @@ import os
 import io
 import sys
 import json
+import re
 import math
 import uuid
 import hashlib
 import logging
 import datetime
 import threading
+import urllib.parse
 import urllib.request
 import urllib.error
 from typing import Dict, Any, List, Optional, Sequence, Tuple, Union
@@ -40,6 +42,8 @@ DEFAULT_LEDGER = ProvenanceLedger(run_id="broker_router")
 
 _TRUTHY_VALUES = {"1", "true", "yes", "on"}
 _DEFAULT_URLOPEN = urllib.request.urlopen
+_LIVE_HOST_TOKEN_RE = re.compile(r"(?:^|[.-])live(?:$|[.-])")
+_PAPER_ALPACA_HOSTS = frozenset({"paper-api.alpaca.markets", "paper.alpaca.markets"})
 
 
 class TradingKillSwitchError(RuntimeError):
@@ -97,11 +101,35 @@ def validate_trading_mode_guard(
     - TRADING_MODE=live
     - LIVE_TRADING_ENABLED=true
     """
-    normalized = (base_url or "").strip().lower()
-    is_live_url = (
-        ("api.alpaca.markets" in normalized and "paper-api.alpaca.markets" not in normalized)
-        or ("live" in normalized and "paper" not in normalized)
-    )
+    raw_url = (base_url or "").strip()
+    parsed = urllib.parse.urlparse(raw_url)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
+
+    if scheme == "http" and (host == "alpaca.markets" or host.endswith(".alpaca.markets")):
+        raise ValueError(
+            f"Plaintext HTTP trading URL '{base_url}' is refused. Use https://."
+        )
+
+    if scheme == "live":
+        is_live_url = True
+    elif scheme in ("http", "https"):
+        is_live_url = host == "api.alpaca.markets" or (
+            host not in _PAPER_ALPACA_HOSTS and bool(_LIVE_HOST_TOKEN_RE.search(host))
+        )
+    else:
+        # Fallback for bare host strings: inspect host portion only (never query/path/fragment).
+        bare_host = (
+            raw_url.split("://", 1)[-1]
+            .split("/", 1)[0]
+            .split("?", 1)[0]
+            .split("#", 1)[0]
+            .lower()
+            .rstrip(".")
+        )
+        is_live_url = bare_host == "api.alpaca.markets" or (
+            bare_host not in _PAPER_ALPACA_HOSTS and bool(_LIVE_HOST_TOKEN_RE.search(bare_host))
+        )
 
     live_opt_in = (
         bool(allow_live)
@@ -755,7 +783,8 @@ class AlpacaBrokerClient(BaseBrokerClient):
         if not self.is_configured:
             return True, f"Simulated order {order_id} cancelled."
 
-        url = f"{self.base_url}/v2/orders/{order_id}"
+        safe_order_id = urllib.parse.quote(str(order_id or "").strip(), safe="")
+        url = f"{self.base_url}/v2/orders/{safe_order_id}"
         try:
             self._request_text("DELETE", url, timeout=10)
             return True, f"Order {order_id} cancelled successfully."
@@ -776,7 +805,8 @@ class AlpacaBrokerClient(BaseBrokerClient):
         """Fetch Alpaca orders by status (open, closed, all)."""
         if not self.is_configured:
             return []
-        url = f"{self.base_url}/v2/orders?status={status}&limit={int(limit)}"
+        safe_status = urllib.parse.quote(str(status or "open").strip(), safe="")
+        url = f"{self.base_url}/v2/orders?status={safe_status}&limit={int(limit)}"
         try:
             return json.loads(self._request_text("GET", url, timeout=8))
         except Exception as exc:
@@ -788,7 +818,8 @@ class AlpacaBrokerClient(BaseBrokerClient):
         sym = (symbol or "").strip().upper()
         if not self.is_configured:
             return True, f"Simulated close for {sym}.", {"symbol": sym, "status": "closed"}
-        url = f"{self.base_url}/v2/positions/{sym}?cancel_orders=true"
+        safe_sym = urllib.parse.quote(sym, safe="")
+        url = f"{self.base_url}/v2/positions/{safe_sym}?cancel_orders=true"
         try:
             data = json.loads(self._request_text("DELETE", url, timeout=10))
             self.ledger.record(

@@ -13,6 +13,7 @@ Backed by:
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from typing import Any, Callable, Dict, List, Optional
@@ -25,8 +26,48 @@ from tools.auto_portfolio_manager import (
     load_fast_daemon_status,
     read_recent_auto_logs,
 )
-from tools.paper_trading import get_paper_trading_engine
+from tools.broker_client import is_kill_switch_active
+from tools.paper_trading import PaperTradingEngine, get_paper_trading_engine
 from tools.risk_budget import DEFAULT_BLOCKED_TRADES_LOG_PATH
+
+
+_NEGATIVE_VERDICT_TERMS = (
+    "HIGH LEVERAGE",
+    "SELL",
+    "AVOID",
+    "WEAK",
+    "RISK",
+    "DANGER",
+    "ALERT",
+    "DISTRESSED",
+    "BEARISH",
+    "UNDERPERFORM",
+    "VETO",
+)
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    """Convert value to a finite float, rejecting booleans and non-finite inputs."""
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    return num if math.isfinite(num) else default
+
+
+def _parse_positive_finite(value: Any) -> Optional[float]:
+    """Return a strictly positive finite float, or None if invalid."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num) or num <= 0.0:
+        return None
+    return num
 
 
 def _read_jsonl_tail(path: str, limit: int = 10) -> List[Dict[str, Any]]:
@@ -117,8 +158,16 @@ def collect_system_diagnostics(
         else DEFAULT_AI_CACHE_PATH
     )
 
+    is_custom_project_dir = bool(project_dir) and os.path.abspath(project_dir) != os.path.abspath(PROJECT_DIR)
     try:
-        portfolio = get_paper_trading_engine().load_portfolio()
+        if is_custom_project_dir:
+            pf_path = os.path.join(root, "journal", "paper_portfolio.json")
+            if os.path.isfile(pf_path):
+                portfolio = PaperTradingEngine(portfolio_file=pf_path).load_portfolio()
+            else:
+                portfolio = {"positions": [], "total_equity": 0.0}
+        else:
+            portfolio = get_paper_trading_engine().load_portfolio()
     except Exception as exc:
         portfolio = {"error": str(exc), "positions": [], "total_equity": 0.0}
 
@@ -134,7 +183,7 @@ def collect_system_diagnostics(
             (os.getenv("APCA_API_KEY_ID") or os.getenv("ALPACA_API_KEY"))
             and (os.getenv("APCA_API_SECRET_KEY") or os.getenv("ALPACA_SECRET_KEY"))
         ),
-        "vercel_gateway": bool(os.getenv("AI_GATEWAY_API_KEY")),
+        "vercel_gateway": bool(os.getenv("AI_GATEWAY_API_KEY") or os.getenv("VERCEL_AI_GATEWAY_API_KEY")),
         "sec_edgar": bool(os.getenv("SEC_EDGAR_USER_AGENT")),
     }
 
@@ -179,7 +228,7 @@ def collect_system_diagnostics(
 
     if not keys_status["nvidia_nim"] and not keys_status["vercel_gateway"]:
         issues.append("No NVIDIA NIM or Vercel AI Gateway API key detected; running in deterministic local mode.")
-        actions.append("Set NVIDIA_API_KEY or AI_GATEWAY_API_KEY in .env to enable live LLM synthesis.")
+        actions.append("Set NVIDIA_API_KEY, AI_GATEWAY_API_KEY, or VERCEL_AI_GATEWAY_API_KEY in .env to enable live LLM synthesis.")
 
     if not dossier.get("found"):
         actions.append(f"Run Autonomous Research Studio on {dossier.get('ticker', active_ticker)} to generate a verified 10-K dossier.")
@@ -190,19 +239,19 @@ def collect_system_diagnostics(
     return {
         "active_ticker": str(active_ticker or "NVDA").strip().upper(),
         "portfolio": {
-            "total_equity": float(portfolio.get("total_equity") or 0.0),
-            "cash_balance": float(portfolio.get("cash_balance") or 0.0),
-            "buying_power": float(portfolio.get("buying_power") or portfolio.get("cash_balance") or 0.0),
-            "reserved_cash": float(portfolio.get("reserved_cash") or 0.0),
-            "total_invested": float(portfolio.get("total_invested") or 0.0),
-            "total_open_value": float(portfolio.get("total_open_value") or 0.0),
-            "gross_exposure": float(portfolio.get("gross_exposure") or 0.0),
-            "net_exposure": float(portfolio.get("net_exposure") or 0.0),
-            "leverage_ratio": float(portfolio.get("leverage_ratio") or 0.0),
-            "max_leverage": float(portfolio.get("max_leverage") or 1.0),
-            "return_pct": float(portfolio.get("portfolio_return_pct") or 0.0),
+            "total_equity": _safe_float(portfolio.get("total_equity")),
+            "cash_balance": _safe_float(portfolio.get("cash_balance")),
+            "buying_power": _safe_float(portfolio.get("buying_power") if portfolio.get("buying_power") is not None else portfolio.get("cash_balance")),
+            "reserved_cash": _safe_float(portfolio.get("reserved_cash")),
+            "total_invested": _safe_float(portfolio.get("total_invested")),
+            "total_open_value": _safe_float(portfolio.get("total_open_value")),
+            "gross_exposure": _safe_float(portfolio.get("gross_exposure")),
+            "net_exposure": _safe_float(portfolio.get("net_exposure")),
+            "leverage_ratio": _safe_float(portfolio.get("leverage_ratio")),
+            "max_leverage": _safe_float(portfolio.get("max_leverage"), 1.0),
+            "return_pct": _safe_float(portfolio.get("portfolio_return_pct")),
             "position_count": len(portfolio.get("positions") or []),
-            "open_orders_count": int(portfolio.get("open_orders_count") or len(portfolio.get("open_orders") or [])),
+            "open_orders_count": int(_safe_float(portfolio.get("open_orders_count"), float(len(portfolio.get("open_orders") or [])))),
             "open_orders": [
                 {
                     "order_id": o.get("order_id"),
@@ -368,23 +417,30 @@ def run_pretrade_research_check(
         except Exception:
             score_data = {}
 
-    score_val = score_data.get("Score")
-    signal_txt = str(score_data.get("Signal") or "UNKNOWN").upper()
-    op_margin = score_data.get("Operating Margin", "N/A")
-    debt_eq = score_data.get("Debt/Equity", "N/A")
+    raw_score = score_data.get("Score") if score_data.get("Score") is not None else score_data.get("score")
+    score_val = raw_score if (isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool) and math.isfinite(float(raw_score))) else None
+    verdict_txt = str(score_data.get("Verdict") or score_data.get("verdict") or "").strip().upper()
+    signal_txt = str(score_data.get("Signal") or score_data.get("signal") or verdict_txt or "UNKNOWN").strip().upper()
+    op_margin = score_data.get("Operating Margin", score_data.get("op_margin", "N/A"))
+    debt_eq = score_data.get("Debt/Equity", score_data.get("debt_to_equity", "N/A"))
+    balance_sheet = score_data.get("Balance Sheet", score_data.get("balance_sheet", "N/A"))
 
     flags: List[str] = []
     if clean_side == "BUY" and comm_action in ("VETO", "TRIM", "EXIT", "REDUCE", "SELL"):
         flags.append(f"AI Committee flagged `{clean_sym}` as `{comm_action}`")
-    if clean_side == "BUY" and isinstance(score_val, (int, float)) and score_val < 40:
+    if clean_side == "BUY" and score_val is not None and score_val < 40:
         flags.append(f"Fundamental scorecard is weak (`Score={score_val}` / `{signal_txt}`)")
+    elif clean_side == "BUY":
+        combined_verdict = f"{verdict_txt} {signal_txt}".strip()
+        if any(term in combined_verdict for term in _NEGATIVE_VERDICT_TERMS):
+            flags.append(f"Fundamental scorecard flagged `{signal_txt}`")
     if clean_side == "BUY" and "FRAGIL" in str(dossier.get("snippet") or "").upper():
         flags.append("Skeptic dossier flagged HIGH FRAGILITY")
 
     passed = len(flags) == 0
     summary = (
         f"Research Check (`{clean_sym}` · {clean_side}): Score `{score_val if score_val is not None else 'N/A'}`, "
-        f"Signal `{signal_txt}`, Op Margin `{op_margin}`, D/E `{debt_eq}`, "
+        f"Signal `{signal_txt}`, Op Margin `{op_margin}`, D/E `{debt_eq}`, Balance Sheet `{balance_sheet}`, "
         f"Dossier `{'FOUND' if dossier.get('found') else 'NONE'}`"
     )
     if flags:
@@ -421,10 +477,42 @@ def execute_voice_trade_command(
 
     clean_sym = str(symbol or "").strip().upper()
     clean_side = "SELL" if str(side or "").strip().upper() in ("SELL", "SHORT") else "BUY"
-    qty = max(1.0, float(quantity or 10.0))
-    eff_limit = float(limit_price) if (limit_price is not None and float(limit_price) > 0) else None
-    eff_tp = float(take_profit_price) if (take_profit_price is not None and float(take_profit_price) > 0) else None
-    eff_sl = float(stop_loss_price) if (stop_loss_price is not None and float(stop_loss_price) > 0) else None
+
+    qty = _parse_positive_finite(quantity)
+    if qty is None:
+        return {
+            "ok": False,
+            "symbol": clean_sym,
+            "side": clean_side,
+            "quantity": quantity,
+            "price": 0.0,
+            "limit_price": None,
+            "take_profit_price": None,
+            "message": f"Order Blocked: Invalid quantity ({quantity!r}); must be a finite number > 0.",
+        }
+
+    eff_limit = _parse_positive_finite(limit_price) if limit_price is not None else None
+    eff_tp = _parse_positive_finite(take_profit_price) if take_profit_price is not None else None
+    eff_sl = _parse_positive_finite(stop_loss_price) if stop_loss_price is not None else None
+    if limit_price is not None and eff_limit is None:
+        return {"ok": False, "symbol": clean_sym, "side": clean_side, "quantity": qty, "price": 0.0, "message": f"Order Blocked: Invalid limit_price ({limit_price!r})."}
+    if take_profit_price is not None and eff_tp is None:
+        return {"ok": False, "symbol": clean_sym, "side": clean_side, "quantity": qty, "price": 0.0, "message": f"Order Blocked: Invalid take_profit_price ({take_profit_price!r})."}
+    if stop_loss_price is not None and eff_sl is None:
+        return {"ok": False, "symbol": clean_sym, "side": clean_side, "quantity": qty, "price": 0.0, "message": f"Order Blocked: Invalid stop_loss_price ({stop_loss_price!r})."}
+
+    ks_active, ks_reason = is_kill_switch_active()
+    if ks_active:
+        return {
+            "ok": False,
+            "symbol": clean_sym,
+            "side": clean_side,
+            "quantity": qty,
+            "price": 0.0,
+            "limit_price": eff_limit,
+            "take_profit_price": eff_tp,
+            "message": f"Order Blocked: Trading kill switch is active ({ks_reason}).",
+        }
 
     if not clean_sym:
         return {"ok": False, "message": "Order Blocked: No target ticker symbol provided."}
@@ -432,7 +520,7 @@ def execute_voice_trade_command(
     spot_px = 0.0
     if price_resolver is not None:
         try:
-            spot_px = float(price_resolver(clean_sym) or 0.0)
+            spot_px = _safe_float(price_resolver(clean_sym))
         except Exception:
             spot_px = 0.0
     else:
@@ -440,7 +528,7 @@ def execute_voice_trade_command(
             from tools.meridian_desk_ui import resolve_and_fetch_live_asset
 
             live_data = resolve_and_fetch_live_asset(clean_sym)
-            spot_px = float(live_data.get("price", 0.0) or 0.0)
+            spot_px = _safe_float(live_data.get("price"))
         except Exception:
             spot_px = 0.0
 

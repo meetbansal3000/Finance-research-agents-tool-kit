@@ -10,6 +10,7 @@ open-ended conversational diagnostics.
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence
@@ -22,6 +23,7 @@ from tools.auto_portfolio_chat import (
     format_portfolio_status_summary,
     run_pretrade_research_check,
 )
+from tools.broker_client import is_kill_switch_active
 
 
 DEFAULT_NAV_ALIASES: Dict[str, str] = {
@@ -194,7 +196,7 @@ COMPANY_ALIAS_MAP: Dict[str, str] = {
 }
 
 _WAKE_RE = re.compile(r"^\s*(?:hey\s+|ok\s+|okay\s+)?meridian\b[,:\s-]*", re.IGNORECASE)
-_QTY_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*(?:shares?|shs?|units?)\b", re.IGNORECASE)
+_QTY_RE = re.compile(r"(?:^|[\s,])(-?\d+(?:\.\d+)?)\s*(?:shares?|shs?|units?)\b", re.IGNORECASE)
 _INVEST_RE = re.compile(r"\b(?:invest\s+in|buy|long|take\s+(?:this|the|a)\s+trade|place\s+(?:this|the|a)\s+trade|execute\s+(?:this|the|a)\s+trade)\b", re.IGNORECASE)
 _SHORT_RE = re.compile(r"\b(?:short|sell\s+short)\b", re.IGNORECASE)
 _SKIP_RESEARCH_RE = re.compile(
@@ -240,19 +242,14 @@ def transcribe_voice_audio_bytes(audio_bytes: bytes, mime_type: str = "audio/wav
     if not audio_bytes:
         return {"ok": False, "text": "", "error": "Empty audio recording", "latency_ms": 0.0}
     import os
-    import sys
     api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
     if not api_key:
         try:
             from dotenv import dotenv_values
-            _venv_root = os.path.abspath(os.path.join(os.path.dirname(sys.executable), "..", "..", ".env"))
             _proj_root = os.path.abspath(os.path.join(os.path.dirname(os.path.dirname(__file__)), ".env"))
-            for _cand in (_proj_root, _venv_root):
-                if os.path.exists(_cand):
-                    _vals = dotenv_values(_cand)
-                    api_key = (_vals.get("GEMINI_API_KEY") or _vals.get("GOOGLE_API_KEY") or "").strip()
-                    if api_key:
-                        break
+            if os.path.exists(_proj_root):
+                _vals = dotenv_values(_proj_root)
+                api_key = (_vals.get("GEMINI_API_KEY") or _vals.get("GOOGLE_API_KEY") or "").strip()
         except Exception:
             pass
     if not api_key:
@@ -640,7 +637,37 @@ class VoiceDeskAgent:
         if not is_question and (_INVEST_RE.search(raw) or _SHORT_RE.search(raw)):
             side = "SELL" if _SHORT_RE.search(raw) else "BUY"
             qty_m = _QTY_RE.search(raw)
-            qty = float(qty_m.group(1)) if qty_m else 10.0
+            try:
+                qty = float(qty_m.group(1)) if qty_m else 10.0
+            except ValueError:
+                qty = 0.0
+            if not math.isfinite(qty) or qty <= 0.0:
+                result["intent"] = "EXECUTE_TRADE"
+                result["trade_result"] = {
+                    "ok": False,
+                    "symbol": target_sym,
+                    "side": side,
+                    "quantity": qty,
+                    "message": f"Order Blocked: Invalid quantity ({qty!r}); must be a finite number > 0.",
+                }
+                result["set_ticker"] = target_sym
+                result["reply"] = f"Meridian blocked {side} {target_sym}: Invalid quantity ({qty!r}); must be a finite number > 0."
+                return _finish(result)
+
+            ks_active, ks_reason = is_kill_switch_active()
+            if ks_active:
+                result["intent"] = "EXECUTE_TRADE"
+                result["trade_result"] = {
+                    "ok": False,
+                    "symbol": target_sym,
+                    "side": side,
+                    "quantity": qty,
+                    "message": f"Order Blocked: Trading kill switch is active ({ks_reason}).",
+                }
+                result["set_ticker"] = target_sym
+                result["reply"] = f"Meridian blocked {side} {target_sym}: Trading kill switch is active ({ks_reason})."
+                return _finish(result)
+
             skip_research = bool(_SKIP_RESEARCH_RE.search(raw))
             prices = self._parse_trade_prices(raw, side)
 

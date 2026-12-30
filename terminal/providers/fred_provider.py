@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -18,6 +19,14 @@ from terminal.providers.base import MacroSnapshot
 logger = logging.getLogger(__name__)
 
 FRED_SERIES_URL = "https://api.stlouisfed.org/fred/series/observations"
+_SECRET_QS_RE = re.compile(r"([?&](?:token|api_key|apikey|key)=)[^&\s\"'<>]+", re.IGNORECASE)
+
+
+def _sanitize_error(exc: Exception, secret: str = "") -> str:
+    msg = str(exc)
+    if secret:
+        msg = msg.replace(secret, "***")
+    return _SECRET_QS_RE.sub(r"\1***", msg)
 
 YIELD_CURVE_SERIES: List[Tuple[str, str, float]] = [
     ("DGS1MO", "1M", 1 / 12),
@@ -220,7 +229,7 @@ class FredProvider:
                         }
                     )
             except Exception as exc:
-                warnings.append(f"FRED {series_id} fetch error: {exc}")
+                warnings.append(f"FRED {series_id} fetch error: {_sanitize_error(exc, self.config.fred_api_key)}")
 
         try:
             ff = await self._fetch_fred_series("FEDFUNDS")
@@ -229,7 +238,7 @@ class FredProvider:
                 if ff[0] > latest_fred_date:
                     latest_fred_date = ff[0]
         except Exception as exc:
-            warnings.append(f"FRED FEDFUNDS fetch error: {exc}")
+            warnings.append(f"FRED FEDFUNDS fetch error: {_sanitize_error(exc, self.config.fred_api_key)}")
 
         if "DGS3MO" in rates_by_series:
             dgs3mo = rates_by_series["DGS3MO"]

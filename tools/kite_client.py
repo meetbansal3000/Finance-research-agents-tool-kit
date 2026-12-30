@@ -17,7 +17,9 @@ from __future__ import annotations
 import datetime
 import json
 import logging
+import math
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -29,6 +31,90 @@ import pandas as pd
 
 logger = logging.getLogger(__name__)
 IST_TZ = ZoneInfo("Asia/Kolkata")
+
+_VALID_EXCHANGES = frozenset({"NSE", "BSE", "NFO", "BFO", "MCX", "CDS", "BCD", "NCO"})
+_VALID_VARIETIES = frozenset({"regular", "amo", "co", "iceberg", "auction"})
+_VALID_VALIDITIES = frozenset({"DAY", "IOC", "TTL"})
+_VALID_PRODUCTS = frozenset({"CNC", "NRML", "MIS", "MTF", "BO", "CO"})
+_VALID_ORDER_TYPES = frozenset({"MARKET", "LIMIT", "SL", "SL-M"})
+_VALID_SEGMENTS = frozenset({"equity", "commodity"})
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_ORDER_TRADINGSYMBOL_RE = re.compile(r"^[A-Z0-9&._-]{1,40}$")
+_INSTRUMENT_SYMBOL_RE = re.compile(r"^[A-Z0-9 .&_/-]{1,40}$")
+_UNDERLYING_RE = re.compile(r"^[A-Z0-9&._-]{1,32}$")
+_EXPIRY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_LAUNCH_SYM_RE = re.compile(r"^[A-Z0-9 .:&_-]{1,40}$")
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    return num if math.isfinite(num) else default
+
+
+def _require_positive_float(name: str, value: Any) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite positive number, not bool.")
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite positive number.") from exc
+    if not math.isfinite(num) or num <= 0:
+        raise ValueError(f"{name} must be a finite positive number.")
+    return num
+
+
+def _require_positive_int(name: str, value: Any) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a positive integer, not bool.")
+    try:
+        fval = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a positive integer.") from exc
+    if not math.isfinite(fval) or fval <= 0 or not fval.is_integer():
+        raise ValueError(f"{name} must be a positive integer.")
+    return int(fval)
+
+
+def _clamp_int(name: str, value: Any, lo: int, hi: int, default: int) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be an integer, not bool.")
+    if value is None:
+        return default
+    try:
+        fval = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be an integer.") from exc
+    if not math.isfinite(fval):
+        raise ValueError(f"{name} must be a finite integer.")
+    return max(lo, min(hi, int(fval)))
+
+
+def _validate_exchange(exchange: str) -> str:
+    clean = str(exchange or "").strip().upper()
+    if clean not in _VALID_EXCHANGES:
+        raise ValueError(f"Unsupported exchange: {exchange!r}")
+    return clean
+
+
+def _validate_kite_instrument(ks: str, *, allow_space: bool = True) -> Tuple[str, str]:
+    clean = str(ks or "").strip().upper()
+    if not clean or _CONTROL_CHARS_RE.search(clean) or clean.startswith("-"):
+        raise ValueError(f"Invalid Kite instrument: {ks!r}")
+    if ":" in clean:
+        exch, ts = clean.split(":", 1)
+    else:
+        exch, ts = "NSE", clean
+    clean_exch = _validate_exchange(exch)
+    clean_ts = ts.strip().upper()
+    pattern = _INSTRUMENT_SYMBOL_RE if allow_space else _ORDER_TRADINGSYMBOL_RE
+    if not clean_ts or clean_ts.startswith("-") or not pattern.fullmatch(clean_ts):
+        raise ValueError(f"Invalid Kite tradingsymbol: {ts!r}")
+    return clean_exch, clean_ts
 
 _INDEX_YF_TO_KITE: Dict[str, str] = {
     "^NSEI": "NSE:NIFTY 50",
@@ -73,35 +159,11 @@ _INTERVAL_TO_KITE: Dict[str, str] = {
 
 
 def resolve_kite_binary(explicit_path: Optional[str] = None) -> Optional[str]:
-    """Locate the installed `kite` CLI executable without hardcoding user secrets."""
-    candidates: List[str] = []
-    if explicit_path:
-        candidates.append(explicit_path)
-    env_bin = os.getenv("KITE_CLI_PATH", "").strip()
-    if env_bin:
-        candidates.append(env_bin)
-    which_bin = shutil.which("kite")
-    if which_bin:
-        candidates.append(which_bin)
-    if os.name == "nt":
-        local_app = os.getenv("LOCALAPPDATA", "").strip()
-        if local_app:
-            candidates.append(os.path.join(local_app, "Programs", "kite", "kite.exe"))
-        user_profile = os.getenv("USERPROFILE", "").strip()
-        if user_profile:
-            candidates.append(os.path.join(user_profile, "AppData", "Local", "Programs", "kite", "kite.exe"))
-            candidates.append(os.path.join(user_profile, ".cargo", "bin", "kite.exe"))
-    else:
-        candidates.extend([
-            os.path.expanduser("~/.local/bin/kite"),
-            os.path.expanduser("~/.cargo/bin/kite"),
-            "/usr/local/bin/kite",
-        ])
+    """Locate the installed `kite` CLI executable via the canonical `KiteCLIClient` resolver."""
+    from tools.kite_cli_client import KiteCLIClient
 
-    for cand in candidates:
-        if cand and os.path.isfile(cand):
-            return os.path.abspath(cand)
-    return None
+    found = KiteCLIClient(binary_path=explicit_path).find_binary()
+    return os.path.abspath(found) if found else None
 
 
 def is_indian_symbol(symbol: str) -> bool:
@@ -190,25 +252,38 @@ class KiteClient:
                 },
             }
 
-        # Defense-in-depth: never invoke interactive auth or TUI from agent/app
+        # Delegate shared CLI safety gates to canonical KiteCLIClient (plus block all `auth` subcommands)
+        from tools.kite_cli_client import KiteCLIClient, KiteCLIError
+
         clean_args = [str(a) for a in args if str(a).strip()]
         if not clean_args:
             return {"ok": False, "error": {"type": "UsageError", "message": "Empty kite command."}}
-        if clean_args[0] == "auth" or clean_args[0] == "tui":
+        lower_tokens = [a.strip().lower() for a in clean_args]
+        non_flag_tokens = [t for t in lower_tokens if not t.startswith("-")]
+        if non_flag_tokens and non_flag_tokens[0] == "auth":
             return {
                 "ok": False,
                 "error": {
                     "type": "SafetyBlocked",
-                    "message": "Interactive `kite auth` / `kite tui` commands must be run by the user in their own terminal.",
+                    "message": "Interactive `kite auth` commands must be run by the user in their own terminal.",
                 },
             }
-        # Strip --confirm unless explicitly authorized via dual live-trading gates elsewhere
-        safe_args = [a for a in clean_args if a != "--confirm"]
-        cmd = [self.binary_path, "--json", *safe_args]  # type: ignore[list-item]
+        try:
+            KiteCLIClient._validate_args_safe(clean_args, is_confirmed_write=False)
+        except KiteCLIError as exc:
+            return {
+                "ok": False,
+                "error": {
+                    "type": "SafetyBlocked",
+                    "message": exc.message,
+                },
+            }
+        cmd = [self.binary_path, "--json", *clean_args]  # type: ignore[list-item]
 
         try:
             proc = subprocess.run(
                 cmd,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=float(timeout or self.timeout_seconds),
@@ -328,7 +403,7 @@ class KiteClient:
         for ks, orig_list in kite_to_orig.items():
             entry = payload.get(ks)
             if isinstance(entry, dict):
-                px = float(entry.get("last_price") or 0.0)
+                px = _safe_float(entry.get("last_price"), 0.0)
                 if px > 0:
                     for orig in orig_list:
                         out[orig] = px
@@ -361,20 +436,20 @@ class KiteClient:
             depth = entry.get("depth") or {}
             buy_depth = depth.get("buy") or []
             sell_depth = depth.get("sell") or []
-            best_bid = float(buy_depth[0].get("price") or 0.0) if buy_depth and isinstance(buy_depth[0], dict) else None
-            best_ask = float(sell_depth[0].get("price") or 0.0) if sell_depth and isinstance(sell_depth[0], dict) else None
+            best_bid = _safe_float(buy_depth[0].get("price"), 0.0) if buy_depth and isinstance(buy_depth[0], dict) else None
+            best_ask = _safe_float(sell_depth[0].get("price"), 0.0) if sell_depth and isinstance(sell_depth[0], dict) else None
             norm_q = {
                 "symbol": ks,
-                "last_price": float(entry.get("last_price") or 0.0),
-                "volume": float(entry.get("volume") or 0.0),
-                "open": float(ohlc.get("open") or 0.0),
-                "high": float(ohlc.get("high") or 0.0),
-                "low": float(ohlc.get("low") or 0.0),
-                "close": float(ohlc.get("close") or 0.0),
+                "last_price": _safe_float(entry.get("last_price"), 0.0),
+                "volume": _safe_float(entry.get("volume"), 0.0),
+                "open": _safe_float(ohlc.get("open"), 0.0),
+                "high": _safe_float(ohlc.get("high"), 0.0),
+                "low": _safe_float(ohlc.get("low"), 0.0),
+                "close": _safe_float(ohlc.get("close"), 0.0),
                 "bid": best_bid,
                 "ask": best_ask,
                 "timestamp": entry.get("timestamp") or entry.get("last_trade_time"),
-                "oi": float(entry.get("oi") or 0.0),
+                "oi": _safe_float(entry.get("oi"), 0.0),
                 "raw": entry,
             }
             for orig in orig_list:
@@ -386,9 +461,12 @@ class KiteClient:
         q = str(query or "").strip()
         if not q:
             return []
-        args = ["market", "search", q, "--limit", str(max(1, min(50, int(limit))))]
+        if q.startswith("-") or _CONTROL_CHARS_RE.search(q):
+            raise ValueError(f"Invalid instrument search query: {query!r}")
+        safe_limit = _clamp_int("limit", limit, 1, 50, 10)
+        args = ["market", "search", q, "--limit", str(safe_limit)]
         if exchange:
-            args.extend(["--exchange", exchange.strip().upper()])
+            args.extend(["--exchange", _validate_exchange(exchange)])
         resp = self._run_json(args)
         if not resp.get("ok"):
             return []
@@ -498,9 +576,21 @@ class KiteClient:
 
     def get_option_chain(self, underlying: str = "NIFTY", expiry: Optional[str] = None, strikes: int = 5) -> Dict[str, Any]:
         """Fetch live Indian F&O option chain snapshot (`NIFTY`, `BANKNIFTY`, etc.)."""
-        args = ["options", "chain", underlying.strip().upper(), "--strikes", str(max(1, min(25, int(strikes))))]
+        clean_underlying = str(underlying or "").strip().upper()
+        if (
+            not clean_underlying
+            or clean_underlying.startswith("-")
+            or _CONTROL_CHARS_RE.search(clean_underlying)
+            or not _UNDERLYING_RE.fullmatch(clean_underlying)
+        ):
+            raise ValueError(f"Invalid option chain underlying: {underlying!r}")
+        safe_strikes = _clamp_int("strikes", strikes, 1, 25, 5)
+        args = ["options", "chain", clean_underlying, "--strikes", str(safe_strikes)]
         if expiry:
-            args.extend(["--expiry", expiry.strip()])
+            clean_expiry = str(expiry).strip()
+            if not _EXPIRY_RE.fullmatch(clean_expiry):
+                raise ValueError(f"Invalid expiry date (expected YYYY-MM-DD): {expiry!r}")
+            args.extend(["--expiry", clean_expiry])
         resp = self._run_json(args, timeout=12.0)
         if not resp.get("ok"):
             return {"ok": False, "error": resp.get("error")}
@@ -529,7 +619,10 @@ class KiteClient:
         return True, (dict(data) if isinstance(data, dict) else {}), "OK"
 
     def get_margins(self, segment: str = "equity") -> Tuple[bool, Dict[str, Any], str]:
-        resp = self._run_json(["user", "margins", "--segment", segment.strip().lower()])
+        clean_seg = str(segment or "").strip().lower()
+        if clean_seg not in _VALID_SEGMENTS:
+            raise ValueError(f"Unsupported margin segment: {segment!r}")
+        resp = self._run_json(["user", "margins", "--segment", clean_seg])
         if not resp.get("ok"):
             return False, {}, str((resp.get("error") or {}).get("message") or "Unable to fetch Kite margins.")
         data = resp.get("data")
@@ -560,25 +653,33 @@ class KiteClient:
         Never passes `--confirm`; safe for paper-trading verification and audit logging.
         """
         kite_sym = to_kite_instrument(symbol)
-        if ":" in kite_sym:
-            exchange, tradingsymbol = kite_sym.split(":", 1)
-        else:
-            exchange, tradingsymbol = "NSE", kite_sym
+        exchange, tradingsymbol = _validate_kite_instrument(kite_sym, allow_space=False)
 
-        clean_side = "SELL" if str(side or "BUY").strip().upper() in ("SELL", "SHORT") else "BUY"
-        clean_type = str(order_type or "MARKET").strip().upper()
-        if clean_type not in ("MARKET", "LIMIT", "SL", "SL-M"):
-            clean_type = "MARKET"
-        clean_prod = str(product or "CNC").strip().upper()
-        if clean_prod not in ("CNC", "NRML", "MIS", "MTF"):
-            clean_prod = "CNC"
-        qty_i = max(1, int(round(float(quantity))))
+        clean_variety = str(variety or "").strip().lower()
+        if clean_variety not in _VALID_VARIETIES:
+            raise ValueError(f"Unsupported variety: {variety!r}")
+        clean_validity = str(validity or "").strip().upper()
+        if clean_validity not in _VALID_VALIDITIES:
+            raise ValueError(f"Unsupported validity: {validity!r}")
+        raw_side = str(side or "").strip().upper()
+        if raw_side not in ("BUY", "SELL", "SHORT"):
+            raise ValueError(f"Unsupported side: {side!r}")
+        clean_side = "SELL" if raw_side in ("SELL", "SHORT") else "BUY"
+        clean_type = str(order_type or "").strip().upper()
+        if clean_type not in _VALID_ORDER_TYPES:
+            raise ValueError(f"Unsupported order_type: {order_type!r}")
+        clean_prod = str(product or "").strip().upper()
+        if clean_prod not in _VALID_PRODUCTS:
+            raise ValueError(f"Unsupported product: {product!r}")
+        qty_i = _require_positive_int("quantity", quantity)
+        clean_price = _require_positive_float("price", price) if price is not None else None
+        clean_trigger = _require_positive_float("trigger_price", trigger_price) if trigger_price is not None else None
 
         args = [
             "orders",
             "place",
             "--variety",
-            variety.strip().lower(),
+            clean_variety,
             "--exchange",
             exchange,
             "--tradingsymbol",
@@ -592,15 +693,15 @@ class KiteClient:
             "--product",
             clean_prod,
             "--validity",
-            validity.strip().upper(),
+            clean_validity,
             "--dry-run",
         ]
         if clean_type in ("MARKET", "SL-M"):
             args.extend(["--market-protection", "-1"])
-        if price is not None and float(price) > 0 and clean_type in ("LIMIT", "SL"):
-            args.extend(["--price", f"{float(price):.2f}"])
-        if trigger_price is not None and float(trigger_price) > 0 and clean_type in ("SL", "SL-M"):
-            args.extend(["--trigger-price", f"{float(trigger_price):.2f}"])
+        if clean_price is not None and clean_type in ("LIMIT", "SL"):
+            args.extend(["--price", f"{clean_price:.2f}"])
+        if clean_trigger is not None and clean_type in ("SL", "SL-M"):
+            args.extend(["--trigger-price", f"{clean_trigger:.2f}"])
 
         resp = self._run_json(args)
         return {
@@ -629,8 +730,13 @@ class KiteClient:
         ks = to_kite_instrument(symbol)
         if not ks:
             return {"ok": False, "error": {"type": "InvalidSymbol", "message": "Empty symbol."}}
-        eff_limit = max(1, min(20, int(limit or 5)))
-        eff_timeout = max(2, min(15, int(timeout_seconds or 6)))
+        try:
+            exch, ts = _validate_kite_instrument(ks, allow_space=True)
+            ks = f"{exch}:{ts}"
+        except ValueError as exc:
+            return {"ok": False, "error": {"type": "InvalidSymbol", "message": str(exc)}}
+        eff_limit = _clamp_int("limit", limit, 1, 20, 5)
+        eff_timeout = _clamp_int("timeout_seconds", timeout_seconds, 2, 15, 6)
         resp = self._run_json(
             ["stream", "ticks", ks, "--limit", str(eff_limit), "--timeout-seconds", str(eff_timeout)],
             timeout=float(eff_timeout) + 3.0,
@@ -661,6 +767,10 @@ def launch_kite_terminal(
 
     bin_dir = os.path.dirname(os.path.abspath(kite_bin))
     kite_sym = to_kite_instrument(symbol) if symbol else "NSE:NIFTY 50"
+    if not _LAUNCH_SYM_RE.fullmatch(kite_sym):
+        return False, f"Invalid symbol for Kite terminal launch: {symbol!r}"
+    if _CONTROL_CHARS_RE.search(bin_dir) or _CONTROL_CHARS_RE.search(kite_bin):
+        return False, "Invalid control characters in Kite CLI binary path."
 
     if os.name == "nt":
         create_console = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
@@ -674,24 +784,27 @@ def launch_kite_terminal(
                 return True, f"Opened Zerodha Kite TUI window (PID {proc.pid})."
 
             ps_exe = shutil.which("powershell") or "powershell.exe"
-            escaped_dir = bin_dir.replace("'", "''")
-            escaped_bin = kite_bin.replace("'", "''")
+            # Pass dynamic paths and symbol through env vars to avoid PowerShell parsing/smart-quote injection
+            child_env = os.environ.copy()
+            child_env["KITE_DIR"] = bin_dir
+            child_env["KITE_BIN"] = kite_bin
+            child_env["KITE_SYM"] = kite_sym
             if clean_mode == "login":
                 ps_cmd = (
-                    f"$env:PATH = '{escaped_dir};' + $env:PATH; "
-                    f"Write-Host 'Zerodha Kite CLI Interactive Login (credentials stay local to kite.exe)' -ForegroundColor Cyan; "
-                    f"& '{escaped_bin}' auth login"
+                    "$env:PATH = $env:KITE_DIR + ';' + $env:PATH; "
+                    "Write-Host 'Zerodha Kite CLI Interactive Login (credentials stay local to kite.exe)' -ForegroundColor Cyan; "
+                    "& $env:KITE_BIN auth login"
                 )
             else:
-                escaped_sym = str(kite_sym).replace("'", "''")
                 ps_cmd = (
-                    f"$env:PATH = '{escaped_dir};' + $env:PATH; "
-                    f"Write-Host 'Zerodha Kite CLI Shell Ready' -ForegroundColor Cyan; "
-                    f"Write-Host 'Quick commands: kite doctor | kite tui | kite portfolio holdings | kite orders list | kite stream ticks {escaped_sym} --limit 20 --timeout-seconds 30' -ForegroundColor DarkGray; "
-                    f"& '{escaped_bin}' doctor"
+                    "$env:PATH = $env:KITE_DIR + ';' + $env:PATH; "
+                    "Write-Host 'Zerodha Kite CLI Shell Ready' -ForegroundColor Cyan; "
+                    "Write-Host ('Quick commands: kite doctor | kite tui | kite portfolio holdings | kite orders list | kite stream ticks ' + $env:KITE_SYM + ' --limit 20 --timeout-seconds 30') -ForegroundColor DarkGray; "
+                    "& $env:KITE_BIN doctor"
                 )
             proc = subprocess.Popen(
                 [ps_exe, "-NoExit", "-Command", ps_cmd],
+                env=child_env,
                 creationflags=create_console,
             )
             label = "Kite Auth Login terminal" if clean_mode == "login" else "Interactive Kite CLI PowerShell"
