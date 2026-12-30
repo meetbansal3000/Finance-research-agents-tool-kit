@@ -29,23 +29,22 @@ def render_stat_card(
     change_color = "#34D399" if is_positive else "#F87171"
     arrow = "+" if is_positive else ""
     note_html = (
-        f'<span style="font-size:0.75rem; color:#7E8694;">{safe_note}</span>'
+        f'\n<span style="font-size:0.75rem; color:#7E8694;">{safe_note}</span>'
         if safe_note
         else ""
     )
 
-    return f"""
-    <div class="stats-card">
-        <div style="font-size:0.78rem; font-weight:500; color:#8C94A4;">{safe_title}</div>
-        <div style="font-size:1.55rem; font-weight:600; color:#FFFFFF; font-family:var(--font-sans); font-variant-numeric:tabular-nums; letter-spacing:-0.02em; margin:4px 0;">
-            {safe_value}
-        </div>
-        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-top:4px;">
-            <span style="font-size:0.78rem; font-weight:500; color:{change_color};">{arrow}{safe_change}</span>
-            {note_html}
-        </div>
-    </div>
-    """
+    return (
+        '<div class="stats-card">\n'
+        f'<div style="font-size:0.78rem; font-weight:500; color:#8C94A4;">{safe_title}</div>\n'
+        '<div style="font-size:1.55rem; font-weight:600; color:#FFFFFF; font-family:var(--font-sans); font-variant-numeric:tabular-nums; letter-spacing:-0.02em; margin:4px 0;">'
+        f'{safe_value}</div>\n'
+        '<div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-top:4px;">\n'
+        f'<span style="font-size:0.78rem; font-weight:500; color:{change_color};">{arrow}{safe_change}</span>'
+        f'{note_html}\n'
+        '</div>\n'
+        '</div>'
+    )
 
 
 def render_mac_window_header(title: str, tag: str = "panel") -> str:
