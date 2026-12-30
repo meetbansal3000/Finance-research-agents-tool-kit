@@ -493,6 +493,7 @@ def render_interactive_3d_workflow(height: int = 620) -> str:
       color: #f8fafc;
       margin-top: 7px;
       margin-bottom: 3px;
+      overflow-wrap: anywhere;
     }
     .detail-div {
       font-size: 10.5px;
@@ -532,6 +533,7 @@ def render_interactive_3d_workflow(height: int = 620) -> str:
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       font-size: 10px;
       line-height: 1.38;
+      overflow-wrap: anywhere;
       word-break: break-word;
     }
     .detail-code {
@@ -551,7 +553,8 @@ def render_interactive_3d_workflow(height: int = 620) -> str:
       color: #e2e8f0;
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       font-size: 9.8px;
-      word-break: break-all;
+      overflow-wrap: anywhere;
+      word-break: break-word;
     }
 
     /* Simulation Status HUD */
@@ -601,6 +604,78 @@ def render_interactive_3d_workflow(height: int = 620) -> str:
     .phase-pill.done {
       background: rgba(16, 185, 129, 0.2);
       color: #34d399;
+    }
+
+    /* Responsive narrow-viewport HUD (prevents overlaps at ~640px-960px) */
+    @media (max-width: 960px) {
+      .hud-header {
+        top: 10px;
+        left: 12px;
+        right: 12px;
+      }
+      .hud-title {
+        font-size: 12px;
+        letter-spacing: 0.05em;
+      }
+      .hud-sub {
+        font-size: 9.5px;
+      }
+      .toolbar {
+        top: 52px;
+        left: 12px;
+        right: 12px;
+        justify-content: flex-start;
+        gap: 5px;
+      }
+      .btn {
+        padding: 5px 8px;
+        font-size: 10px;
+      }
+      .legend {
+        top: 88px;
+        left: 12px;
+        right: 12px;
+        padding: 4px 8px;
+        font-size: 9.5px;
+        gap: 8px;
+      }
+      .sim-status {
+        left: 12px;
+        right: 12px;
+        bottom: 10px;
+        max-width: none;
+        padding: 7px 10px;
+        font-size: 10px;
+      }
+      .phase-pills {
+        flex-wrap: wrap;
+      }
+      .detail-card {
+        left: 12px;
+        right: 12px;
+        bottom: 72px;
+        width: auto;
+        max-width: none;
+        max-height: calc(__HEIGHT__px - 210px);
+        padding: 10px 12px;
+      }
+      .detail-card.collapsed {
+        right: auto;
+        width: auto;
+        bottom: 72px;
+      }
+      .detail-grid {
+        grid-template-columns: 1fr;
+      }
+      .detail-box.full {
+        grid-column: span 1;
+      }
+    }
+
+    @media (max-width: 560px) {
+      .hud-sub { display: none; }
+      .toolbar { top: 38px; }
+      .legend { top: 74px; }
     }
   </style>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
@@ -689,10 +764,33 @@ def render_interactive_3d_workflow(height: int = 620) -> str:
     const viewH = window.innerHeight;
     const camera = new THREE.PerspectiveCamera(40, viewW / viewH, 0.1, 220);
 
-    const FRONT_CAM_POS = new THREE.Vector3(0, -1.35, 35.5);
     const FRONT_CAM_TARGET = new THREE.Vector3(0, -1.55, 0);
-    const ORBIT_CAM_POS = new THREE.Vector3(-19.5, 9.2, 30.5);
     const ORBIT_CAM_TARGET = new THREE.Vector3(0.4, -1.6, 0);
+
+    // Compute camera distance from container aspect ratio so all 5 columns stay in frame
+    function computeFrontCameraPos(width, height) {
+      const aspect = Math.max(0.4, width / Math.max(1, height));
+      const vFovRad = THREE.MathUtils.degToRad(camera.fov);
+      const halfTanV = Math.tan(vFovRad / 2);
+      const halfTanH = halfTanV * aspect;
+      // Full horizontal span covers Div 1 (-12) to Div 5 (+12.6) plus labels/verify arc
+      const requiredHalfW = 17.6;
+      const requiredHalfH = 12.2;
+      const distW = requiredHalfW / halfTanH;
+      const distH = requiredHalfH / halfTanV;
+      const dist = Math.max(34.5, distW, distH);
+      return new THREE.Vector3(0.2, -1.35, Math.min(82, dist));
+    }
+
+    function computeOrbitCameraPos(width, height) {
+      const aspect = Math.max(0.4, width / Math.max(1, height));
+      const scale = aspect < 1.25 ? Math.min(1.65, 1.25 / aspect) : 1.0;
+      return new THREE.Vector3(-19.5 * scale, 9.2 * scale, 30.5 * scale);
+    }
+
+    let FRONT_CAM_POS = computeFrontCameraPos(viewW, viewH);
+    let ORBIT_CAM_POS = computeOrbitCameraPos(viewW, viewH);
+    let activeViewMode = "front";
 
     camera.position.copy(FRONT_CAM_POS);
 
@@ -704,7 +802,7 @@ def render_interactive_3d_workflow(height: int = 620) -> str:
     const controls = new THREE.OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controls.dampingFactor = 0.06;
-    controls.maxDistance = 68;
+    controls.maxDistance = 95;
     controls.minDistance = 8;
     controls.target.copy(FRONT_CAM_TARGET);
     controls.update();
@@ -779,8 +877,8 @@ def render_interactive_3d_workflow(height: int = 620) -> str:
       const ctx = c.getContext("2d");
       ctx.clearRect(0, 0, c.width, c.height);
 
-      const fontSize = tier === "chief" ? 28 : tier === "lead" ? 25 : 22;
-      const fontWeight = tier === "specialist" ? "600" : "700";
+      const fontSize = tier === "chief" ? 29 : tier === "lead" ? 26 : 25;
+      const fontWeight = "700";
       ctx.font = fontWeight + " " + fontSize + "px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
@@ -843,7 +941,7 @@ def render_interactive_3d_workflow(height: int = 620) -> str:
       tex.minFilter = THREE.LinearFilter;
       const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
       const sprite = new THREE.Sprite(mat);
-      const sw = tier === "chief" ? 5.2 : tier === "lead" ? 4.3 : 3.85;
+      const sw = tier === "chief" ? 5.3 : tier === "lead" ? 4.45 : 4.25;
       sprite.scale.set(sw, sw * (112 / 512), 1);
       sprite.renderOrder = 6;
       return sprite;
@@ -1372,6 +1470,8 @@ def render_interactive_3d_workflow(height: int = 620) -> str:
     const btnOrbitView = document.getElementById("btnOrbitView");
 
     btnFrontView.addEventListener("click", () => {
+      activeViewMode = "front";
+      FRONT_CAM_POS = computeFrontCameraPos(window.innerWidth, window.innerHeight);
       btnFrontView.classList.add("active-view");
       btnOrbitView.classList.remove("active-view");
       moveCameraTo(FRONT_CAM_POS, FRONT_CAM_TARGET);
@@ -1379,6 +1479,8 @@ def render_interactive_3d_workflow(height: int = 620) -> str:
     });
 
     btnOrbitView.addEventListener("click", () => {
+      activeViewMode = "orbit";
+      ORBIT_CAM_POS = computeOrbitCameraPos(window.innerWidth, window.innerHeight);
       btnOrbitView.classList.add("active-view");
       btnFrontView.classList.remove("active-view");
       moveCameraTo(ORBIT_CAM_POS, ORBIT_CAM_TARGET);
@@ -1516,9 +1618,18 @@ def render_interactive_3d_workflow(height: int = 620) -> str:
 
     // --- RESIZE HANDLER ---
     window.addEventListener("resize", () => {
-      camera.aspect = window.innerWidth / window.innerHeight;
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      camera.aspect = w / Math.max(1, h);
       camera.updateProjectionMatrix();
-      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.setSize(w, h);
+      FRONT_CAM_POS = computeFrontCameraPos(w, h);
+      ORBIT_CAM_POS = computeOrbitCameraPos(w, h);
+      if (activeViewMode === "front") {
+        moveCameraTo(FRONT_CAM_POS, FRONT_CAM_TARGET);
+      } else {
+        moveCameraTo(ORBIT_CAM_POS, ORBIT_CAM_TARGET);
+      }
     });
 
     // --- RENDER LOOP ---

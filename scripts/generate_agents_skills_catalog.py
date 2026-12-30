@@ -5,11 +5,18 @@ documenting all agents, skills, tools, trigger mechanisms, and integration paths
 """
 
 import os
+import sys
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 
-OUTPUT_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "agents_and_skills_catalog.xlsx")
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from agents.market_intelligence.schemas import AGENT_REGISTRY
+
+OUTPUT_PATH = os.path.join(PROJECT_ROOT, "agents_and_skills_catalog.xlsx")
 
 def build_catalog():
     wb = openpyxl.Workbook()
@@ -38,24 +45,15 @@ def build_catalog():
     )
 
     # =========================================================================
-    # SHEET 1: Summary & System Overview
+    # SHEET 1: Summary & System Overview (metrics filled accurately after lists)
     # =========================================================================
     ws_summary = wb.create_sheet(title="Executive Summary")
     ws_summary.views.sheetView[0].showGridLines = True
 
     ws_summary["B2"] = "Finance Research Agents & Skills Master Catalog"
     ws_summary["B2"].font = title_font
-    ws_summary["B3"] = "Enterprise Multi-Agent Ecosystem, NVIDIA Acceleration, RStudio & Codex Integration"
+    ws_summary["B3"] = "23-Agent Market Intelligence Hierarchy, TradingAgents Runtime Upgrades, Meridian Desks & Integrations"
     ws_summary["B3"].font = sub_title_font
-
-    metrics = [
-        ("Autonomous Research Agents", 18, "Fundamental, derivatives, macro, risk, audit, and reporting agents"),
-        ("NVIDIA GPU & Acceleration Skills", 4, "cuOpt QP, cuOpt Routing, TileGym autotuning, NIM reasoning"),
-        ("Global Platform & System Skills", 55, "Data engineering, Google Cloud, web scraping, architecture"),
-        ("Built-in Platform Skills", 8, "Workflows, plugins, automations, generative UI"),
-        ("Connected Tool Bridges", 3, "RStudio Econometrics, OpenAI Codex CLI, GitHub Toolkit Sync"),
-        ("Test Suite Verification Rate", "100% Passing", "Zero hallucinations, deterministic math, audited provenance")
-    ]
 
     ws_summary["B5"] = "Ecosystem Metric"
     ws_summary["C5"] = "Count / Status"
@@ -64,19 +62,6 @@ def build_catalog():
         ws_summary[col].font = header_font
         ws_summary[col].fill = navy_fill
         ws_summary[col].alignment = Alignment(horizontal="center", vertical="center")
-
-    for idx, (m, val, desc) in enumerate(metrics, start=6):
-        ws_summary[f"B{idx}"] = m
-        ws_summary[f"B{idx}"].font = bold_font
-        ws_summary[f"C{idx}"] = val
-        ws_summary[f"C{idx}"].font = bold_font
-        ws_summary[f"C{idx}"].alignment = Alignment(horizontal="center")
-        ws_summary[f"D{idx}"] = desc
-        ws_summary[f"D{idx}"].font = regular_font
-        for c in ["B", "C", "D"]:
-            ws_summary[f"{c}{idx}"].border = thin_border
-            if idx % 2 == 0:
-                ws_summary[f"{c}{idx}"].fill = gray_fill
 
     # =========================================================================
     # SHEET 2: Research Agents Catalog
@@ -223,6 +208,34 @@ def build_catalog():
             "Triggered automatically at the conclusion of multi-asset reviews or standalone portfolio risk audits",
             "agents.cross_asset_risk_officer.CrossAssetRiskOfficer()", "Cross-asset allocations, volatility vector, correlation matrix, desk reports",
             "Authoritative Risk Verdict (APPROVED / REJECTED) & Master Red Flags Register", "Tamper-evident audit signature in ProvenanceLedger"
+        ],
+        [
+            "Bounded Agent Runtime", "AgentCaps / TurnBudget / run_bounded_agent (agents/runtime.py)", "Runtime Guardrails",
+            "Enforces step, run-token, shared turn-token, and wall-clock caps with graceful wrap-up reserve, context elision, and DATA_NOT_INSTRUCTIONS prompt isolation",
+            "Wraps ChiefMarketIntelligenceOfficer and multi-agent committee runs automatically",
+            "agents.runtime.TurnBudget / run_bounded_agent()", "Agent callable, cap parameters, TurnScope",
+            "Bounded run result + AgentEvent telemetry envelopes", "Preserves [LEDGER_XXXX] IDs across context elision"
+        ],
+        [
+            "Turn Scope & Request Coalescer", "TurnScope (tools/turn_scope.py)", "Concurrency & Quotas",
+            "Thread-safe ContextVar single-flight request deduplication (once_per_turn) with shared data-call Semaphore and transient-failure eviction",
+            "Active across DataLayer, MarketIntelligenceSourceHub, MeridianMultiAssetOrchestrator, and run_research.py",
+            "tools.turn_scope.TurnScope / once_per_turn()", "Cache key, loader callable, max_concurrent_data_calls",
+            "Coalesced upstream data result (at most 1 fetch per key per turn)", "Eliminates duplicate API calls and 429 bursts"
+        ],
+        [
+            "Decision Settlement & PIT Lessons", "DecisionSettler (tools/decision_settlement.py)", "Closed-Loop Learning",
+            "Settles open DecisionJournal & research signals at T+5 / T+20 trading sessions vs. SPY (single-source closes) and stores PIT-safe anti-hindsight lessons",
+            "Triggered post-close or on demand; lessons loaded read-only by ChiefMarketIntelligenceOfficer",
+            "tools.decision_settlement.load_pit_lessons()", "journal/journal.csv, SPY & ticker daily closes, as_of_date",
+            "Settled alpha metrics & PIT-filtered lessons (resolved_date <= as_of_date)", "Prevents lookahead leakage in backtests & briefs"
+        ],
+        [
+            "Polymarket Advisory Provider", "PolymarketProvider (terminal/providers/polymarket_provider.py)", "Alternative Event Data",
+            "Zero-key read-only client for Polymarket public Gamma API providing implied probabilities for macro, rate, tariff, and geopolitical catalysts",
+            "Called as advisory input by FixedIncomeMacroAgent and GeopoliticalRiskAnalyst",
+            "terminal.providers.polymarket_provider.PolymarketProvider()", "Event query string, min_liquidity, TurnScope",
+            "Advisory event odds, volume, liquidity & as_of_utc", "Signed in ProvenanceLedger with source_tag='POLYMARKET_PUBLIC'; never overrides risk gates"
         ]
     ]
 
@@ -609,8 +622,74 @@ def build_catalog():
             if col_idx in (1, 3):
                 cell.font = bold_font
 
+    # =========================================================================
+    # SHEET 2B: Market Intelligence Hierarchy (23 Agents from AGENT_REGISTRY)
+    # =========================================================================
+    ws_mi = wb.create_sheet(title="Market Intelligence (23)")
+    ws_mi.views.sheetView[0].showGridLines = True
+
+    mi_headers = [
+        "Agent ID", "Agent Name", "Tier", "Division", "Parent ID",
+        "Class / Module", "Owned Data Slice (Disjoint)", "Excluded Scope",
+        "Reused Modules / Filings", "Responsibility"
+    ]
+    ws_mi.row_dimensions[1].height = 28
+    mi_fill = PatternFill(start_color="0F2C59", end_color="0F2C59", fill_type="solid")
+    for col_idx, h in enumerate(mi_headers, start=1):
+        cell = ws_mi.cell(row=1, column=col_idx, value=h)
+        cell.font = header_font
+        cell.fill = mi_fill
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+    for row_idx, spec in enumerate(AGENT_REGISTRY, start=2):
+        ws_mi.row_dimensions[row_idx].height = 28
+        row_vals = [
+            spec.agent_id,
+            spec.name,
+            spec.tier,
+            spec.division,
+            spec.parent_id or "(root)",
+            f"{spec.class_name} ({spec.module_path})",
+            ", ".join(spec.owned_inputs),
+            ", ".join(spec.excluded_scope),
+            ", ".join(spec.reused_modules),
+            spec.responsibility,
+        ]
+        for col_idx, val in enumerate(row_vals, start=1):
+            cell = ws_mi.cell(row=row_idx, column=col_idx, value=val)
+            cell.font = bold_font if col_idx in (2, 3) else regular_font
+            cell.alignment = Alignment(vertical="center", wrap_text=True)
+            cell.border = thin_border
+            if row_idx % 2 == 1:
+                cell.fill = gray_fill
+
+    # Populate Executive Summary metrics dynamically from real catalog data
+    mi_chief_count = sum(1 for a in AGENT_REGISTRY if a.tier == "chief")
+    mi_lead_count = sum(1 for a in AGENT_REGISTRY if a.tier == "lead")
+    mi_spec_count = sum(1 for a in AGENT_REGISTRY if a.tier == "specialist")
+    metrics = [
+        ("Market Intelligence Hierarchy Agents", len(AGENT_REGISTRY), f"{mi_chief_count} Chief, {mi_lead_count} Division Leads, {mi_spec_count} Specialists (disjoint scopes)"),
+        ("Autonomous Agents & Runtime Entries", len(agents_data), "Core, Meridian desks, audit/reporting, and 4 TradingAgents runtime modules"),
+        ("Cataloged Skills", len(skills_data), "NVIDIA cuOpt, data engineering, architecture, routing, and security skills"),
+        ("NVIDIA Suite Components", len(nv_data), "cuOpt QP/CVRP optimizers, NIM reasoning/fast models, multi-key pool"),
+        ("Connected Tool Bridges", 3, "RStudio Econometrics, OpenAI Codex CLI, GitHub Toolkit Sync"),
+        ("Verification Status", "CI Enforced", "Ruff lint, hardcoded-financials AST gate, offline pytest matrix (Ubuntu & Windows)"),
+    ]
+    for idx, (m, val, desc) in enumerate(metrics, start=6):
+        ws_summary[f"B{idx}"] = m
+        ws_summary[f"B{idx}"].font = bold_font
+        ws_summary[f"C{idx}"] = val
+        ws_summary[f"C{idx}"].font = bold_font
+        ws_summary[f"C{idx}"].alignment = Alignment(horizontal="center")
+        ws_summary[f"D{idx}"] = desc
+        ws_summary[f"D{idx}"].font = regular_font
+        for c in ["B", "C", "D"]:
+            ws_summary[f"{c}{idx}"].border = thin_border
+            if idx % 2 == 0:
+                ws_summary[f"{c}{idx}"].fill = gray_fill
+
     # Auto-adjust column widths across all sheets
-    for ws in [ws_summary, ws_agents, ws_skills, ws_nvidia, ws_arch, ws_tickers]:
+    for ws in [ws_summary, ws_agents, ws_mi, ws_skills, ws_nvidia, ws_arch, ws_tickers]:
         for col in ws.columns:
             max_len = 0
             col_letter = get_column_letter(col[0].column)

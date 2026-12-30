@@ -93,7 +93,17 @@ D:\AI-Workspace\finance agents for research\
 │   ├── verifier.py            # Automated verification & re-fetch engine
 │   ├── skeptic.md             # Skeptic agent specification & thesis destruction rules
 │   ├── skeptic.py             # Skeptic agent stress-testing engine
-│   └── cross_asset_risk_officer.py # Cross-asset VaR & committee risk officer
+│   ├── cross_asset_risk_officer.py # Cross-asset VaR & committee risk officer
+│   ├── runtime.py             # Bounded agent caps, graceful wrap-up & DATA_NOT_INSTRUCTIONS
+│   └── market_intelligence\   # 23-agent hierarchy (1 Chief -> 5 Leads -> 17 Specialists)
+│       ├── schemas.py         # Pydantic v2 contracts & AGENT_REGISTRY (disjoint scopes)
+│       ├── sources.py         # Fetch-once memoized SourceHub + SEC links + Polymarket
+│       ├── chief.py           # ChiefMarketIntelligenceOfficer & verification loop
+│       ├── news_division.py   # Div 1: Market News Research (1 Lead + 5 Specialists)
+│       ├── equity_division.py # Div 2: Equity Research (1 Lead + 3 Specialists)
+│       ├── industry_geopolitics_division.py # Div 3: Industry & Geo (1 Lead + 2 Specialists)
+│       ├── market_activity_division.py      # Div 4: Activity & Ownership (1 Lead + 4 Specialists)
+│       └── review_division.py # Div 5: Hard-Firewall Review (1 Lead + 3 Specialists)
 ├── connectors\
 │   └── mcp_server.py          # JSON-RPC 2.0 / MCP Server exposing 12 research & quant tools
 ├── library\                   # Document store directory
@@ -125,6 +135,9 @@ D:\AI-Workspace\finance agents for research\
 │   ├── market_data_feed.py    # US equity/ETF bars & 3-min RTH data-freshness gate
 │   ├── day_trader_skill.py    # Zero-modification bridge to day-trader-skill
 │   ├── risk_sentry.py         # Continuous autonomous Portfolio Risk Sentry
+│   ├── turn_scope.py          # Turn-scoped single-flight dedup & data-call Semaphore
+│   ├── decision_settlement.py # T+5/T+20 SPY settlement & PIT-safe lesson memory
+│   ├── interactive_workflow_3d.py # Three.js 3D AI Agent Bot org chart (23 bots)
 │   └── calc\                  # Tested deterministic financial calculation toolkit
 │       ├── __init__.py
 │       ├── metrics.py         # YoY, CAGR, Margins, ROIC, ROE, FCF, Net Debt/EBITDA, EV
@@ -232,6 +245,53 @@ $$\text{Analyst Agent} \longrightarrow \text{Verifier Agent (Audit \& Live Re-Fe
    - **Top Section**: Verification results (Status, Confirmed figures, Wrong figures, Unverified flags, what could not be checked, headline reconciliations).
    - **Middle Section**: Analyst research report (Business overview, audited financial statements table with ledger citations, quality and valuation metrics).
    - **End Section**: Skeptic adversarial review (Thesis verdict, assumptions stress tests, sensitivity grid, bear case).
+
+---
+
+## 🧠 23-Agent Market Intelligence Hierarchy (`agents/market_intelligence/`)
+
+Alongside all **14 preserved core & Meridian agent modules** in `agents/`, the repository now includes a unified **23-agent Market Intelligence hierarchy** (`1 Chief -> 5 Division Leads -> 17 Specialists`) coordinated by `ChiefMarketIntelligenceOfficer`, plus a live **Interactive 3D Pipeline Map** tab (`tools/interactive_workflow_3d.py`, `views/quant_portfolio_views.py`) rendering all 23 agents as color-coded Three.js 3D AI Agent Bots.
+
+### Organization & Disjoint Scopes
+Every specialist owns a pairwise-disjoint `owned_inputs` data slice (enforced by `verify_disjoint_scopes()` in `agents/market_intelligence/schemas.py`) so no two agents read or analyze the same data twice:
+
+- **Tier 1 — Executive Orchestrator (1):**
+  - **Chief Market Intelligence Officer** (`ChiefMarketIntelligenceOfficer`, `chief.py`) — dispatches Divisions 1–4 in parallel, freezes dossiers, gates verdicts through Division 5, runs a **bounded verification loop** (`max_verification_rounds=1`) re-running only flagged divisions, and verifies HMAC-SHA256 ledger integrity.
+- **Division 1 — Market News Research Lead** (`news_division.py`, 1 Lead + 5 Specialists):
+  - Research Analyst (`news_event_timeline`), Sentiment Analyst (`dual_lens_sentiment`), Stock Movement Analyst (`price_return_benchmark`), News Credibility Analyst (`news_source_credibility`), Market Impact Analyst (`catalyst_materiality`).
+- **Division 2 — Equity Research Lead** (`equity_division.py`, 1 Lead + 3 Specialists):
+  - Fundamental Research Analyst (`financial_statements_valuation`), Financial Forensics Analyst (`accounting_forensics_footnotes`), Pre-Earnings Intelligence Analyst (`earnings_calendar_implied_move`).
+- **Division 3 — Head of Industry & Geopolitical Research** (`industry_geopolitics_division.py`, 1 Lead + 2 Specialists):
+  - Industry Research Analyst (`peer_multiples_supply_chain`), Geopolitical Risk Analyst (`macro_tariffs_geopolitics`, including advisory Polymarket event odds).
+- **Division 4 — Head of Market Activity & Ownership Research** (`market_activity_division.py`, 1 Lead + 4 Specialists):
+  - Market Volume Intelligence Analyst (`volume_liquidity_flow`), Insider Activity Analyst (`insider_form4_trades`), Fund Holdings Research Analyst (`institutional_fund_holdings`), Short-Seller Research Analyst (`short_interest_activist_reports`).
+- **Division 5 — Independent Research Review Lead** (`review_division.py`, 1 Lead + 3 Specialists — **Read-Only Hard Firewall**):
+  - Bull Case Analyst (`bull_thesis_synthesis`), Bear Case Analyst (`bear_thesis_stress_test` via `SkepticAgent`), Research Validation Analyst (`provenance_validation_audit` via `ReportVerifier` + `ProvenanceLedger`). Division 5 accepts **only** `ledger: ProvenanceLedger` and never accesses `MarketIntelligenceSourceHub`.
+
+### Fetch-Once Source Hub & Official SEC Links
+- `MarketIntelligenceSourceHub` (`agents/market_intelligence/sources.py`) memoizes upstream feeds per run with `get_fetch_stats()` deduplication telemetry, transient-failure eviction on retries, and zero-network CIK-anchored SEC EDGAR filing links (`get_sec_filing_links()` for `10-K`, `10-Q`, `Form 4`, `13F`, `companyfacts`, and `submissions`).
+
+### 5 TradingAgents Runtime Upgrades (Adopted Across New & Existing Agents)
+1. **`TurnScope` & Bounded Agent Runtime (`tools/turn_scope.py`, `agents/runtime.py`)**: Single-flight in-flight request coalescing (`once_per_turn`), shared data-call `Semaphore`, per-division & turn wall-clock timeouts with graceful wrap-up, and `DATA_NOT_INSTRUCTIONS` prompt-injection isolation.
+2. **Zero-Copy Ledger Reference Bus (`tools/ledger.py`, `connectors/mcp_server.py`)**: Stores optional structured `payload` + `input_refs` lineage and supports `resolve_ledger_refs({"ref": "LEDGER_XXXX", "path": "..."})` without altering HMAC `compute_entry_hash()` signatures.
+3. **Closed-Loop T+5/T+20 Settlement & PIT-Safe Lessons (`tools/decision_settlement.py`, `tools/journal.py`)**: Automated T+5/T+20 settlement vs. `SPY` with strict `resolved_date <= as_of_date` filtering injected read-only into `ChiefMarketIntelligenceOfficer`.
+4. **Read-Only Polymarket Advisory Odds (`terminal/providers/polymarket_provider.py`, `agents/fixed_income_macro_agent.py`)**: Zero-key public macro/event probabilities anchored with `source_tag="POLYMARKET_PUBLIC"` (strictly advisory; never overrides quantitative or risk-veto gates).
+5. **Approve-Before-Run `--plan` & Typed `--json` `AgentEvent` Stream (`run_research.py`)**: Lazy-loaded dry-run planning and NDJSON event streaming for both legacy and 23-agent intelligence modes.
+
+### Intelligence Mode CLI Examples
+```powershell
+# Run the full 23-agent Market Intelligence brief
+.\.venv\Scripts\python.exe run_research.py NVDA --mode intelligence
+
+# Dry-run execution plan (lists all 23 agents, disjoint slices & budgets; zero network/LLM calls)
+.\.venv\Scripts\python.exe run_research.py NVDA --mode intelligence --plan
+
+# Offline run emitting typed AgentEvent NDJSON stream
+.\.venv\Scripts\python.exe run_research.py NVDA --mode intelligence --offline --json
+```
+
+### Interactive 3D Pipeline Map Tab
+Open the **Interactive 3D Pipeline Map** tab in `dashboard.py` (`views/quant_portfolio_views.py`) to inspect all **23 AI agent bots** dynamically built from `AGENT_REGISTRY` (platinum octagon Chief, crimson/blue spheres, orange cloud blobs, emerald squircles, and silver wedges behind a dashed `HARD FIREWALL`), complete with Front Org / 3D Orbit views, 4-phase live flow simulation, click-to-inspect contracts, and responsive viewport framing.
 
 ---
 
@@ -451,7 +511,7 @@ The **Quant Lab** provides deterministic portfolio optimization, systematic tren
 
 ## 📋 Agents & Skills Catalog (`agents_and_skills_catalog.xlsx`)
 
-The master workbook `agents_and_skills_catalog.xlsx` (generated and updated via `scripts/generate_agents_skills_catalog.py`) provides a structured inventory of the ecosystem's autonomous research agents, NVIDIA GPU & acceleration skills, global platform/system skills, built-in workflow skills, connected tool bridges, trigger mechanisms, and integration paths.
+The master workbook `agents_and_skills_catalog.xlsx` (generated and updated via `scripts/generate_agents_skills_catalog.py`; gitignored locally while the generator script is versioned) provides a structured inventory of the **23-agent Market Intelligence hierarchy** (generated dynamically from `AGENT_REGISTRY`), core & Meridian autonomous agents, new runtime modules (`runtime.py`, `turn_scope.py`, `decision_settlement.py`, `polymarket_provider.py`), NVIDIA GPU & acceleration components, skills, tool bridges, and market coverage.
 
 ---
 
