@@ -23,6 +23,8 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 import streamlit as st
 import streamlit.components.v1 as components
 
+from tools.auth_gate import build_handoff_url, is_auth_enabled
+
 DEFAULT_CANDIDATE_URLS: Tuple[str, ...] = (
     "http://127.0.0.1:8080",
     "http://127.0.0.1:8085",
@@ -47,13 +49,14 @@ def is_local_terminal_url(url: str) -> bool:
     return parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost")
 
 
-def probe_terminal_health(base_url: str, timeout: float = 0.6) -> Dict[str, Any]:
+def probe_terminal_health(base_url: str, timeout: Optional[float] = None) -> Dict[str, Any]:
     """Query ``/api/health`` on the Meridian V3 terminal server."""
     clean_url = sanitize_terminal_url(base_url)
+    effective_timeout = float(timeout) if timeout is not None else (0.6 if is_local_terminal_url(clean_url) else 2.5)
     health_url = f"{clean_url}/api/health"
     req = urllib.request.Request(health_url, headers={"Accept": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=effective_timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             payload = json.loads(raw) if raw.strip() else {}
             if not isinstance(payload, dict):
@@ -92,7 +95,8 @@ def resolve_terminal_url(
 
     first_health: Optional[Dict[str, Any]] = None
     for url in search_list:
-        health = probe_terminal_health(url, timeout=timeout)
+        probe_t = timeout if is_local_terminal_url(url) else max(float(timeout), 2.5)
+        health = probe_terminal_health(url, timeout=probe_t)
         if first_health is None:
             first_health = health
         if health["online"]:
@@ -197,10 +201,34 @@ def render_live_terminal_tab(*, active_ticker: str = "SPY", key_prefix: str = ""
             detected_url, _ = resolve_terminal_url(env_url=terminal_url)
             st.session_state["meridian_v3_terminal_url"] = detected_url
             st.rerun()
-    with ctrl_open:
-        st.link_button("↗ Open Full Screen", terminal_url, width="stretch")
+    embed_url = terminal_url
+    if is_auth_enabled():
+        auth_user = str(st.session_state.get("meridian_auth_user") or "").strip()
+        if auth_user:
+            # Reuse handoff URL across reruns until 60s before expiry so the iframe does not reload on every click
+            cached = st.session_state.get("_meridian_terminal_handoff")
+            now_ts = time.time()
+            if (
+                isinstance(cached, dict)
+                and cached.get("base_url") == terminal_url
+                and cached.get("user") == auth_user
+                and float(cached.get("expires_at", 0.0)) - 60.0 > now_ts
+                and cached.get("url")
+            ):
+                embed_url = str(cached["url"])
+            else:
+                embed_url = build_handoff_url(terminal_url, auth_user, ttl_seconds=300)
+                st.session_state["_meridian_terminal_handoff"] = {
+                    "base_url": terminal_url,
+                    "user": auth_user,
+                    "url": embed_url,
+                    "expires_at": now_ts + 300.0,
+                }
 
-    health = probe_terminal_health(terminal_url, timeout=0.6)
+    with ctrl_open:
+        st.link_button("↗ Open Full Screen", embed_url, width="stretch")
+
+    health = probe_terminal_health(terminal_url)
     payload = health.get("payload") or {}
 
     if health["online"]:
@@ -229,7 +257,7 @@ def render_live_terminal_tab(*, active_ticker: str = "SPY", key_prefix: str = ""
             """,
             unsafe_allow_html=True,
         )
-        components.iframe(src=terminal_url, height=int(iframe_height), scrolling=True)
+        components.iframe(src=embed_url, height=int(iframe_height), scrolling=True)
         return
 
     st.warning(

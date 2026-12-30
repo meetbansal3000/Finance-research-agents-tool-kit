@@ -938,6 +938,7 @@
       const price = msg.price ?? (msg.tick && msg.tick.price);
       if (sym && price !== undefined) {
         updateQuote(sym, price);
+        checkPriceMoveAlert(sym, Number(price));
         const tickEl = $("status-last-tick");
         if (tickEl) {
           tickEl.textContent = `LAST TICK: ${sym} ${formatPrice(price, sym)}`;
@@ -2533,6 +2534,7 @@
         showWarnings("desk-warnings", data.warnings);
         renderDesk(data);
       }
+      checkDeskEventAlerts(data);
       return data;
     } catch (err) {
       if (renderPanel || state.activeView === "DESK") {
@@ -4902,9 +4904,136 @@
     });
   }
 
+  // =========================================================================
+  // NATIVE CHROME / BROWSER NOTIFICATIONS (ZERO EXTERNAL SERVICES)
+  // =========================================================================
+  const NOTIFY_STORAGE_KEY = "meridian_browser_alerts_enabled";
+  const notifyState = {
+    enabled: false,
+    lastSent: new Map(),
+    seenEvents: new Set(),
+    priceBaseline: new Map(),
+    seededDesk: false,
+  };
+
+  function syncNotifyButton() {
+    const btn = $("browser-notify-btn");
+    if (!btn) return;
+    if (typeof window.Notification === "undefined") {
+      btn.textContent = "ALERTS: N/A";
+      btn.disabled = true;
+      return;
+    }
+    const active = notifyState.enabled && window.Notification.permission === "granted";
+    btn.textContent = active ? "ALERTS: ON" : "ALERTS: OFF";
+    btn.classList.toggle("active", active);
+  }
+
+  function fireBrowserAlert(key, title, body, cooldownMs = 60000) {
+    if (!notifyState.enabled || typeof window.Notification === "undefined") return;
+    if (window.Notification.permission !== "granted") return;
+    const now = Date.now();
+    const prev = notifyState.lastSent.get(key) || 0;
+    if (now - prev < cooldownMs) return;
+    notifyState.lastSent.set(key, now);
+    try {
+      const n = new window.Notification(String(title || "Meridian Alert"), {
+        body: String(body || "").slice(0, 220),
+        tag: String(key),
+      });
+      n.onclick = () => {
+        try { window.focus(); } catch (_err) { /* ignore */ }
+      };
+    } catch (_err) {
+      // Browser blocked or unsupported in iframe context
+    }
+  }
+
+  function checkPriceMoveAlert(sym, price) {
+    if (!Number.isFinite(price) || price <= 0) return;
+    if (!notifyState.priceBaseline.has(sym)) {
+      notifyState.priceBaseline.set(sym, price);
+      return;
+    }
+    const base = notifyState.priceBaseline.get(sym);
+    if (!base || base <= 0) return;
+    const pct = ((price - base) / base) * 100;
+    if (Math.abs(pct) >= 3.0) {
+      const dir = pct > 0 ? "UP" : "DOWN";
+      fireBrowserAlert(
+        `px:${sym}:${dir}`,
+        `Meridian Move: ${sym} ${pct > 0 ? "+" : ""}${pct.toFixed(2)}%`,
+        `${sym} reached ${formatPrice(price, sym)} (${dir} vs session baseline ${formatPrice(base, sym)}).`,
+        180000
+      );
+      notifyState.priceBaseline.set(sym, price);
+    }
+  }
+
+  function checkDeskEventAlerts(data) {
+    if (!data || typeof data !== "object") return;
+    const events = Array.isArray(data.recent_events) ? data.recent_events : [];
+    const warnings = Array.isArray(data.warnings) ? data.warnings : [];
+    const keys = [];
+    for (const ev of events.slice(0, 10)) {
+      const id = String(ev.id || ev.timestamp || ev.message || JSON.stringify(ev)).slice(0, 120);
+      keys.push({ id: `ev:${id}`, title: `Meridian Desk: ${ev.type || ev.symbol || "Update"}`, body: ev.message || ev.detail || id });
+    }
+    for (const w of warnings.slice(0, 5)) {
+      const id = String(w).slice(0, 120);
+      keys.push({ id: `warn:${id}`, title: "Meridian Risk Warning", body: id });
+    }
+    if (!notifyState.seededDesk) {
+      keys.forEach((k) => notifyState.seenEvents.add(k.id));
+      notifyState.seededDesk = true;
+      return;
+    }
+    for (const item of keys) {
+      if (!notifyState.seenEvents.has(item.id)) {
+        notifyState.seenEvents.add(item.id);
+        fireBrowserAlert(item.id, item.title, item.body, 60000);
+      }
+    }
+  }
+
+  function initBrowserNotifications() {
+    try {
+      notifyState.enabled = window.localStorage.getItem(NOTIFY_STORAGE_KEY) === "1";
+    } catch (_err) {
+      notifyState.enabled = false;
+    }
+    syncNotifyButton();
+    const btn = $("browser-notify-btn");
+    if (!btn) return;
+    btn.addEventListener("click", async () => {
+      if (typeof window.Notification === "undefined") return;
+      if (notifyState.enabled && window.Notification.permission === "granted") {
+        notifyState.enabled = false;
+        try { window.localStorage.setItem(NOTIFY_STORAGE_KEY, "0"); } catch (_err) { /* ignore */ }
+        syncNotifyButton();
+        return;
+      }
+      let perm = window.Notification.permission;
+      if (perm === "default") {
+        try {
+          perm = await window.Notification.requestPermission();
+        } catch (_err) {
+          perm = "denied";
+        }
+      }
+      notifyState.enabled = perm === "granted";
+      try { window.localStorage.setItem(NOTIFY_STORAGE_KEY, notifyState.enabled ? "1" : "0"); } catch (_err) { /* ignore */ }
+      syncNotifyButton();
+      if (notifyState.enabled) {
+        fireBrowserAlert("meridian:welcome", "Meridian Live Alerts Enabled", "You will receive Chrome alerts for sharp price moves (3%+) and desk risk events.", 5000);
+      }
+    });
+  }
+
   async function boot() {
     startClock();
     bindEvents();
+    initBrowserNotifications();
     syncSimButtons();
     syncTimeframeButtons();
     renderWatchlist();

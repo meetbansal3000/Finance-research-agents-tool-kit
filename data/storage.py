@@ -47,9 +47,16 @@ class StorageUnavailableError(RuntimeError):
 
 
 def get_tenant_id(tenant_id: Optional[str] = None) -> str:
-    """Resolve active tenant_id from explicit argument or TENANT_ID environment/secret."""
+    """Resolve active tenant_id from explicit argument, authenticated session user, or TENANT_ID."""
     if tenant_id is not None and str(tenant_id).strip():
         return str(tenant_id).strip()
+    if HAS_STREAMLIT and os.environ.get("MERIDIAN_AUTH_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}:
+        try:
+            session_user = str(st.session_state.get("meridian_auth_user") or "").strip().lower()
+            if session_user:
+                return session_user
+        except Exception:
+            pass
     resolved = _resolve_secret("TENANT_ID")
     return resolved or "default"
 

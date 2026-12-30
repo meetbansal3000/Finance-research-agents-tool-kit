@@ -250,6 +250,15 @@ CREATE POLICY pending_trade_setups_tenant_all ON pending_trade_setups
     USING (tenant_id = auth.uid()::text)
     WITH CHECK (tenant_id = auth.uid()::text);
 
+-- 8. Per-User Encrypted BYOK API Key Vault (ciphertext only; decrypted in-app per username)
+CREATE TABLE IF NOT EXISTS user_api_vault (
+    username TEXT PRIMARY KEY,
+    encrypted_keys TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE user_api_vault ENABLE ROW LEVEL SECURITY;
+
 -- Grant backend service_role privileges on public tables and sequences
 GRANT USAGE ON SCHEMA public TO service_role;
 
@@ -260,7 +269,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
   public.trade_ledger,
   public.portfolio_snapshots,
   public.chart_analyses,
-  public.pending_trade_setups
+  public.pending_trade_setups,
+  public.user_api_vault
 TO service_role;
 
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO service_role;

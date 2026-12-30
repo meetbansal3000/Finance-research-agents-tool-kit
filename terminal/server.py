@@ -16,9 +16,18 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+
+from tools.auth_gate import (
+    AUTH_COOKIE_NAME,
+    authenticate_user,
+    create_session_token,
+    is_auth_enabled,
+    parse_auth_users,
+    verify_session_token,
+)
 
 from terminal.cache import SQLiteTTLCache
 from terminal.config import TerminalConfig, get_config
@@ -53,6 +62,7 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _MAX_RESEARCH_BODY_BYTES = 16 * 1024
+_MAX_LOGIN_BODY_BYTES = 4 * 1024
 _MAX_WS_MESSAGE_BYTES = 8 * 1024
 _MAX_WS_SYMBOLS = 50
 _ALLOWED_INDIA_EXCHANGES = frozenset({"NSE", "BSE", "NFO", "BFO", "MCX", "CDS", "BCD", "NCO"})
@@ -118,6 +128,84 @@ def _is_authorized_token(headers: Any, query_token: Optional[str] = None) -> boo
     if not provided:
         return False
     return hmac.compare_digest(provided, expected)
+
+
+def _has_valid_api_token(headers: Any, query_token: Optional[str] = None) -> bool:
+    """Return True only when MERIDIAN_TERMINAL_API_TOKEN is configured and matched."""
+    expected = os.getenv("MERIDIAN_TERMINAL_API_TOKEN", "").strip()
+    if not expected:
+        return False
+    provided = _extract_request_token(headers, query_token=query_token)
+    return bool(provided) and hmac.compare_digest(provided, expected)
+
+
+def _is_https_request(request: Request) -> bool:
+    """Detect HTTPS directly or via the first hop of X-Forwarded-Proto."""
+    if request.url.scheme == "https":
+        return True
+    forwarded = request.headers.get("x-forwarded-proto", "")
+    first_hop = forwarded.split(",")[0].strip().lower()
+    return first_hop == "https"
+
+
+def _is_session_authenticated(cookies: Any, headers: Any, query_token: Optional[str] = None) -> bool:
+    """Check signed session cookie for an active user (or API token) when MERIDIAN_AUTH_ENABLED=true."""
+    if not is_auth_enabled():
+        return True
+    session_cookie = str(cookies.get(AUTH_COOKIE_NAME) or "").strip() if cookies else ""
+    if session_cookie:
+        user = verify_session_token(session_cookie, expected_purpose="session")
+        if user and user in parse_auth_users():
+            return True
+    return _has_valid_api_token(headers, query_token=query_token)
+
+
+def _render_login_html(error_msg: str = "") -> str:
+    import html as _html
+
+    safe_err = _html.escape(error_msg) if error_msg else ""
+    err_block = (
+        f'<div style="background:#3f1d24;border:1px solid #ef4444;color:#fecaca;'
+        f'padding:10px 12px;border-radius:8px;margin-bottom:14px;font-size:13px;">'
+        f"{safe_err}</div>"
+        if safe_err
+        else ""
+    )
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Meridian Terminal — Sign In</title>
+</head>
+<body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+             background:#0b1120;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif;">
+  <form method="post" action="/login"
+        style="width:100%;max-width:360px;padding:28px;border-radius:12px;
+               background:#111827;border:1px solid #1f2937;box-shadow:0 12px 32px rgba(0,0,0,0.45);">
+    <h2 style="margin:0 0 6px;font-size:20px;color:#f8fafc;">◈ Meridian Terminal</h2>
+    <p style="margin:0 0 18px;font-size:13px;color:#94a3b8;">Sign in with your User ID and password.</p>
+    {err_block}
+    <label style="display:block;font-size:12px;color:#cbd5e1;margin-bottom:6px;">User ID</label>
+    <input name="username" type="text" required autocomplete="username"
+           style="width:100%;box-sizing:border-box;padding:10px;margin-bottom:14px;border-radius:8px;
+                  border:1px solid #334155;background:#0f172a;color:#f8fafc;font-size:14px;" />
+    <label style="display:block;font-size:12px;color:#cbd5e1;margin-bottom:6px;">Password</label>
+    <input name="password" type="password" required autocomplete="current-password"
+           style="width:100%;box-sizing:border-box;padding:10px;margin-bottom:18px;border-radius:8px;
+                  border:1px solid #334155;background:#0f172a;color:#f8fafc;font-size:14px;" />
+    <button type="submit"
+            style="width:100%;padding:10px;border:0;border-radius:8px;background:#10b981;
+                   color:#042f2e;font-weight:700;font-size:14px;cursor:pointer;">Sign In</button>
+    <div style="margin-top:14px;text-align:center;">
+      <a href="/user-guide.pdf" target="_blank" rel="noopener noreferrer"
+         style="color:#38bdf8;font-size:12.5px;text-decoration:none;">
+        📄 Download Meridian User Guide (PDF)
+      </a>
+    </div>
+  </form>
+</body>
+</html>"""
 
 
 def _require_api_token(request: Request) -> None:
@@ -358,8 +446,118 @@ def create_app(
         name="static",
     )
 
+    @fastapi_app.middleware("http")
+    async def auth_gate_middleware(request: Request, call_next: Any) -> Any:
+        if not is_auth_enabled():
+            return await call_next(request)
+        path = request.url.path
+        if path in {"/login", "/logout", "/api/health", "/user-guide.pdf"}:
+            return await call_next(request)
+        if path == "/" and request.query_params.get("auth_handoff"):
+            return await call_next(request)
+        if _is_session_authenticated(request.cookies, request.headers):
+            return await call_next(request)
+        if path.startswith("/api/"):
+            return JSONResponse(status_code=401, content={"detail": "Authentication required."})
+        return RedirectResponse(url="/login", status_code=303)
+
+    @fastapi_app.get("/user-guide.pdf", include_in_schema=False)
+    async def serve_user_guide_pdf() -> Any:
+        guide_path = Path(__file__).resolve().parent.parent / "docs" / "Meridian_User_Guide.pdf"
+        if not guide_path.exists():
+            return JSONResponse(status_code=404, content={"detail": "User guide PDF not found."})
+        return FileResponse(guide_path, media_type="application/pdf", filename="Meridian_User_Guide.pdf")
+
+    @fastapi_app.get("/login", include_in_schema=False)
+    async def login_page() -> HTMLResponse:
+        return HTMLResponse(
+            _render_login_html(),
+            headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+        )
+
+    @fastapi_app.post("/login", include_in_schema=False)
+    async def login_submit(request: Request) -> Any:
+        from urllib.parse import parse_qs
+
+        no_store_headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+        content_length_raw = request.headers.get("content-length")
+        if content_length_raw:
+            try:
+                if int(content_length_raw) > _MAX_LOGIN_BODY_BYTES:
+                    return HTMLResponse(
+                        _render_login_html("Request body too large."),
+                        status_code=413,
+                        headers=no_store_headers,
+                    )
+            except ValueError:
+                pass
+        chunks: List[bytes] = []
+        total_bytes = 0
+        async for chunk in request.stream():
+            total_bytes += len(chunk)
+            if total_bytes > _MAX_LOGIN_BODY_BYTES:
+                return HTMLResponse(
+                    _render_login_html("Request body too large."),
+                    status_code=413,
+                    headers=no_store_headers,
+                )
+            chunks.append(chunk)
+        raw_body = b"".join(chunks).decode("utf-8", errors="replace")
+        form = parse_qs(raw_body, keep_blank_values=True)
+        username = (form.get("username", [""])[0] or "").strip()
+        password = form.get("password", [""])[0] or ""
+        client_host = request.client.host if request.client else "unknown"
+        ok, err = authenticate_user(username, password, client_key=client_host)
+        if not ok:
+            return HTMLResponse(
+                _render_login_html(err or "Invalid User ID or password."),
+                status_code=401,
+                headers=no_store_headers,
+            )
+        token = create_session_token(username, ttl_seconds=43200, purpose="session")
+        resp = RedirectResponse(url="/", status_code=303, headers=no_store_headers)
+        resp.set_cookie(
+            key=AUTH_COOKIE_NAME,
+            value=token,
+            httponly=True,
+            samesite="lax",
+            secure=_is_https_request(request),
+            path="/",
+            max_age=43200,
+        )
+        return resp
+
+    @fastapi_app.post("/logout", include_in_schema=False)
+    async def logout_submit(request: Request) -> RedirectResponse:
+        resp = RedirectResponse(url="/login", status_code=303, headers={"Cache-Control": "no-store"})
+        resp.delete_cookie(
+            AUTH_COOKIE_NAME,
+            path="/",
+            httponly=True,
+            samesite="lax",
+            secure=_is_https_request(request),
+        )
+        return resp
+
     @fastapi_app.get("/", include_in_schema=False)
-    async def serve_index() -> Any:
+    async def serve_index(request: Request, auth_handoff: Optional[str] = Query(default=None)) -> Any:
+        if is_auth_enabled() and auth_handoff:
+            no_store_headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+            handoff_user = verify_session_token(auth_handoff, expected_purpose="handoff")
+            if handoff_user and handoff_user in parse_auth_users():
+                session_tok = create_session_token(handoff_user, ttl_seconds=43200, purpose="session")
+                resp = RedirectResponse(url="/", status_code=303, headers=no_store_headers)
+                resp.set_cookie(
+                    key=AUTH_COOKIE_NAME,
+                    value=session_tok,
+                    httponly=True,
+                    samesite="lax",
+                    secure=_is_https_request(request),
+                    path="/",
+                    max_age=43200,
+                )
+                return resp
+            return RedirectResponse(url="/login", status_code=303, headers=no_store_headers)
         index_path = resolved_static_dir / "index.html"
         if not index_path.exists():
             return JSONResponse(
@@ -371,7 +569,9 @@ def create_app(
     @fastapi_app.get("/api/health")
     async def api_health() -> Dict[str, Any]:
         hub_status = hub.status()
-        cache_stats = shared_cache.stats()
+        cache_stats = dict(shared_cache.stats())
+        if is_auth_enabled():
+            cache_stats.pop("db_path", None)
         return {
             "status": "ok",
             **hub_status,
@@ -1182,7 +1382,11 @@ def create_app(
         if not _is_allowed_ws_origin(origin):
             await websocket.close(code=1008)
             return
-        if not _is_authorized_token(websocket.headers, query_token=token):
+        if is_auth_enabled():
+            if not _is_session_authenticated(websocket.cookies, websocket.headers, query_token=token):
+                await websocket.close(code=1008)
+                return
+        elif not _is_authorized_token(websocket.headers, query_token=token):
             await websocket.close(code=1008)
             return
         await websocket.accept()

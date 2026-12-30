@@ -1,3 +1,9 @@
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   ui:
     build:
@@ -11,6 +17,34 @@ services:
     volumes:
       - ./alerts:/app/alerts
       - ./journal:/app/journal
+      - ./data:/app/data
+    depends_on:
+      terminal:
+        condition: service_healthy
+    logging: *default-logging
+    restart: unless-stopped
+
+  terminal:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: finance-research-agents:latest
+    container_name: meridian-terminal
+    env_file: .env
+    command: ["uvicorn", "terminal.server:app", "--host", "0.0.0.0", "--port", "8080", "--timeout-graceful-shutdown", "15"]
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./alerts:/app/alerts
+      - ./journal:/app/journal
+      - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=5)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging: *default-logging
     restart: unless-stopped
 
   risk-daemon:
@@ -24,4 +58,6 @@ services:
     volumes:
       - ./alerts:/app/alerts
       - ./journal:/app/journal
+      - ./data:/app/data
+    logging: *default-logging
     restart: unless-stopped

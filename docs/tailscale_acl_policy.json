@@ -1,0 +1,28 @@
+// Tailscale Zero-Trust ACL Policy (HuJSON) for Oracle Cloud Meridian VM
+// Paste into: https://login.tailscale.com/admin/acls
+//
+// What this enforces:
+// 1. Only YOUR admin devices (group:admins) can SSH (port 22) or access admin ports on tag:meridian-server.
+// 2. Public Tailscale Funnel is strictly limited to HTTPS ports 443 (Streamlit) and 8443 (Terminal) on tag:meridian-server.
+// 3. No other ports on the Oracle VM are reachable from the tailnet or public internet.
+{
+  "groups": {
+    "group:admins": ["your-email@example.com"]
+  },
+  "tagOwners": {
+    "tag:meridian-server": ["group:admins"]
+  },
+  "acls": [
+    {
+      "action": "accept",
+      "src": ["group:admins"],
+      "dst": ["tag:meridian-server:22,443,8443"]
+    }
+  ],
+  "nodeAttrs": [
+    {
+      "target": ["tag:meridian-server"],
+      "attr": ["funnel"]
+    }
+  ]
+}

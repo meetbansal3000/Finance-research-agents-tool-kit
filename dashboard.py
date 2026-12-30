@@ -134,13 +134,15 @@ def _bootstrap_secrets_into_env() -> None:
             pass
 
         # Re-apply any keys entered in the current interactive browser session
-        try:
-            for k in secret_keys:
-                ss_key = f"_user_secret_{k}"
-                if ss_key in st.session_state and str(st.session_state[ss_key] or "").strip():
-                    os.environ[k] = str(st.session_state[ss_key]).strip()
-        except Exception:
-            pass
+        # Only bridge into process-global os.environ in single-user local mode (auth disabled)
+        if os.environ.get("MERIDIAN_AUTH_ENABLED", "").strip().lower() not in {"1", "true", "yes", "on"}:
+            try:
+                for k in secret_keys:
+                    ss_key = f"_user_secret_{k}"
+                    if ss_key in st.session_state and str(st.session_state[ss_key] or "").strip():
+                        os.environ[k] = str(st.session_state[ss_key]).strip()
+            except Exception:
+                pass
 
     _normalize_alpaca_env_aliases()
 
@@ -182,6 +184,66 @@ st.set_page_config(
 # Meridian Institutional Design Tokens (Meridian Redesign Standard)
 from views.styles import apply_dashboard_styles
 apply_dashboard_styles()
+
+# Optional User ID & Password Login Gate (enabled via MERIDIAN_AUTH_ENABLED=true in .env)
+from tools.auth_gate import authenticate_user as _meridian_authenticate_user
+from tools.auth_gate import is_auth_enabled as _meridian_auth_enabled
+from tools.auth_gate import parse_auth_users as _meridian_parse_auth_users
+
+
+def _enforce_streamlit_auth_gate() -> None:
+    """Require User ID + Password when MERIDIAN_AUTH_ENABLED=true."""
+    if not _meridian_auth_enabled():
+        return
+    current_user = st.session_state.get("meridian_auth_user")
+    if current_user:
+        if current_user not in _meridian_parse_auth_users():
+            st.session_state.pop("meridian_auth_user", None)
+            st.session_state.pop("_meridian_terminal_handoff", None)
+            st.rerun()
+        with st.sidebar:
+            st.caption(f"Signed in as **{current_user}**")
+            if st.button("Sign Out", key="_meridian_auth_logout", use_container_width=True):
+                st.session_state.pop("meridian_auth_user", None)
+                st.session_state.pop("_meridian_terminal_handoff", None)
+                st.session_state.pop("_byok_user_keys", None)
+                st.session_state.pop(f"_byok_loaded_{current_user}", None)
+                for _k in [k for k in list(st.session_state.keys()) if str(k).startswith("_user_secret_")]:
+                    st.session_state.pop(_k, None)
+                st.rerun()
+        from views.byok_sidebar import render_byok_sidebar
+        render_byok_sidebar(current_user)
+        return
+
+    _, center, _ = st.columns([1.2, 1.6, 1.2])
+    with center:
+        st.markdown("### ◈ Meridian Terminal Sign In")
+        st.caption("Enter your User ID and password to access the workstation.")
+        with st.form("_meridian_login_form", clear_on_submit=False):
+            uid = st.text_input("User ID", key="_meridian_login_uid")
+            pwd = st.text_input("Password", type="password", key="_meridian_login_pwd")
+            submitted = st.form_submit_button("Sign In", use_container_width=True)
+        if submitted:
+            ok, err = _meridian_authenticate_user(uid, pwd, client_key="streamlit")
+            if ok:
+                st.session_state["meridian_auth_user"] = uid.strip()
+                st.rerun()
+            else:
+                st.error(err or "Invalid User ID or password.")
+        _guide_pdf = os.path.join(PROJECT_DIR, "docs", "Meridian_User_Guide.pdf")
+        if os.path.exists(_guide_pdf):
+            with open(_guide_pdf, "rb") as _fh:
+                st.download_button(
+                    "📄 Download Meridian User Guide (PDF)",
+                    data=_fh.read(),
+                    file_name="Meridian_User_Guide.pdf",
+                    mime="application/pdf",
+                    use_container_width=True,
+                )
+    st.stop()
+
+
+_enforce_streamlit_auth_gate()
 
 # Client-side auto-expansion to override any browser localStorage collapsed state
 # Sidebar responsive toggle handled cleanly via native Streamlit & CSS :has(input:checked)

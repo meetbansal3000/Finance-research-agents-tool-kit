@@ -1237,24 +1237,25 @@ def render_financial_copilot(ctx: Dict[str, Any]) -> None:
     with st.expander("🔐 Multi-Agent API Keys & Extra Token Pool (Gemini + NVIDIA NIM + Vercel AI Gateway)", expanded=not (has_api_key or has_nim_key or has_vg_key)):
         st.caption("Keys stored in local `.env` / `.streamlit/secrets.toml` (gitignored) or Streamlit Cloud Secrets load automatically on every visit—never committed to GitHub.")
         kp1, kp2 = st.columns(2)
+        _multi_user_auth = os.environ.get("MERIDIAN_AUTH_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}
         with kp1:
             custom_key = st.text_input(
                 "Gemini API Key (`GEMINI_API_KEY`)",
-                value=st.session_state.get("gemini_custom_key", ""),
+                value="" if _multi_user_auth else st.session_state.get("gemini_custom_key", ""),
                 type="password",
                 help="Powers Financial Copilot Agent (`agents/antigravity_agent.py`) & backup synthesis.",
                 key="ui_gemini_key_input",
             )
             in_nvidia_pool = st.text_input(
                 "Extra NVIDIA NIM Key Pool (`NVIDIA_API_KEYS`, comma-separated)",
-                value=os.environ.get("NVIDIA_API_KEYS", os.environ.get("NVIDIA_API_KEY", "")),
+                value="" if _multi_user_auth else os.environ.get("NVIDIA_API_KEYS", os.environ.get("NVIDIA_API_KEY", "")),
                 type="password",
                 help="Comma-separated `nvapi-...` keys rotated automatically on HTTP 429 rate limits for extra token capacity.",
                 key="ui_nvidia_pool_input",
             )
             in_vg_key = st.text_input(
                 "Vercel AI Gateway Key (`AI_GATEWAY_API_KEY`)",
-                value=os.environ.get("AI_GATEWAY_API_KEY", ""),
+                value="" if _multi_user_auth else os.environ.get("AI_GATEWAY_API_KEY", ""),
                 type="password",
                 help="Powers Vercel AI Gateway free ($0) models via https://ai-gateway.vercel.sh/v1.",
                 key="ui_vg_key_input",
@@ -1262,19 +1263,19 @@ def render_financial_copilot(ctx: Dict[str, Any]) -> None:
         with kp2:
             in_fred_key = st.text_input(
                 "FRED Macro API Key (`FRED_API_KEY`, optional)",
-                value=os.environ.get("FRED_API_KEY", ""),
+                value="" if _multi_user_auth else os.environ.get("FRED_API_KEY", ""),
                 type="password",
                 key="ui_fred_key_input",
             )
             in_finnhub_key = st.text_input(
                 "Finnhub Backup Quote Key (`FINNHUB_API_KEY`, optional)",
-                value=os.environ.get("FINNHUB_API_KEY", ""),
+                value="" if _multi_user_auth else os.environ.get("FINNHUB_API_KEY", ""),
                 type="password",
                 key="ui_finnhub_key_input",
             )
             in_dr_url = st.text_input(
                 "NVIDIA Deep Researcher URL (`DEEP_RESEARCHER_SERVER_URL`, optional)",
-                value=os.environ.get("DEEP_RESEARCHER_SERVER_URL", dr_probe_client.base_url),
+                value="" if _multi_user_auth else os.environ.get("DEEP_RESEARCHER_SERVER_URL", dr_probe_client.base_url),
                 help="Local Deep Researcher API (default http://127.0.0.1:8000 via scripts/start_as_skill.ps1).",
                 key="ui_dr_url_input",
             )
@@ -1301,33 +1302,36 @@ def render_financial_copilot(ctx: Dict[str, Any]) -> None:
             )
             st.link_button("🔑 Open Financial Datasets Sign-In", st.session_state["dr_fd_auth_url"], width="content")
 
-        if custom_key and custom_key.strip():
-            st.session_state["gemini_custom_key"] = custom_key.strip()
-            st.session_state["_user_secret_GEMINI_API_KEY"] = custom_key.strip()
-            os.environ["GEMINI_API_KEY"] = custom_key.strip()
-        if in_nvidia_pool and in_nvidia_pool.strip():
-            nv_list = [k.strip() for k in in_nvidia_pool.split(",") if k.strip()]
-            if nv_list:
-                os.environ["NVIDIA_API_KEYS"] = ",".join(nv_list)
-                os.environ["NVIDIA_API_KEY"] = nv_list[0]
-                st.session_state["_user_secret_NVIDIA_API_KEYS"] = ",".join(nv_list)
-                st.session_state["_user_secret_NVIDIA_API_KEY"] = nv_list[0]
-                nim_probe_client = NvidiaNimClient()
-        if in_vg_key and in_vg_key.strip():
-            os.environ["AI_GATEWAY_API_KEY"] = in_vg_key.strip()
-            st.session_state["_user_secret_AI_GATEWAY_API_KEY"] = in_vg_key.strip()
-            vg_probe_client = VercelAiGatewayClient(api_key=in_vg_key.strip(), default_model=chosen_vg_model)
-        if in_fred_key and in_fred_key.strip():
-            os.environ["FRED_API_KEY"] = in_fred_key.strip()
-            st.session_state["_user_secret_FRED_API_KEY"] = in_fred_key.strip()
-        if in_finnhub_key and in_finnhub_key.strip():
-            os.environ["FINNHUB_API_KEY"] = in_finnhub_key.strip()
-            st.session_state["_user_secret_FINNHUB_API_KEY"] = in_finnhub_key.strip()
-        if in_dr_url and in_dr_url.strip():
-            os.environ["DEEP_RESEARCHER_SERVER_URL"] = in_dr_url.strip()
-            st.session_state["_user_secret_DEEP_RESEARCHER_SERVER_URL"] = in_dr_url.strip()
+        if not _multi_user_auth:
+            if custom_key and custom_key.strip():
+                st.session_state["gemini_custom_key"] = custom_key.strip()
+                st.session_state["_user_secret_GEMINI_API_KEY"] = custom_key.strip()
+                os.environ["GEMINI_API_KEY"] = custom_key.strip()
+            if in_nvidia_pool and in_nvidia_pool.strip():
+                nv_list = [k.strip() for k in in_nvidia_pool.split(",") if k.strip()]
+                if nv_list:
+                    os.environ["NVIDIA_API_KEYS"] = ",".join(nv_list)
+                    os.environ["NVIDIA_API_KEY"] = nv_list[0]
+                    st.session_state["_user_secret_NVIDIA_API_KEYS"] = ",".join(nv_list)
+                    st.session_state["_user_secret_NVIDIA_API_KEY"] = nv_list[0]
+                    nim_probe_client = NvidiaNimClient()
+            if in_vg_key and in_vg_key.strip():
+                os.environ["AI_GATEWAY_API_KEY"] = in_vg_key.strip()
+                st.session_state["_user_secret_AI_GATEWAY_API_KEY"] = in_vg_key.strip()
+                vg_probe_client = VercelAiGatewayClient(api_key=in_vg_key.strip(), default_model=chosen_vg_model)
+            if in_fred_key and in_fred_key.strip():
+                os.environ["FRED_API_KEY"] = in_fred_key.strip()
+                st.session_state["_user_secret_FRED_API_KEY"] = in_fred_key.strip()
+            if in_finnhub_key and in_finnhub_key.strip():
+                os.environ["FINNHUB_API_KEY"] = in_finnhub_key.strip()
+                st.session_state["_user_secret_FINNHUB_API_KEY"] = in_finnhub_key.strip()
+            if in_dr_url and in_dr_url.strip():
+                os.environ["DEEP_RESEARCHER_SERVER_URL"] = in_dr_url.strip()
+                st.session_state["_user_secret_DEEP_RESEARCHER_SERVER_URL"] = in_dr_url.strip()
+        else:
+            st.caption("🔒 Multi-user auth is enabled: manage your private encrypted API keys in the **🔑 My API Keys** sidebar panel.")
 
-        if st.button("💾 Save Keys Locally (.streamlit/secrets.toml + .env)", key="btn_save_local_secrets"):
+        if (not _multi_user_auth) and st.button("💾 Save Keys Locally (.streamlit/secrets.toml + .env)", key="btn_save_local_secrets"):
             try:
                 sec_dir = os.path.join(PROJECT_DIR, ".streamlit")
                 os.makedirs(sec_dir, exist_ok=True)
