@@ -3,11 +3,37 @@
   "use strict";
 
   const CORE_WATCHLIST = ["BTC/USD", "SPY", "QQQ", "NVDA", "AAPL", "MSFT"];
-  const VALID_VIEWS = new Set(["GP", "FA", "FILINGS", "NEWS", "AI", "MACRO", "DESK"]);
+  const INDIA_DEFAULT_LIST = [
+    "NSE:RELIANCE",
+    "NSE:TCS",
+    "NSE:INFY",
+    "NSE:HDFCBANK",
+    "NSE:ICICIBANK",
+    "NSE:SBIN",
+    "NSE:BHARTIARTL",
+    "NSE:LT",
+    "NSE:ITC",
+    "NSE:NIFTY 50",
+    "NSE:NIFTY BANK",
+  ];
+  const VALID_VIEWS = new Set([
+    "GP",
+    "FA",
+    "FILINGS",
+    "NEWS",
+    "AI",
+    "MACRO",
+    "DESK",
+    "IN_DEPTH",
+    "IN_CHAIN",
+    "IN_WATCH",
+    "IN_ORDER",
+  ]);
   const VIEW_ALIASES = {
     CHART: "GP",
     PRICE: "GP",
     GRAPH: "GP",
+    TRADING: "GP",
     FIN: "FA",
     FUNDAMENTALS: "FA",
     FINANCIALS: "FA",
@@ -20,18 +46,44 @@
     YIELD: "MACRO",
     PORTFOLIO: "DESK",
     POSITIONS: "DESK",
+    DEPTH: "IN_DEPTH",
+    LADDER: "IN_DEPTH",
+    QUOTE: "IN_DEPTH",
+    CHAIN: "IN_CHAIN",
+    OC: "IN_CHAIN",
+    OPTIONCHAIN: "IN_CHAIN",
+    OPTIONS: "IN_CHAIN",
+    INWATCH: "IN_WATCH",
+    INDIAWATCH: "IN_WATCH",
+    ORDER: "IN_ORDER",
+    TICKET: "IN_ORDER",
+    DRYRUN: "IN_ORDER",
   };
   const VALID_TIMEFRAMES = new Set(["1m", "5m", "15m", "1h", "1D"]);
 
   const state = {
+    region: "US", // "US" | "IN"
     activeSymbol: "SPY",
+    lastUsSymbol: "SPY",
+    lastIndiaSymbol: "NSE:RELIANCE",
     activeView: "GP",
     timeframe: "1D",
     simMode: false,
     sma20Enabled: false,
     sma50Enabled: false,
     watchlist: [...CORE_WATCHLIST],
+    indiaWatchlist: [...INDIA_DEFAULT_LIST],
     quotes: new Map(), // symbol -> { price, openPrice, prevPrice, changePct, lastTs }
+    indiaQuotes: new Map(), // kite_symbol -> full quote payload
+    indiaStatus: null,
+    ocUnderlying: "NIFTY",
+    ocStrikes: 10,
+    ocOiLots: false,
+    ocData: null,
+    orderSide: "BUY",
+    paletteItems: [],
+    paletteIndex: -1,
+    paletteTimer: null,
     bars: [], // current chart OHLCVBar[]
     deskState: null,
     faStatementFilter: "all",
@@ -45,7 +97,57 @@
     wsReconnectAttempt: 0,
     healthTimer: null,
     deskTimer: null,
+    indiaTimer: null,
   };
+
+  function isIndiaSymbol(symbol) {
+    const s = String(symbol || "").trim().toUpperCase();
+    if (!s) return false;
+    if (
+      s.startsWith("NSE:") ||
+      s.startsWith("BSE:") ||
+      s.startsWith("NFO:") ||
+      s.startsWith("BFO:") ||
+      s.startsWith("MCX:") ||
+      s.startsWith("CDS:") ||
+      s.startsWith("BCD:") ||
+      s.startsWith("NCO:")
+    ) {
+      return true;
+    }
+    if (s.endsWith(".NS") || s.endsWith(".BO")) return true;
+    if (s === "^NSEI" || s === "^NSEBANK" || s === "^BSESN" || s === "^INDIAVIX") return true;
+    return state.indiaWatchlist.includes(s);
+  }
+
+  function formatInrPrice(val) {
+    if (val === null || val === undefined || Number.isNaN(Number(val))) return "--";
+    const num = Number(val);
+    return `\u20B9${num.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  }
+
+  function formatIndianQty(val) {
+    if (val === null || val === undefined || Number.isNaN(Number(val))) return "--";
+    return Math.round(Number(val)).toLocaleString("en-IN");
+  }
+
+  function computeIstMarketClock() {
+    const now = new Date();
+    const utcMs = now.getTime() + now.getTimezoneOffset() * 60000;
+    const ist = new Date(utcMs + 5.5 * 3600 * 1000);
+    const hh = String(ist.getHours()).padStart(2, "0");
+    const mm = String(ist.getMinutes()).padStart(2, "0");
+    const ss = String(ist.getSeconds()).padStart(2, "0");
+    const day = ist.getDay(); // 0=Sun, 6=Sat
+    const mins = ist.getHours() * 60 + ist.getMinutes();
+    let session = "CLOSED";
+    if (day >= 1 && day <= 5) {
+      if (mins >= 540 && mins < 555) session = "PRE_OPEN";
+      else if (mins >= 555 && mins <= 930) session = "REGULAR";
+      else if (mins > 930 && mins <= 945) session = "F&O_CLOSE";
+    }
+    return { istTime: `${hh}:${mm}:${ss}`, session };
+  }
 
   // Lightweight Charts v5 references
   let chart = null;
@@ -210,9 +312,46 @@
       if (el) {
         el.textContent = `${now.toISOString().slice(11, 19)} UTC`;
       }
+      const istEl = $("india-status-text");
+      if (istEl) {
+        const clk = computeIstMarketClock();
+        const modeTag = state.indiaStatus && state.indiaStatus.session_active ? "KITE LIVE" : "24/7 FALLBACK";
+        istEl.textContent = `IST ${clk.istTime} · ${clk.session} · ${modeTag}`;
+      }
     };
     update();
     setInterval(update, 1000);
+  }
+
+  async function refreshIndiaStatus() {
+    try {
+      const st = await apiGet("/api/india/status");
+      state.indiaStatus = st;
+      if (Array.isArray(st.default_watchlist) && st.default_watchlist.length) {
+        const seen = new Set(state.indiaWatchlist);
+        for (const sym of st.default_watchlist) {
+          const clean = String(sym || "").trim().toUpperCase();
+          if (clean && !seen.has(clean)) {
+            seen.add(clean);
+            state.indiaWatchlist.push(clean);
+          }
+        }
+      }
+      const pill = $("india-status-pill");
+      if (pill) {
+        pill.classList.remove("status-india-live", "status-india-fallback");
+        pill.classList.add(st.session_active ? "status-india-live" : "status-india-fallback");
+      }
+      const modeEl = $("rail-kite-mode");
+      if (modeEl) modeEl.textContent = st.mode || (st.session_active ? "Kite Live" : "24/7 Fallback");
+      const phaseEl = $("rail-ist-phase");
+      if (phaseEl) {
+        const mkt = st.market || st.ist_market || {};
+        phaseEl.textContent = mkt.session || computeIstMarketClock().session;
+      }
+    } catch (_err) {
+      // Keep client-side IST clock active if endpoint is unreachable
+    }
   }
 
   async function refreshHealth() {
@@ -279,13 +418,91 @@
     return { symbol: first, view: "GP" };
   }
 
+  function setRegion(nextRegion, opts = {}) {
+    const region = nextRegion === "IN" ? "IN" : "US";
+    const changed = state.region !== region;
+    if (isIndiaSymbol(state.activeSymbol)) {
+      state.lastIndiaSymbol = state.activeSymbol;
+    } else if (state.activeSymbol) {
+      state.lastUsSymbol = state.activeSymbol;
+    }
+    state.region = region;
+
+    const btn = $("region-toggle-btn");
+    if (btn) {
+      btn.textContent = region === "IN" ? "IN / KITE" : "US / ALPACA";
+      btn.classList.toggle("region-in", region === "IN");
+    }
+
+    const usTabs = $("us-panel-tabs");
+    const inTabs = $("india-panel-tabs");
+    if (usTabs) usTabs.classList.toggle("hidden", region === "IN");
+    if (inTabs) inTabs.classList.toggle("hidden", region !== "IN");
+
+    const railTitle = $("rail-title");
+    if (railTitle) railTitle.textContent = region === "IN" ? "INDIA WATCHLIST" : "WATCHLIST TAPE";
+    const railUs = $("rail-us-meta");
+    const railIn = $("rail-in-meta");
+    if (railUs) railUs.classList.toggle("hidden", region === "IN");
+    if (railIn) railIn.classList.toggle("hidden", region !== "IN");
+
+    const kbdHint = $("kbd-panels-hint");
+    if (kbdHint) {
+      kbdHint.innerHTML =
+        region === "IN"
+          ? "<kbd>1</kbd>-<kbd>5</kbd> Kite Workspaces"
+          : "<kbd>1</kbd>-<kbd>7</kbd> Panels";
+    }
+
+    if (changed && !opts.keepSymbol) {
+      if (region === "IN" && !isIndiaSymbol(state.activeSymbol)) {
+        state.activeSymbol = state.lastIndiaSymbol || state.indiaWatchlist[0] || "NSE:RELIANCE";
+      } else if (region === "US" && isIndiaSymbol(state.activeSymbol)) {
+        state.activeSymbol = state.lastUsSymbol || "SPY";
+      }
+    }
+
+    renderWatchlist();
+    updateActiveSecurityHeader();
+  }
+
+  async function toggleRegion() {
+    const next = state.region === "IN" ? "US" : "IN";
+    setRegion(next);
+    if (next === "IN") {
+      refreshIndiaWatchlistQuotes();
+      const targetView = state.activeView.startsWith("IN_") || state.activeView === "GP" ? state.activeView : "GP";
+      await navigateTo(targetView);
+    } else {
+      const targetView = state.activeView.startsWith("IN_") ? "GP" : state.activeView;
+      await navigateTo(targetView);
+    }
+  }
+
   async function executeCommand(raw) {
+    const cleaned = String(raw || "").trim().toUpperCase();
+    if (cleaned === "REGION IN" || cleaned === ":IN" || cleaned === "KITE") {
+      setRegion("IN");
+      refreshIndiaWatchlistQuotes();
+      await navigateTo("GP");
+      return;
+    }
+    if (cleaned === "REGION US" || cleaned === ":US" || cleaned === "ALPACA") {
+      setRegion("US");
+      await navigateTo("GP");
+      return;
+    }
+
     const parsed = parseCommand(raw);
     if (!parsed) return;
 
     const symbolChanged = parsed.symbol && parsed.symbol !== state.activeSymbol;
     if (parsed.symbol && parsed.view !== "MACRO" && parsed.view !== "DESK") {
       state.activeSymbol = parsed.symbol;
+      if (isIndiaSymbol(parsed.symbol)) {
+        state.lastIndiaSymbol = parsed.symbol;
+        if (state.region !== "IN") setRegion("IN", { keepSymbol: true });
+      }
       ensureSymbolInWatchlist(parsed.symbol);
     }
     if (parsed.timeframe) {
@@ -300,6 +517,13 @@
   function ensureSymbolInWatchlist(symbol) {
     const norm = String(symbol || "").trim().toUpperCase();
     if (!norm) return;
+    if (isIndiaSymbol(norm)) {
+      if (!state.indiaWatchlist.includes(norm)) {
+        state.indiaWatchlist.unshift(norm);
+        renderWatchlist();
+      }
+      return;
+    }
     if (!state.watchlist.includes(norm)) {
       state.watchlist.unshift(norm);
       renderWatchlist();
@@ -339,15 +563,24 @@
     const countEl = $("watchlist-count");
     if (!container) return;
 
-    if (countEl) countEl.textContent = String(state.watchlist.length);
+    const list = state.region === "IN" ? state.indiaWatchlist : state.watchlist;
+    if (countEl) countEl.textContent = String(list.length);
     const held = getHeldSymbolsSet();
 
-    container.innerHTML = state.watchlist
+    container.innerHTML = list
       .map((sym) => {
+        const iq = state.indiaQuotes.get(sym);
         const q = state.quotes.get(sym) || {};
+        const isIn = isIndiaSymbol(sym);
+        const priceVal = iq && iq.last_price > 0 ? iq.last_price : q.price;
+        const chg = iq && iq.change_pct !== undefined ? iq.change_pct : q.changePct;
         const isActive = sym === state.activeSymbol;
-        const priceStr = q.price !== undefined ? formatPrice(q.price, sym) : "--";
-        const chg = q.changePct;
+        const priceStr =
+          priceVal !== undefined && priceVal !== null
+            ? isIn
+              ? formatInrPrice(priceVal)
+              : formatPrice(priceVal, sym)
+            : "--";
         const chgStr = chg !== undefined && chg !== null ? formatPct(chg, true) : "--";
         const chgClass = chg > 0 ? "pos" : chg < 0 ? "neg" : "muted";
         const posDot = held.has(sym)
@@ -393,7 +626,9 @@
     if (row) {
       const priceEl = row.querySelector(".watch-price");
       const chgEl = row.querySelector(".watch-chg");
-      if (priceEl) priceEl.textContent = formatPrice(numPrice, sym);
+      if (priceEl) {
+        priceEl.textContent = isIndiaSymbol(sym) ? formatInrPrice(numPrice) : formatPrice(numPrice, sym);
+      }
       if (chgEl) {
         chgEl.textContent = formatPct(changePct, true);
         chgEl.className = `watch-chg tabular-nums ${changePct > 0 ? "pos" : changePct < 0 ? "neg" : "muted"}`;
@@ -418,16 +653,31 @@
     const chgEl = $("active-change");
     if (symEl) symEl.textContent = state.activeSymbol;
 
+    const isIn = isIndiaSymbol(state.activeSymbol);
+    const iq = state.indiaQuotes.get(state.activeSymbol);
     const q = state.quotes.get(state.activeSymbol);
+    const priceVal = iq && iq.last_price > 0 ? iq.last_price : q ? q.price : undefined;
+    const chgPct = iq && iq.change_pct !== undefined ? iq.change_pct : q ? q.changePct : undefined;
+
     if (priceEl) {
-      priceEl.textContent = q && q.price !== undefined ? formatPrice(q.price, state.activeSymbol) : "--";
+      priceEl.textContent =
+        priceVal !== undefined
+          ? isIn
+            ? formatInrPrice(priceVal)
+            : formatPrice(priceVal, state.activeSymbol)
+          : "--";
     }
     if (chgEl) {
-      if (q && q.changePct !== undefined) {
-        const diff = q.openPrice ? q.price - q.openPrice : 0;
+      if (chgPct !== undefined) {
+        const diff =
+          iq && iq.change !== undefined
+            ? Number(iq.change)
+            : q && q.openPrice
+            ? q.price - q.openPrice
+            : 0;
         const sign = diff > 0 ? "+" : "";
-        chgEl.textContent = `${sign}${formatPrice(diff, state.activeSymbol)} (${formatPct(q.changePct, true)})`;
-        chgEl.className = `active-change tabular-nums ${q.changePct > 0 ? "pos" : q.changePct < 0 ? "neg" : "muted"}`;
+        chgEl.textContent = `${sign}${isIn ? formatPrice(diff, state.activeSymbol) : formatPrice(diff, state.activeSymbol)} (${formatPct(chgPct, true)})`;
+        chgEl.className = `active-change tabular-nums ${chgPct > 0 ? "pos" : chgPct < 0 ? "neg" : "muted"}`;
       } else {
         chgEl.textContent = "--";
         chgEl.className = "active-change tabular-nums muted";
@@ -901,6 +1151,13 @@
 
   async function loadGP() {
     initChart();
+    const sym = state.activeSymbol;
+    const isIndia = isIndiaSymbol(sym);
+    const drawer = $("gp-india-drawer");
+    if (drawer) {
+      drawer.classList.toggle("hidden", !isIndia);
+    }
+
     const container = $("gp-chart-container");
     if (chart && container && container.clientWidth > 0 && container.clientHeight > 0) {
       chart.applyOptions({
@@ -908,15 +1165,28 @@
         height: Math.floor(container.clientHeight),
       });
     }
-    const sym = state.activeSymbol;
     const tf = state.timeframe;
     const simParam = state.simMode ? "&sim=1" : "";
-    const url = `/api/bars/${encodeSymbolPath(sym)}?timeframe=${encodeURIComponent(tf)}&limit=300${simParam}`;
+    const url = isIndia
+      ? `/api/india/bars/${encodeSymbolPath(sym)}?timeframe=${encodeURIComponent(tf)}&days=180`
+      : `/api/bars/${encodeSymbolPath(sym)}?timeframe=${encodeURIComponent(tf)}&limit=300${simParam}`;
 
     setStatus(`LOADING ${sym} ${tf}...`);
     try {
-      const data = await apiGet(url);
+      const [data, quoteData] = await Promise.all([
+        apiGet(url),
+        isIndia ? apiGet(`/api/india/quote/${encodeSymbolPath(sym)}`).catch(() => null) : Promise.resolve(null),
+      ]);
       showWarnings("gp-warning-banner", data.warnings);
+
+      if (quoteData && quoteData.last_price > 0) {
+        state.indiaQuotes.set(sym, quoteData);
+        if (quoteData.kite_symbol) state.indiaQuotes.set(quoteData.kite_symbol, quoteData);
+        updateQuote(sym, quoteData.last_price, quoteData.prev_close || quoteData.open);
+      }
+      if (isIndia) {
+        renderGpIndiaDrawer(sym, quoteData);
+      }
 
       const srcEl = $("active-source-tag");
       if (srcEl) srcEl.textContent = data.source || (state.simMode ? "SIM" : "API");
@@ -961,12 +1231,16 @@
 
         const firstBar = bars[0];
         const lastBar = bars[bars.length - 1];
-        updateQuote(sym, lastBar.close, firstBar.open);
+        if (!quoteData || !quoteData.last_price) {
+          updateQuote(sym, lastBar.close, firstBar.open);
+        }
         updateOhlcReadout(lastBar);
       }
 
       renderPriceLineOverlays(sym, data.overlays || []);
-      sendWsSubscribe();
+      if (!isIndia) {
+        sendWsSubscribe();
+      }
       setStatus(`${sym} GP (${tf}) — ${bars.length} BARS`);
     } catch (err) {
       showWarnings("gp-warning-banner", [`Failed to load bars for ${sym}: ${err.message}`]);
@@ -2016,6 +2290,733 @@
     refreshHealth();
   }
 
+  // =========================================================================
+  // INDIA KITE TUI WORKSPACES: DEPTH, OPTION CHAIN, WATCHLIST, DRY-RUN ORDER
+  // =========================================================================
+  function renderDepthLadderHtml(quote, compact = false) {
+    const depth = (quote && quote.depth) || {};
+    const buys = Array.isArray(depth.buy) ? depth.buy.slice(0, 5) : [];
+    const sells = Array.isArray(depth.sell) ? depth.sell.slice(0, 5) : [];
+    if (!buys.length && !sells.length) {
+      return `
+        <div class="placeholder-box" style="padding:14px;font-size:11px">
+          5-level bid/ask depth requires an active <strong>Zerodha Kite</strong> session.<br />
+          <span class="muted">Run <code>kite auth login</code> in your terminal; OHLC &amp; bars remain active 24/7 via yfinance fallback.</span>
+        </div>
+      `;
+    }
+
+    let maxQty = 1;
+    for (const r of [...buys, ...sells]) {
+      const q = Number(r && r.quantity ? r.quantity : 0);
+      if (q > maxQty) maxQty = q;
+    }
+
+    const rowsHtml = [];
+    for (let i = 0; i < 5; i += 1) {
+      const b = buys[i] || {};
+      const s = sells[i] || {};
+      const bQty = Number(b.quantity || 0);
+      const sQty = Number(s.quantity || 0);
+      const bPct = Math.round((bQty / maxQty) * 100);
+      const sPct = Math.round((sQty / maxQty) * 100);
+      rowsHtml.push(`
+        <tr>
+          ${compact ? "" : `<td class="num muted">${b.orders ?? "--"}</td>`}
+          <td class="num">
+            <span class="depth-fill-bid" style="width:${bPct}%"></span>
+            ${bQty > 0 ? formatIndianQty(bQty) : "--"}
+          </td>
+          <td class="num pos">${b.price ? formatInrPrice(b.price) : "--"}</td>
+          <td class="num neg">${s.price ? formatInrPrice(s.price) : "--"}</td>
+          <td class="num">
+            ${sQty > 0 ? formatIndianQty(sQty) : "--"}
+            <span class="depth-fill-ask" style="width:${sPct}%"></span>
+          </td>
+          ${compact ? "" : `<td class="num muted">${s.orders ?? "--"}</td>`}
+        </tr>
+      `);
+    }
+
+    const buyTotal = buys.reduce((acc, r) => acc + Number(r.quantity || 0), 0);
+    const sellTotal = sells.reduce((acc, r) => acc + Number(r.quantity || 0), 0);
+
+    return `
+      <table class="depth-ladder">
+        <thead>
+          <tr>
+            ${compact ? "" : `<th class="num">ORD</th>`}
+            <th class="num">BID QTY</th>
+            <th class="num">BID</th>
+            <th class="num">ASK</th>
+            <th class="num">ASK QTY</th>
+            ${compact ? "" : `<th class="num">ORD</th>`}
+          </tr>
+        </thead>
+        <tbody>
+          ${rowsHtml.join("")}
+          <tr>
+            ${compact ? "" : "<td></td>"}
+            <td class="num pos"><strong>${formatIndianQty(buyTotal)}</strong></td>
+            <td class="num muted">TOTAL</td>
+            <td class="num muted">TOTAL</td>
+            <td class="num neg"><strong>${formatIndianQty(sellTotal)}</strong></td>
+            ${compact ? "" : "<td></td>"}
+          </tr>
+        </tbody>
+      </table>
+    `;
+  }
+
+  function renderGpIndiaDrawer(sym, quote) {
+    const qBox = $("gp-india-quote-box");
+    const dBox = $("gp-india-depth-box");
+    if (!qBox || !dBox) return;
+
+    if (!quote) {
+      qBox.innerHTML = `<div class="muted mono">Quote unavailable for ${escapeHtml(sym)}.</div>`;
+      dBox.innerHTML = renderDepthLadderHtml(null, true);
+      return;
+    }
+
+    const chgCls = quote.change > 0 ? "pos" : quote.change < 0 ? "neg" : "muted";
+    qBox.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:4px">
+        <strong class="amber">${escapeHtml(quote.kite_symbol || sym)}</strong>
+        <span class="status-chip">${escapeHtml(quote.source || "--")}</span>
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:6px">
+        <span style="font-size:16px;font-weight:800">${formatInrPrice(quote.last_price)}</span>
+        <span class="${chgCls}">${quote.change >= 0 ? "+" : ""}${formatPrice(quote.change, sym)} (${formatPct(quote.change_pct, true)})</span>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:3px 10px;font-size:10.5px;color:#94a3b8">
+        <div>O: <span class="mono">${formatInrPrice(quote.open)}</span></div>
+        <div>H: <span class="pos">${formatInrPrice(quote.high)}</span></div>
+        <div>L: <span class="neg">${formatInrPrice(quote.low)}</span></div>
+        <div>PC: <span class="mono">${formatInrPrice(quote.prev_close)}</span></div>
+        <div>VOL: <span class="amber">${formatIndianQty(quote.volume)}</span></div>
+        <div>CCY: <span class="mono">${escapeHtml(quote.currency || "INR")}</span></div>
+      </div>
+    `;
+    dBox.innerHTML = renderDepthLadderHtml(quote, true);
+  }
+
+  function buildRangeBarHtml(label, low, value, high) {
+    const l = Number(low);
+    const h = Number(high);
+    const v = Number(value);
+    if (!Number.isFinite(l) || !Number.isFinite(h) || h <= l) return "";
+    const pct = Math.max(0, Math.min(100, ((v - l) / (h - l)) * 100));
+    return `
+      <div class="range-bar-row">
+        <span class="muted">${escapeHtml(label)}</span>
+        <span>${formatInrPrice(l)}</span>
+        <div class="range-track"><div class="range-dot" style="left:${pct}%"></div></div>
+        <span class="align-right">${formatInrPrice(h)}</span>
+      </div>
+    `;
+  }
+
+  async function loadIndiaDepth() {
+    const sym = isIndiaSymbol(state.activeSymbol) ? state.activeSymbol : state.lastIndiaSymbol || "NSE:RELIANCE";
+    const label = $("depth-symbol-label");
+    if (label) label.textContent = sym;
+    const content = $("depth-content");
+    if (content) content.innerHTML = `<div class="placeholder-box">Loading 5-level depth &amp; quote for ${escapeHtml(sym)}...</div>`;
+
+    try {
+      const q = await apiGet(`/api/india/quote/${encodeSymbolPath(sym)}`);
+      state.indiaQuotes.set(sym, q);
+      if (q.kite_symbol) state.indiaQuotes.set(q.kite_symbol, q);
+      if (q.last_price > 0) updateQuote(sym, q.last_price, q.prev_close || q.open);
+
+      const chip = $("depth-source-chip");
+      if (chip) {
+        chip.textContent = q.source === "kite" ? "KITE LIVE" : "24/7 YFINANCE FALLBACK";
+        chip.className = `status-chip ${q.source === "kite" ? "ok" : "warn"}`;
+      }
+      showWarnings("depth-warnings", q.source === "kite" ? [] : ["Kite session inactive — 5-level depth ladder populates once logged in via `kite auth login`. OHLC & LTP are live via 24/7 fallback."]);
+
+      const chgCls = q.change > 0 ? "pos" : q.change < 0 ? "neg" : "muted";
+      const lc = q.lower_circuit_limit;
+      const uc = q.upper_circuit_limit;
+      const rangeHtml = [
+        buildRangeBarHtml("DAY", q.low, q.last_price, q.high),
+        lc && uc ? buildRangeBarHtml("LC/UC", lc, q.last_price, uc) : "",
+      ].join("");
+
+      if (content) {
+        content.innerHTML = `
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <div class="kpi-label">LAST TRADED PRICE</div>
+              <div class="kpi-value amber">${formatInrPrice(q.last_price)}</div>
+              <div class="kpi-sub ${chgCls}">${q.change >= 0 ? "+" : ""}${formatPrice(q.change, sym)} (${formatPct(q.change_pct, true)})</div>
+            </div>
+            <div class="kpi-card"><div class="kpi-label">OPEN / PREV CLOSE</div><div class="kpi-value">${formatInrPrice(q.open)}</div><div class="kpi-sub">PC: ${formatInrPrice(q.prev_close)}</div></div>
+            <div class="kpi-card"><div class="kpi-label">DAY HIGH / LOW</div><div class="kpi-value pos">${formatInrPrice(q.high)}</div><div class="kpi-sub neg">LOW: ${formatInrPrice(q.low)}</div></div>
+            <div class="kpi-card"><div class="kpi-label">VOLUME</div><div class="kpi-value">${formatIndianQty(q.volume)}</div><div class="kpi-sub">${escapeHtml(q.yf_symbol || "--")}</div></div>
+          </div>
+          <div class="depth-full-grid">
+            <div class="card">
+              <div class="card-header"><span>5-LEVEL BID / ASK MARKET DEPTH</span><span>${escapeHtml(q.kite_symbol || sym)}</span></div>
+              <div class="card-body">${renderDepthLadderHtml(q, false)}</div>
+            </div>
+            <div class="card">
+              <div class="card-header"><span>INTRADAY RANGE &amp; CIRCUIT BANDS</span><span>INR</span></div>
+              <div class="card-body">
+                ${rangeHtml || '<div class="muted mono">Range bands unavailable for current snapshot.</div>'}
+                <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">
+                  <button class="action-btn-sm" id="depth-to-chart-btn" type="button">[1] OPEN TRADING CHART</button>
+                  <button class="action-btn-sm" id="depth-to-chain-btn" type="button">[3] OPTION CHAIN</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        `;
+        const cBtn = $("depth-to-chart-btn");
+        if (cBtn) cBtn.addEventListener("click", () => navigateTo("GP"));
+        const ocBtn = $("depth-to-chain-btn");
+        if (ocBtn) ocBtn.addEventListener("click", () => navigateTo("IN_CHAIN"));
+      }
+      setStatus(`${sym} DEPTH LOADED`);
+    } catch (err) {
+      showWarnings("depth-warnings", [`Failed to load depth for ${sym}: ${err.message}`]);
+      if (content) content.innerHTML = `<div class="placeholder-box">Unable to fetch quote/depth for ${escapeHtml(sym)}.</div>`;
+    }
+  }
+
+  async function loadOptionChain() {
+    const content = $("oc-content");
+    if (content) {
+      content.innerHTML = `<div class="placeholder-box">Loading NFO/BFO Option Chain for ${escapeHtml(state.ocUnderlying)}...</div>`;
+    }
+
+    document.querySelectorAll(".oc-under-btn").forEach((b) => {
+      b.classList.toggle("active", b.getAttribute("data-underlying") === state.ocUnderlying);
+    });
+
+    try {
+      const data = await apiGet(
+        `/api/india/option-chain/${encodeURIComponent(state.ocUnderlying)}?strikes=${state.ocStrikes}`
+      );
+      state.ocData = data;
+      if (!data.ok && data.needs_login) {
+        showWarnings("oc-warnings", [data.hint || "Run `kite auth login` in your terminal for live NFO/BFO option chains."]);
+        if (content) {
+          content.innerHTML = `
+            <div class="placeholder-box">
+              <strong>Live Zerodha Kite Session Required for NFO / BFO Option Chains</strong><br /><br />
+              ${escapeHtml(data.hint || "Run `kite auth login` in your terminal, then click REFRESH.")}<br /><br />
+              <span class="muted">Spot equity/index charts, 24/7 watchlists, instrument search, and dry-run charge estimation work without login.</span>
+            </div>
+          `;
+        }
+        return;
+      }
+
+      if (!data.ok) {
+        showWarnings("oc-warnings", [data.error || "Option chain unavailable."]);
+        if (content) content.innerHTML = `<div class="placeholder-box">${escapeHtml(data.error || "No option chain data.")}</div>`;
+        return;
+      }
+
+      showWarnings("oc-warnings", []);
+      const rows = Array.isArray(data.strikes) ? data.strikes : Array.isArray(data.chain) ? data.chain : Array.isArray(data.rows) ? data.rows : [];
+      const spot = data.spot_price ?? data.spot ?? data.underlying_value;
+      const pcr = data.pcr ?? data.put_call_ratio;
+      const totalCallOi = rows.reduce((acc, r) => acc + Number((r.ce && r.ce.oi) ?? r.call_oi ?? 0), 0);
+      const totalPutOi = rows.reduce((acc, r) => acc + Number((r.pe && r.pe.oi) ?? r.put_oi ?? 0), 0);
+      const computedPcr = pcr !== undefined && pcr !== null ? Number(pcr) : totalCallOi > 0 ? totalPutOi / totalCallOi : null;
+      const atmStrike = data.atm_strike;
+
+      const bodyRows = rows.length
+        ? rows
+            .map((r) => {
+              const strike = r.strike ?? r.strike_price;
+              const ce = r.ce || {};
+              const pe = r.pe || {};
+              const ceSym = ce.tradingsymbol || `${state.ocUnderlying}${strike}CE`;
+              const peSym = pe.tradingsymbol || `${state.ocUnderlying}${strike}PE`;
+              const isAtm = atmStrike !== undefined && Number(strike) === Number(atmStrike);
+              const ceOi = ce.oi ?? r.call_oi ?? 0;
+              const peOi = pe.oi ?? r.put_oi ?? 0;
+              const ceLtp = ce.last_price ?? ce.ltp ?? r.call_ltp;
+              const peLtp = pe.last_price ?? pe.ltp ?? r.put_ltp;
+              const ceChg = ce.change_pct ?? ce.chg_pct;
+              const peChg = pe.change_pct ?? pe.chg_pct;
+              return `
+                <tr class="${isAtm ? "oc-atm-row" : ""}">
+                  <td class="num">${formatIndianQty(ceOi)}</td>
+                  <td class="num pos oc-leg-btn" data-oc-leg="${escapeHtml(ceSym)}" data-oc-ltp="${ceLtp ?? ""}" title="Preview BUY/SELL ${escapeHtml(ceSym)}">${ceLtp !== undefined && ceLtp !== null ? formatInrPrice(ceLtp) : "--"}</td>
+                  <td class="num ${Number(ceChg) >= 0 ? "pos" : "neg"}">${ceChg !== undefined && ceChg !== null ? formatPct(ceChg, true) : "--"}</td>
+                  <td class="oc-strike-cell">${formatIndianQty(strike)}${isAtm ? " ATM" : ""}</td>
+                  <td class="num ${Number(peChg) >= 0 ? "pos" : "neg"}">${peChg !== undefined && peChg !== null ? formatPct(peChg, true) : "--"}</td>
+                  <td class="num neg oc-leg-btn" data-oc-leg="${escapeHtml(peSym)}" data-oc-ltp="${peLtp ?? ""}" title="Preview BUY/SELL ${escapeHtml(peSym)}">${peLtp !== undefined && peLtp !== null ? formatInrPrice(peLtp) : "--"}</td>
+                  <td class="num">${formatIndianQty(peOi)}</td>
+                </tr>
+              `;
+            })
+            .join("")
+        : `<tr><td colspan="7" class="muted" style="text-align:center;padding:14px">No strike rows returned.</td></tr>`;
+
+      if (content) {
+        content.innerHTML = `
+          <div class="kpi-grid">
+            <div class="kpi-card"><div class="kpi-label">UNDERLYING SPOT</div><div class="kpi-value amber">${spot ? formatInrPrice(spot) : "--"}</div><div class="kpi-sub">${escapeHtml(data.underlying || state.ocUnderlying)}</div></div>
+            <div class="kpi-card"><div class="kpi-label">EXPIRY</div><div class="kpi-value">${escapeHtml(data.expiry || "--")}</div><div class="kpi-sub">${rows.length} STRIKES</div></div>
+            <div class="kpi-card"><div class="kpi-label">PUT-CALL RATIO (PCR)</div><div class="kpi-value ${computedPcr && computedPcr >= 1 ? "pos" : "amber"}">${computedPcr !== null ? computedPcr.toFixed(2) : "--"}</div><div class="kpi-sub">WINDOW OI RATIO</div></div>
+            <div class="kpi-card"><div class="kpi-label">TOTAL CALL / PUT OI</div><div class="kpi-value">${formatCompactNumber(totalCallOi)} / ${formatCompactNumber(totalPutOi)}</div><div class="kpi-sub">CLICK LTP TO DRY-RUN LEG</div></div>
+          </div>
+          <div class="card">
+            <div class="card-header"><span>${escapeHtml(state.ocUnderlying)} OPTION CHAIN LADDER</span><span>EXP: ${escapeHtml(data.expiry || "--")}</span></div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th class="num">${state.ocOiLots ? "CALL OI LOTS" : "CALL OI"}</th>
+                    <th class="num">CALL LTP</th>
+                    <th class="num">CHG %</th>
+                    <th style="text-align:center">STRIKE</th>
+                    <th class="num">CHG %</th>
+                    <th class="num">PUT LTP</th>
+                    <th class="num">${state.ocOiLots ? "PUT OI LOTS" : "PUT OI"}</th>
+                  </tr>
+                </thead>
+                <tbody>${bodyRows}</tbody>
+              </table>
+            </div>
+          </div>
+        `;
+
+        content.querySelectorAll("[data-oc-leg]").forEach((cell) => {
+          cell.addEventListener("click", () => {
+            const legSym = cell.getAttribute("data-oc-leg");
+            const legLtp = cell.getAttribute("data-oc-ltp");
+            const exch = state.ocUnderlying === "SENSEX" || state.ocUnderlying === "BANKEX" ? "BFO" : "NFO";
+            openDryRunOrder(`${exch}:${legSym}`, "BUY", {
+              price: legLtp ? Number(legLtp) : undefined,
+              product: "NRML",
+            });
+          });
+        });
+      }
+      setStatus(`${state.ocUnderlying} OPTION CHAIN LOADED`);
+    } catch (err) {
+      showWarnings("oc-warnings", [`Option chain error: ${err.message}`]);
+    }
+  }
+
+  async function refreshIndiaWatchlistQuotes() {
+    const syms = state.indiaWatchlist.slice(0, 12);
+    await Promise.all(
+      syms.map(async (sym) => {
+        try {
+          const q = await apiGet(`/api/india/quote/${encodeSymbolPath(sym)}`);
+          if (q && q.last_price > 0) {
+            state.indiaQuotes.set(sym, q);
+            if (q.kite_symbol) state.indiaQuotes.set(q.kite_symbol, q);
+            updateQuote(sym, q.last_price, q.prev_close || q.open);
+          }
+        } catch (_err) {
+          // ignore individual failure
+        }
+      })
+    );
+    renderWatchlist();
+  }
+
+  async function loadIndiaWatchlist() {
+    const content = $("inwatch-content");
+    if (content) content.innerHTML = `<div class="placeholder-box">Refreshing Indian Market Watchlist...</div>`;
+
+    await refreshIndiaWatchlistQuotes();
+    const chip = $("inwatch-mode-chip");
+    if (chip) {
+      const live = Boolean(state.indiaStatus && state.indiaStatus.session_active);
+      chip.textContent = live ? "KITE LIVE" : "24/7 YFINANCE FALLBACK";
+      chip.className = `status-chip ${live ? "ok" : "warn"}`;
+    }
+    renderIndiaWatchlistTable();
+  }
+
+  function renderIndiaWatchlistTable(searchResults = null, searchQuery = "") {
+    const content = $("inwatch-content");
+    if (!content) return;
+
+    const watchRows = state.indiaWatchlist
+      .map((sym) => {
+        const q = state.indiaQuotes.get(sym) || {};
+        const chg = q.change_pct;
+        const chgCls = chg > 0 ? "pos" : chg < 0 ? "neg" : "muted";
+        return `
+          <tr>
+            <td class="amber"><strong>${escapeHtml(sym)}</strong></td>
+            <td class="num">${q.last_price ? formatInrPrice(q.last_price) : "--"}</td>
+            <td class="num ${chgCls}">${q.change !== undefined ? `${q.change >= 0 ? "+" : ""}${formatPrice(q.change, sym)}` : "--"}</td>
+            <td class="num ${chgCls}">${chg !== undefined ? formatPct(chg, true) : "--"}</td>
+            <td class="num">${q.high ? formatInrPrice(q.high) : "--"}</td>
+            <td class="num">${q.low ? formatInrPrice(q.low) : "--"}</td>
+            <td class="num">${q.volume ? formatIndianQty(q.volume) : "--"}</td>
+            <td class="muted">${escapeHtml(q.source || "--")}</td>
+            <td>
+              <button class="action-btn-sm" data-in-act="chart" data-sym="${escapeHtml(sym)}" type="button">CHART</button>
+              <button class="action-btn-sm" data-in-act="depth" data-sym="${escapeHtml(sym)}" type="button">DEPTH</button>
+              <button class="btn-buy-sm" data-in-act="buy" data-sym="${escapeHtml(sym)}" type="button">B</button>
+              <button class="btn-sell-sm" data-in-act="sell" data-sym="${escapeHtml(sym)}" type="button">S</button>
+            </td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    let searchCardHtml = "";
+    if (Array.isArray(searchResults)) {
+      const sRows = searchResults.length
+        ? searchResults
+            .map((item) => {
+              const exch = item.exchange || "NSE";
+              const tsym = item.tradingsymbol || item.symbol || "";
+              const fullSym = tsym.includes(":") ? tsym : `${exch}:${tsym}`;
+              return `
+                <tr>
+                  <td class="amber"><strong>${escapeHtml(fullSym)}</strong></td>
+                  <td>${escapeHtml(item.name || "--")}</td>
+                  <td>${escapeHtml(item.instrument_type || item.segment || "--")}</td>
+                  <td class="num">${escapeHtml(String(item.lot_size ?? 1))}</td>
+                  <td class="num">${escapeHtml(String(item.tick_size ?? 0.05))}</td>
+                  <td>
+                    <button class="action-btn-sm" data-in-act="chart" data-sym="${escapeHtml(fullSym)}" type="button">ADD &amp; CHART</button>
+                    <button class="btn-buy-sm" data-in-act="buy" data-sym="${escapeHtml(fullSym)}" type="button">DRY-RUN B</button>
+                  </td>
+                </tr>
+              `;
+            })
+            .join("")
+        : `<tr><td colspan="6" class="muted" style="text-align:center;padding:12px">No instruments matched "${escapeHtml(searchQuery)}".</td></tr>`;
+
+      searchCardHtml = `
+        <div class="card">
+          <div class="card-header"><span>INSTRUMENT SEARCH RESULTS: "${escapeHtml(searchQuery)}"</span><span>${searchResults.length} MATCHES</span></div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>SYMBOL</th><th>NAME</th><th>TYPE</th><th class="num">LOT</th><th class="num">TICK</th><th>ACTIONS</th></tr></thead>
+              <tbody>${sRows}</tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    }
+
+    content.innerHTML = `
+      ${searchCardHtml}
+      <div class="card">
+        <div class="card-header"><span>INDIA DEFAULT &amp; ACTIVE WATCHLIST (INR)</span><span>${state.indiaWatchlist.length} SYMBOLS</span></div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>SYMBOL</th><th class="num">LTP</th><th class="num">CHG</th><th class="num">CHG %</th>
+                <th class="num">HIGH</th><th class="num">LOW</th><th class="num">VOLUME</th><th>SOURCE</th><th>ACTIONS</th>
+              </tr>
+            </thead>
+            <tbody>${watchRows}</tbody>
+          </table>
+        </div>
+      </div>
+    `;
+
+    content.querySelectorAll("[data-in-act]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const act = btn.getAttribute("data-in-act");
+        const sym = btn.getAttribute("data-sym");
+        if (!sym) return;
+        state.activeSymbol = sym;
+        state.lastIndiaSymbol = sym;
+        if (state.region !== "IN") setRegion("IN", { keepSymbol: true });
+        ensureSymbolInWatchlist(sym);
+        if (act === "chart") navigateTo("GP");
+        else if (act === "depth") navigateTo("IN_DEPTH");
+        else if (act === "buy") openDryRunOrder(sym, "BUY");
+        else if (act === "sell") openDryRunOrder(sym, "SELL");
+      });
+    });
+  }
+
+  async function searchIndiaInstruments() {
+    const input = $("inwatch-search-input");
+    const exchEl = $("inwatch-exch-select");
+    const q = input ? input.value.trim() : "";
+    const exchange = exchEl ? exchEl.value : "NSE";
+    try {
+      const data = await apiGet(
+        `/api/india/search?q=${encodeURIComponent(q)}&exchange=${encodeURIComponent(exchange)}`
+      );
+      renderIndiaWatchlistTable(data.results || [], q || "*");
+      setStatus(`INDIA SEARCH: ${(data.results || []).length} MATCHES`);
+    } catch (err) {
+      showWarnings("inwatch-warnings", [`Search failed: ${err.message}`]);
+    }
+  }
+
+  function openDryRunOrder(symbol, side = "BUY", opts = {}) {
+    const cleanSym = String(symbol || state.activeSymbol || "NSE:RELIANCE").trim().toUpperCase();
+    let exchange = "NSE";
+    let tsym = cleanSym;
+    if (cleanSym.includes(":")) {
+      const parts = cleanSym.split(":", 2);
+      exchange = parts[0] || "NSE";
+      tsym = parts[1] || "RELIANCE";
+    } else if (cleanSym.endsWith(".BO")) {
+      exchange = "BSE";
+      tsym = cleanSym.slice(0, -3);
+    } else if (cleanSym.endsWith(".NS")) {
+      exchange = "NSE";
+      tsym = cleanSym.slice(0, -3);
+    }
+
+    state.activeSymbol = `${exchange}:${tsym}`;
+    state.lastIndiaSymbol = state.activeSymbol;
+    if (state.region !== "IN") setRegion("IN", { keepSymbol: true });
+    state.orderSide = String(side || "BUY").toUpperCase() === "SELL" ? "SELL" : "BUY";
+
+    const exchInput = $("ord-exchange");
+    const symInput = $("ord-symbol");
+    const priceInput = $("ord-price");
+    const prodInput = $("ord-product");
+    const lbl = $("order-symbol-label");
+
+    if (exchInput) exchInput.value = exchange;
+    if (symInput) symInput.value = tsym;
+    if (lbl) lbl.textContent = `${exchange}:${tsym}`;
+    if (prodInput && opts.product) prodInput.value = opts.product;
+
+    const q = state.indiaQuotes.get(`${exchange}:${tsym}`) || state.indiaQuotes.get(cleanSym);
+    const seedPrice = opts.price ?? (q && q.last_price ? q.last_price : null);
+    if (priceInput && seedPrice) priceInput.value = Number(seedPrice).toFixed(2);
+
+    syncOrderSideButtons();
+    navigateTo("IN_ORDER");
+  }
+
+  function syncOrderSideButtons() {
+    document.querySelectorAll("[data-ord-side]").forEach((btn) => {
+      const s = btn.getAttribute("data-ord-side");
+      btn.classList.remove("active-buy", "active-sell");
+      if (s === state.orderSide) {
+        btn.classList.add(s === "BUY" ? "active-buy" : "active-sell");
+      }
+    });
+  }
+
+  async function submitIndiaOrderPreview(e) {
+    if (e) e.preventDefault();
+    const exchange = ($("ord-exchange") && $("ord-exchange").value) || "NSE";
+    const tradingsymbol = (($("ord-symbol") && $("ord-symbol").value) || "").trim().toUpperCase();
+    const order_type = ($("ord-type") && $("ord-type").value) || "LIMIT";
+    const quantity = Number(($("ord-qty") && $("ord-qty").value) || 1);
+    const priceRaw = $("ord-price") ? $("ord-price").value.trim() : "";
+    const triggerRaw = $("ord-trigger") ? $("ord-trigger").value.trim() : "";
+    const product = ($("ord-product") && $("ord-product").value) || "CNC";
+    const validity = ($("ord-validity") && $("ord-validity").value) || "DAY";
+    const variety = ($("ord-variety") && $("ord-variety").value) || "regular";
+
+    const reviewBody = $("india-order-review-body");
+    if (reviewBody) reviewBody.innerHTML = `<div class="placeholder-box">Computing dry-run preview &amp; Indian statutory charges...</div>`;
+
+    try {
+      const resp = await apiPost("/api/india/order-preview", {
+        exchange,
+        tradingsymbol,
+        transaction_type: state.orderSide,
+        order_type,
+        quantity,
+        price: priceRaw ? Number(priceRaw) : null,
+        trigger_price: triggerRaw ? Number(triggerRaw) : null,
+        product,
+        validity,
+        variety,
+      });
+
+      showWarnings("order-warnings", resp.warnings || []);
+      const chg = resp.charges || {};
+      const mgn = resp.margin || {};
+      const sideCls = resp.transaction_type === "SELL" ? "neg" : "pos";
+
+      if (reviewBody) {
+        reviewBody.innerHTML = `
+          <div class="kpi-grid" style="margin-bottom:10px">
+            <div class="kpi-card">
+              <div class="kpi-label">EST. ORDER VALUE</div>
+              <div class="kpi-value amber">${formatInrPrice(resp.estimated_value_inr)}</div>
+              <div class="kpi-sub ${sideCls}">${escapeHtml(resp.transaction_type)} ${formatIndianQty(resp.quantity)} ${escapeHtml(resp.symbol)}</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">EST. MARGIN REQUIRED</div>
+              <div class="kpi-value">${mgn.total !== undefined ? formatInrPrice(mgn.total) : formatInrPrice(resp.estimated_value_inr)}</div>
+              <div class="kpi-sub">${escapeHtml(resp.mode || "dry_run")}</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">TOTAL STATUTORY CHARGES</div>
+              <div class="kpi-value">${chg.total !== undefined ? formatInrPrice(chg.total) : "--"}</div>
+              <div class="kpi-sub">SUBMITTED: ${resp.submitted ? "YES" : "NO (DRY-RUN)"}</div>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>CHARGE / PARAMETER</th><th class="num">AMOUNT / VALUE</th></tr></thead>
+              <tbody>
+                <tr><td>Order Type / Product / Validity</td><td class="num">${escapeHtml(resp.order_type)} / ${escapeHtml(resp.product)} / ${escapeHtml(resp.validity)}</td></tr>
+                <tr><td>Brokerage</td><td class="num">${chg.brokerage !== undefined ? formatInrPrice(chg.brokerage) : "--"}</td></tr>
+                <tr><td>STT / CTT</td><td class="num">${chg.stt !== undefined ? formatInrPrice(chg.stt) : "--"}</td></tr>
+                <tr><td>Exchange Transaction Charge</td><td class="num">${chg.exchange_txn !== undefined ? formatInrPrice(chg.exchange_txn) : "--"}</td></tr>
+                <tr><td>SEBI Turnover Fee</td><td class="num">${chg.sebi !== undefined ? formatInrPrice(chg.sebi) : "--"}</td></tr>
+                <tr><td>Stamp Duty</td><td class="num">${chg.stamp_duty !== undefined ? formatInrPrice(chg.stamp_duty) : "--"}</td></tr>
+                <tr><td>GST (18%)</td><td class="num">${chg.gst !== undefined ? formatInrPrice(chg.gst) : "--"}</td></tr>
+              </tbody>
+            </table>
+          </div>
+        `;
+      }
+      setStatus(`DRY-RUN PREVIEW READY: ${resp.symbol}`);
+    } catch (err) {
+      showWarnings("order-warnings", [`Order preview failed: ${err.message}`]);
+      if (reviewBody) reviewBody.innerHTML = `<div class="placeholder-box">Dry-run preview error: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  // =========================================================================
+  // INSTRUMENT COMMAND PALETTE (Ctrl+K or /)
+  // =========================================================================
+  function closeCommandPalette() {
+    const pal = $("cmd-palette");
+    if (pal) {
+      pal.classList.add("hidden");
+      pal.innerHTML = "";
+    }
+    state.paletteItems = [];
+    state.paletteIndex = -1;
+  }
+
+  function renderCommandPalette() {
+    const pal = $("cmd-palette");
+    if (!pal) return;
+    if (!state.paletteItems.length) {
+      pal.classList.add("hidden");
+      pal.innerHTML = "";
+      return;
+    }
+
+    pal.classList.remove("hidden");
+    pal.innerHTML = state.paletteItems
+      .map((item, idx) => {
+        const isSel = idx === state.paletteIndex;
+        return `
+          <div class="cmd-palette-item${isSel ? " selected" : ""}" data-pal-idx="${idx}" role="option" aria-selected="${isSel}">
+            <div style="display:flex;align-items:center;gap:8px;min-width:0">
+              <span class="cmd-palette-sym">${escapeHtml(item.label)}</span>
+              <span class="cmd-palette-desc">${escapeHtml(item.desc || "")}</span>
+            </div>
+            <span class="cmd-palette-tag ${item.india ? "india" : ""}">${escapeHtml(item.tag || "")}</span>
+          </div>
+        `;
+      })
+      .join("");
+
+    pal.querySelectorAll("[data-pal-idx]").forEach((row) => {
+      row.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        const idx = Number(row.getAttribute("data-pal-idx"));
+        const picked = state.paletteItems[idx];
+        if (picked) runPaletteItem(picked);
+      });
+    });
+  }
+
+  async function runPaletteItem(item) {
+    closeCommandPalette();
+    const goInput = $("go-input");
+    if (goInput) {
+      goInput.value = item.command;
+      goInput.blur();
+    }
+    await executeCommand(item.command);
+  }
+
+  async function refreshPaletteMatches(rawQuery) {
+    const q = String(rawQuery || "").trim().toUpperCase();
+    const items = [];
+
+    // 1. Matching US & India watchlist symbols
+    const allSyms = [...state.watchlist, ...state.indiaWatchlist];
+    const seen = new Set();
+    for (const sym of allSyms) {
+      if (seen.has(sym)) continue;
+      seen.add(sym);
+      if (!q || sym.includes(q)) {
+        const isIn = isIndiaSymbol(sym);
+        items.push({
+          label: sym,
+          desc: isIn ? "Indian Market Chart & 5-Level Depth" : "US / Crypto Chart",
+          tag: isIn ? "INDIA" : "US/ALPACA",
+          india: isIn,
+          command: `${sym} GP`,
+        });
+      }
+      if (items.length >= 6) break;
+    }
+
+    // 2. Quick workspace commands
+    const cmds = [
+      { label: "DEPTH", desc: "Kite 5-Level Bid/Ask Market Depth & Quote", tag: "KITE [2]", india: true, command: "DEPTH" },
+      { label: "CHAIN", desc: "NFO/BFO Option Chain OI & PCR Ladder", tag: "KITE [3]", india: true, command: "CHAIN" },
+      { label: "INWATCH", desc: "India Watchlist & Instrument Search", tag: "KITE [4]", india: true, command: "INWATCH" },
+      { label: "ORDER", desc: "Dry-Run Order Ticket & Statutory Charges", tag: "KITE [5]", india: true, command: "ORDER" },
+      { label: "REGION IN", desc: "Switch to IN / Zerodha Kite Mode", tag: "MODE", india: true, command: "REGION IN" },
+      { label: "REGION US", desc: "Switch to US / Alpaca Mode", tag: "MODE", india: false, command: "REGION US" },
+    ];
+    for (const c of cmds) {
+      if (!q || c.label.includes(q) || c.desc.toUpperCase().includes(q)) {
+        items.push(c);
+      }
+    }
+
+    // 3. Live offline Kite instrument search for non-empty queries
+    if (q.length >= 2) {
+      let exch = "";
+      let searchQ = q;
+      if (q.includes(":")) {
+        const parts = q.split(":", 2);
+        exch = parts[0];
+        searchQ = parts[1];
+      }
+      try {
+        const data = await apiGet(
+          `/api/india/search?q=${encodeURIComponent(searchQ)}&exchange=${encodeURIComponent(exch)}`
+        );
+        for (const row of (data.results || []).slice(0, 6)) {
+          const full = `${row.exchange || "NSE"}:${row.tradingsymbol || ""}`;
+          if (!seen.has(full)) {
+            seen.add(full);
+            items.unshift({
+              label: full,
+              desc: row.name || row.instrument_type || "Indian Instrument",
+              tag: `${row.exchange || "NSE"}`,
+              india: true,
+              command: `${full} GP`,
+            });
+          }
+        }
+      } catch (_err) {
+        // ignore search errors while typing
+      }
+    }
+
+    state.paletteItems = items.slice(0, 12);
+    state.paletteIndex = state.paletteItems.length ? 0 : -1;
+    renderCommandPalette();
+  }
+
   async function navigateTo(view, _opts = {}) {
     if (!VALID_VIEWS.has(view)) return;
     state.activeView = view;
@@ -2055,6 +3056,20 @@
       case "DESK":
         await loadDeskState(true);
         break;
+      case "IN_DEPTH":
+        await loadIndiaDepth();
+        break;
+      case "IN_CHAIN":
+        await loadOptionChain();
+        break;
+      case "IN_WATCH":
+        await loadIndiaWatchlist();
+        break;
+      case "IN_ORDER":
+        if (!$("ord-symbol").value.trim()) {
+          openDryRunOrder(state.activeSymbol, state.orderSide);
+        }
+        break;
       default:
         break;
     }
@@ -2064,31 +3079,77 @@
   // EVENT WIRING & BOOTSTRAP
   // =========================================================================
   function bindEvents() {
-    // <GO> Command Bar
+    // <GO> Command Bar & Instrument Command Palette
     const goForm = $("go-form");
     const goInput = $("go-input");
     if (goForm && goInput) {
       goForm.addEventListener("submit", (e) => {
         e.preventDefault();
         const cmd = goInput.value;
+        closeCommandPalette();
         if (cmd.trim()) {
           executeCommand(cmd);
           goInput.select();
         }
       });
+
+      goInput.addEventListener("focus", () => {
+        refreshPaletteMatches(goInput.value);
+      });
+
+      goInput.addEventListener("input", () => {
+        if (state.paletteTimer) clearTimeout(state.paletteTimer);
+        state.paletteTimer = setTimeout(() => {
+          refreshPaletteMatches(goInput.value);
+        }, 120);
+      });
+
+      goInput.addEventListener("blur", () => {
+        setTimeout(closeCommandPalette, 150);
+      });
+
+      goInput.addEventListener("keydown", (e) => {
+        if (!state.paletteItems.length) return;
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          state.paletteIndex = (state.paletteIndex + 1) % state.paletteItems.length;
+          renderCommandPalette();
+        } else if (e.key === "ArrowUp") {
+          e.preventDefault();
+          state.paletteIndex = (state.paletteIndex - 1 + state.paletteItems.length) % state.paletteItems.length;
+          renderCommandPalette();
+        } else if (e.key === "Enter" && state.paletteIndex >= 0 && !goInput.value.includes(" ")) {
+          const picked = state.paletteItems[state.paletteIndex];
+          if (picked && goInput.value.trim() === "") {
+            e.preventDefault();
+            runPaletteItem(picked);
+          }
+        }
+      });
     }
 
-    // Global keyboard shortcuts (Ctrl+K, /, Esc, 1-7 panel hotkeys)
+    // Region Toggle (US / Alpaca vs IN / Zerodha Kite)
+    const regionBtn = $("region-toggle-btn");
+    if (regionBtn) {
+      regionBtn.addEventListener("click", toggleRegion);
+    }
+
+    // Global keyboard shortcuts (Ctrl+K, /, Esc, 1-7/1-5 workspace hotkeys, b/s dry-run)
     document.addEventListener("keydown", (e) => {
       const target = e.target;
       const inInput =
-        target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable);
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         if (goInput) {
           goInput.focus();
           goInput.select();
+          refreshPaletteMatches(goInput.value);
         }
         return;
       }
@@ -2098,28 +3159,56 @@
         if (goInput) {
           goInput.focus();
           goInput.select();
+          refreshPaletteMatches(goInput.value);
         }
         return;
       }
 
-      if (e.key === "Escape" && inInput) {
-        target.blur();
+      if (e.key === "Escape") {
+        closeCommandPalette();
+        if (inInput) target.blur();
         return;
       }
 
       if (!inInput && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        const hotkeyMap = {
-          "1": "GP",
-          "2": "FA",
-          "3": "FILINGS",
-          "4": "NEWS",
-          "5": "AI",
-          "6": "MACRO",
-          "7": "DESK",
-        };
-        if (hotkeyMap[e.key]) {
-          e.preventDefault();
-          navigateTo(hotkeyMap[e.key]);
+        if (state.region === "IN") {
+          const indiaHotkeys = {
+            "1": "GP",
+            "2": "IN_DEPTH",
+            "3": "IN_CHAIN",
+            "4": "IN_WATCH",
+            "5": "IN_ORDER",
+          };
+          if (indiaHotkeys[e.key]) {
+            e.preventDefault();
+            navigateTo(indiaHotkeys[e.key]);
+            return;
+          }
+          if (e.key === "b" || e.key === "B") {
+            e.preventDefault();
+            openDryRunOrder(state.activeSymbol, "BUY");
+            return;
+          }
+          if (e.key === "s" || e.key === "S") {
+            e.preventDefault();
+            openDryRunOrder(state.activeSymbol, "SELL");
+            return;
+          }
+        } else {
+          const hotkeyMap = {
+            "1": "GP",
+            "2": "FA",
+            "3": "FILINGS",
+            "4": "NEWS",
+            "5": "AI",
+            "6": "MACRO",
+            "7": "DESK",
+          };
+          if (hotkeyMap[e.key]) {
+            e.preventDefault();
+            navigateTo(hotkeyMap[e.key]);
+            return;
+          }
         }
       }
     });
@@ -2140,10 +3229,82 @@
         const sym = row.getAttribute("data-symbol");
         if (!sym) return;
         state.activeSymbol = sym;
+        if (isIndiaSymbol(sym)) state.lastIndiaSymbol = sym;
+        else state.lastUsSymbol = sym;
         const nextView =
           state.activeView === "MACRO" || state.activeView === "DESK" ? "GP" : state.activeView;
         navigateTo(nextView);
       });
+    }
+
+    // GP India drawer & Depth workspace quick actions
+    const gpExpandBtn = $("gp-depth-expand-btn");
+    if (gpExpandBtn) gpExpandBtn.addEventListener("click", () => navigateTo("IN_DEPTH"));
+    const gpQuickBuy = $("gp-quick-buy-btn");
+    if (gpQuickBuy) gpQuickBuy.addEventListener("click", () => openDryRunOrder(state.activeSymbol, "BUY"));
+    const gpQuickSell = $("gp-quick-sell-btn");
+    if (gpQuickSell) gpQuickSell.addEventListener("click", () => openDryRunOrder(state.activeSymbol, "SELL"));
+    const gpQuickChain = $("gp-quick-chain-btn");
+    if (gpQuickChain) gpQuickChain.addEventListener("click", () => navigateTo("IN_CHAIN"));
+
+    const depthBuyBtn = $("depth-buy-btn");
+    if (depthBuyBtn) depthBuyBtn.addEventListener("click", () => openDryRunOrder(state.activeSymbol, "BUY"));
+    const depthSellBtn = $("depth-sell-btn");
+    if (depthSellBtn) depthSellBtn.addEventListener("click", () => openDryRunOrder(state.activeSymbol, "SELL"));
+    const depthRefreshBtn = $("depth-refresh-btn");
+    if (depthRefreshBtn) depthRefreshBtn.addEventListener("click", loadIndiaDepth);
+
+    // Option chain controls
+    document.querySelectorAll(".oc-under-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.ocUnderlying = btn.getAttribute("data-underlying") || "NIFTY";
+        loadOptionChain();
+      });
+    });
+    const ocStrikes = $("oc-strikes-select");
+    if (ocStrikes) {
+      ocStrikes.addEventListener("change", () => {
+        state.ocStrikes = Number(ocStrikes.value) || 10;
+        loadOptionChain();
+      });
+    }
+    const ocLotsBtn = $("oc-oi-lots-btn");
+    if (ocLotsBtn) {
+      ocLotsBtn.addEventListener("click", () => {
+        state.ocOiLots = !state.ocOiLots;
+        ocLotsBtn.classList.toggle("active", state.ocOiLots);
+        ocLotsBtn.textContent = state.ocOiLots ? "OI: LOTS" : "OI: QTY";
+        loadOptionChain();
+      });
+    }
+    const ocRefreshBtn = $("oc-refresh-btn");
+    if (ocRefreshBtn) ocRefreshBtn.addEventListener("click", loadOptionChain);
+
+    // India Watchlist & Search controls
+    const inWatchSearchBtn = $("inwatch-search-btn");
+    if (inWatchSearchBtn) inWatchSearchBtn.addEventListener("click", searchIndiaInstruments);
+    const inWatchSearchInput = $("inwatch-search-input");
+    if (inWatchSearchInput) {
+      inWatchSearchInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          searchIndiaInstruments();
+        }
+      });
+    }
+    const inWatchRefreshBtn = $("inwatch-refresh-btn");
+    if (inWatchRefreshBtn) inWatchRefreshBtn.addEventListener("click", loadIndiaWatchlist);
+
+    // Dry-run order ticket controls
+    document.querySelectorAll("[data-ord-side]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.orderSide = btn.getAttribute("data-ord-side") || "BUY";
+        syncOrderSideButtons();
+      });
+    });
+    const indiaOrderForm = $("india-order-form");
+    if (indiaOrderForm) {
+      indiaOrderForm.addEventListener("submit", submitIndiaOrderPreview);
     }
 
     // Timeframe buttons
@@ -2243,12 +3404,14 @@
     }
 
     await refreshHealth();
+    await refreshIndiaStatus();
     await loadDeskState(false);
     connectWebSocket();
     await loadGP();
 
-    // Periodic background refresh for health & read-only desk mirror
+    // Periodic background refresh for health, India status & read-only desk mirror
     state.healthTimer = setInterval(refreshHealth, 15000);
+    state.indiaTimer = setInterval(refreshIndiaStatus, 30000);
     state.deskTimer = setInterval(() => loadDeskState(false), 15000);
   }
 

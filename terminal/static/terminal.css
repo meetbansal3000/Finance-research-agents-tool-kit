@@ -146,9 +146,14 @@ th,
   color: var(--text-muted);
 }
 
-.go-form {
+.go-wrap {
+  position: relative;
   flex: 1;
   max-width: 720px;
+}
+
+.go-form {
+  width: 100%;
   display: flex;
   align-items: center;
   background: #080b10;
@@ -157,6 +162,65 @@ th,
   height: 30px;
   overflow: hidden;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.cmd-palette {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  max-height: 340px;
+  overflow-y: auto;
+  background: #0f141e;
+  border: 1px solid var(--amber);
+  border-radius: 4px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.72);
+  z-index: 60;
+}
+
+.cmd-palette-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-bottom: 1px solid rgba(31, 41, 55, 0.65);
+  cursor: pointer;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.cmd-palette-item:hover,
+.cmd-palette-item.selected {
+  background: rgba(245, 158, 11, 0.16);
+}
+
+.cmd-palette-sym {
+  font-weight: 800;
+  color: var(--amber);
+}
+
+.cmd-palette-desc {
+  color: var(--text-muted);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cmd-palette-tag {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 2px;
+  border: 1px solid var(--border-strong);
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.cmd-palette-tag.india {
+  border-color: rgba(56, 189, 248, 0.45);
+  color: var(--blue);
+  background: rgba(56, 189, 248, 0.1);
 }
 
 .go-form:focus-within {
@@ -1204,7 +1268,356 @@ th,
   }
   .news-grid,
   .bull-bear-grid,
-  .ai-tearsheet-top {
+  .ai-tearsheet-top,
+  .order-grid,
+  .depth-full-grid {
     grid-template-columns: 1fr;
   }
+  .gp-split-layout {
+    flex-direction: column;
+  }
+  .gp-india-drawer {
+    width: 100%;
+    border-left: none;
+    border-top: 1px solid var(--border);
+  }
+}
+
+/* =========================================================================
+   INDIA / ZERODHA KITE TUI WORKSPACE EXTENSIONS
+   ========================================================================= */
+.region-pill {
+  background: rgba(56, 189, 248, 0.12);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: var(--blue);
+}
+
+.region-pill.region-in {
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.55);
+  color: var(--green);
+}
+
+.status-india-live {
+  border-color: rgba(16, 185, 129, 0.45);
+  color: var(--green);
+}
+
+.status-india-live .status-dot {
+  background: var(--green);
+  box-shadow: 0 0 6px var(--green);
+}
+
+.status-india-fallback {
+  border-color: rgba(245, 158, 11, 0.45);
+  color: var(--amber);
+}
+
+.status-india-fallback .status-dot {
+  background: var(--amber);
+}
+
+.gp-split-layout {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+
+.gp-india-drawer {
+  width: 340px;
+  flex-shrink: 0;
+  background: var(--surface);
+  border-left: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 10px;
+  background: #0f141e;
+  border-bottom: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 800;
+  color: var(--amber);
+  letter-spacing: 0.06em;
+}
+
+.drawer-quote-box {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.drawer-depth-box {
+  flex: 1;
+  padding: 8px 10px;
+  min-height: 0;
+}
+
+.drawer-actions {
+  display: flex;
+  gap: 6px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--border);
+  background: #0d1119;
+}
+
+.btn-buy-sm {
+  background: var(--green-dim);
+  color: var(--green);
+  border: 1px solid rgba(16, 185, 129, 0.5);
+  border-radius: 2px;
+  padding: 4px 8px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.btn-buy-sm:hover {
+  background: rgba(16, 185, 129, 0.28);
+}
+
+.btn-sell-sm {
+  background: var(--red-dim);
+  color: var(--red);
+  border: 1px solid rgba(239, 68, 68, 0.5);
+  border-radius: 2px;
+  padding: 4px 8px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.btn-sell-sm:hover {
+  background: rgba(239, 68, 68, 0.28);
+}
+
+/* 5-Level Market Depth Ladder */
+.depth-ladder {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.depth-ladder th {
+  padding: 4px 5px;
+  color: var(--text-dim);
+  font-size: 9.5px;
+  text-transform: uppercase;
+  border-bottom: 1px solid var(--border-strong);
+}
+
+.depth-ladder td {
+  padding: 4px 5px;
+  border-bottom: 1px solid rgba(31, 41, 55, 0.5);
+  position: relative;
+}
+
+.depth-bar-bg {
+  position: relative;
+  display: inline-block;
+  width: 100%;
+}
+
+.depth-fill-bid {
+  background: rgba(16, 185, 129, 0.22);
+  height: 14px;
+  display: inline-block;
+  vertical-align: middle;
+}
+
+.depth-fill-ask {
+  background: rgba(239, 68, 68, 0.22);
+  height: 14px;
+  display: inline-block;
+  vertical-align: middle;
+}
+
+.depth-full-grid {
+  display: grid;
+  grid-template-columns: 1.2fr 1fr;
+  gap: 12px;
+}
+
+.range-bar-row {
+  display: grid;
+  grid-template-columns: 56px 76px 1fr 76px;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.range-track {
+  position: relative;
+  height: 6px;
+  background: #1f2937;
+  border-radius: 3px;
+}
+
+.range-dot {
+  position: absolute;
+  top: -3px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--amber);
+  transform: translateX(-50%);
+}
+
+/* Option Chain */
+.oc-under-btn {
+  background: var(--surface-alt);
+  color: var(--text-muted);
+  border: 1px solid var(--border-strong);
+  border-radius: 2px;
+  padding: 3px 8px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.oc-under-btn.active {
+  background: var(--amber-dim);
+  border-color: var(--amber);
+  color: var(--amber);
+}
+
+.oc-strike-cell {
+  background: #0d121c;
+  font-weight: 800;
+  text-align: center;
+  color: var(--amber);
+}
+
+.oc-atm-row td {
+  background: rgba(245, 158, 11, 0.12);
+  border-top: 1px solid rgba(245, 158, 11, 0.45);
+  border-bottom: 1px solid rgba(245, 158, 11, 0.45);
+}
+
+.oc-leg-btn {
+  cursor: pointer;
+}
+
+.oc-leg-btn:hover {
+  text-decoration: underline;
+  color: var(--amber);
+}
+
+/* Inputs, Selects & Dry-Run Order Form */
+.kite-select,
+.kite-input {
+  background: #080b10;
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: 2px;
+  padding: 4px 8px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  outline: none;
+}
+
+.kite-select:focus,
+.kite-input:focus {
+  border-color: var(--amber);
+}
+
+.dryrun-badge {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 800;
+  padding: 2px 7px;
+  border-radius: 2px;
+  background: rgba(245, 158, 11, 0.18);
+  color: var(--amber);
+  border: 1px solid rgba(245, 158, 11, 0.55);
+}
+
+.order-grid {
+  display: grid;
+  grid-template-columns: 1.05fr 1fr;
+  gap: 12px;
+  align-items: start;
+}
+
+.kite-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.form-row-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.form-row-3 {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+}
+
+.field-label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--text-muted);
+  letter-spacing: 0.06em;
+}
+
+.seg-group {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+}
+
+.seg-btn {
+  padding: 5px 8px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border-strong);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 800;
+  border-radius: 2px;
+  cursor: pointer;
+}
+
+.seg-btn.active-buy {
+  background: var(--green-dim);
+  border-color: var(--green);
+  color: var(--green);
+}
+
+.seg-btn.active-sell {
+  background: var(--red-dim);
+  border-color: var(--red);
+  color: var(--red);
+}
+
+.form-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-top: 4px;
 }

@@ -829,11 +829,69 @@ def format_alpaca_command_bar_html(alpaca_status: dict) -> str:
     )
 
 
+@st.cache_data(ttl=30, show_spinner=False)
+def _cached_fetch_kite_status(timeout_seconds: float = 2.5) -> dict:
+    """Short-TTL (30s) cached Zerodha Kite CLI & IST market status with strict timeout."""
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+
+    def _fetch() -> dict:
+        from views.india_kite_tab import get_kite_ui_status
+
+        return get_kite_ui_status()
+
+    pool = ThreadPoolExecutor(max_workers=1)
+    fut = pool.submit(_fetch)
+    try:
+        res = fut.result(timeout=max(0.5, float(timeout_seconds)))
+        if isinstance(res, dict):
+            return res
+    except FuturesTimeoutError:
+        pool.shutdown(wait=False, cancel_futures=True)
+        return {
+            "installed": False,
+            "version": None,
+            "session_active": False,
+            "mode": "24/7 Public NSE/BSE Fallback",
+            "ist_market": {"is_open": False, "session": "UNKNOWN", "ist_time": ""},
+            "login_hint": "Run `kite auth login` in your terminal.",
+            "error": f"Timed out after {float(timeout_seconds):.1f}s",
+        }
+    except Exception as exc:
+        pool.shutdown(wait=False, cancel_futures=True)
+        return {
+            "installed": False,
+            "version": None,
+            "session_active": False,
+            "mode": "24/7 Public NSE/BSE Fallback",
+            "ist_market": {"is_open": False, "session": "UNKNOWN", "ist_time": ""},
+            "login_hint": "Run `kite auth login` in your terminal.",
+            "error": str(exc),
+        }
+    finally:
+        pool.shutdown(wait=False)
+
+    return {
+        "installed": False,
+        "version": None,
+        "session_active": False,
+        "mode": "24/7 Public NSE/BSE Fallback",
+        "ist_market": {"is_open": False, "session": "UNKNOWN", "ist_time": ""},
+        "login_hint": "Run `kite auth login` in your terminal.",
+        "error": "",
+    }
+
+
+def get_kite_status(timeout_seconds: float = 2.5) -> dict:
+    """Resolve Zerodha Kite CLI & 24/7 Indian fallback status safely."""
+    return _cached_fetch_kite_status(timeout_seconds=timeout_seconds)
+
+
 def _refresh_live_market_caches() -> None:
     """Clear Streamlit quote/price caches and disk quote cache entries on user refresh."""
     for fn_name in (
         "get_cached_fast_quotes",
         "_cached_fetch_alpaca_paper_account",
+        "_cached_fetch_kite_status",
         "get_dcf_company_profile",
         "load_historical_prices",
         "get_agent_and_market_prediction",
@@ -1126,6 +1184,7 @@ if "pending_page" in st.session_state:
 NAV_CHOICES = [
     "Executive Summary",
     "Live Terminal (V3)",
+    "Indian Markets & Kite",
     "My Portfolio & Positions",
     "Desk Risk & Attribution (V2)",
     "Coverage & Screening",
@@ -1396,6 +1455,18 @@ try:
 except Exception:
     pass
 
+try:
+    _sb_kite = get_kite_status()
+    if _sb_kite.get("session_active"):
+        _k_ver = html.escape(str(_sb_kite.get("version") or "CLI"))
+        st.sidebar.caption(f"🇮🇳 Zerodha Kite: **Live Kite** (`{_k_ver}`)")
+    elif _sb_kite.get("installed"):
+        st.sidebar.caption("🟡 Zerodha Kite: **24/7 Fallback** (`kite auth login`)")
+    else:
+        st.sidebar.caption("⚪ Zerodha Kite: **24/7 Fallback**")
+except Exception:
+    pass
+
 
 # =============================================================================
 # GLOBAL TOP COMMAND BAR (Always Visible Active Ticker, Live Quote & Paper Equity)
@@ -1471,6 +1542,9 @@ if "Executive Summary" in nav_choice:
 elif "Live Terminal (V3)" in nav_choice:
     from views.live_terminal_tab import render_live_terminal_tab
     render_live_terminal_tab(active_ticker=st.session_state.get("active_ticker", "SPY"))
+elif "Indian Markets & Kite" in nav_choice:
+    from views.india_kite_tab import render_india_kite_tab
+    render_india_kite_tab(render_tab_info_guide=render_tab_info_guide)
 elif "My Portfolio & Positions" in nav_choice:
     from views.market_overview_views import render_my_portfolio
     render_my_portfolio(_VIEW_CTX)

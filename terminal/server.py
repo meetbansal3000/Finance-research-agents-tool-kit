@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 
 from terminal.cache import SQLiteTTLCache
 from terminal.config import TerminalConfig, get_config
@@ -21,7 +22,15 @@ from terminal.providers.alpaca_feed import AlpacaMarketProvider
 from terminal.providers.edgar_provider import EdgarProvider
 from terminal.providers.finnhub_feed import FinnhubProvider
 from terminal.providers.fred_provider import FredProvider
+from terminal.providers.kite_feed import KiteMarketProvider
 from terminal.research_bridge import ResearchBridge
+from tools.india_market import (
+    INDIA_DEFAULT_WATCHLIST,
+    INDIA_EXCHANGES,
+    HybridIndiaMarketService,
+    to_kite_symbol,
+)
+from tools.kite_cli_client import KiteCLIClient, KiteCLIError
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +58,90 @@ async def _call_maybe_async(fn: Any, *args: Any, **kwargs: Any) -> Any:
     return result
 
 
+async def _call_sync_or_async(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    """Invoke an async function directly or offload a sync function to a worker thread."""
+    if asyncio.iscoroutinefunction(fn):
+        return await fn(*args, **kwargs)
+    result = await asyncio.to_thread(fn, *args, **kwargs)
+    if asyncio.iscoroutine(result):
+        return await result
+    return result
+
+
+class IndiaOrderPreviewRequest(BaseModel):
+    """Strictly dry-run Indian market order preview payload (never submits live)."""
+
+    exchange: str = Field(default="NSE")
+    tradingsymbol: Optional[str] = Field(default=None)
+    symbol: Optional[str] = Field(default=None)
+    transaction_type: Optional[str] = Field(default=None)
+    side: Optional[str] = Field(default=None)
+    order_type: str = Field(default="LIMIT")
+    quantity: int = Field(default=1, ge=1)
+    product: str = Field(default="CNC")
+    price: Optional[float] = Field(default=None)
+    trigger_price: Optional[float] = Field(default=None)
+    validity: str = Field(default="DAY")
+    variety: str = Field(default="regular")
+    market_protection: Optional[int] = Field(default=None)
+    tag: Optional[str] = Field(default=None)
+    confirm: bool = Field(default=False, description="Ignored: preview endpoint is strictly dry-run.")
+
+
+def _estimate_indian_statutory_charges(
+    *,
+    exchange: str,
+    tradingsymbol: str,
+    transaction_type: str,
+    product: str,
+    quantity: int,
+    price: float,
+) -> Dict[str, Any]:
+    """Compute a transparent fallback estimate of Indian brokerage & statutory charges."""
+    notional = max(0.0, float(quantity) * max(0.0, float(price)))
+    exch = exchange.upper()
+    prod = product.upper()
+    side = transaction_type.upper()
+    is_option = exch in {"NFO", "BFO"} and (tradingsymbol.endswith("CE") or tradingsymbol.endswith("PE"))
+
+    if exch in {"NFO", "BFO"}:
+        brokerage = 20.0 if notional > 0 else 0.0
+    elif prod in {"CNC", "MTF"}:
+        brokerage = 0.0
+    else:
+        brokerage = min(20.0, notional * 0.0003)
+
+    if prod in {"CNC", "MTF"} and exch in {"NSE", "BSE"}:
+        stt = notional * 0.001
+    elif exch in {"NSE", "BSE"}:
+        stt = notional * 0.00025 if side == "SELL" else 0.0
+    elif is_option:
+        stt = notional * 0.001 if side == "SELL" else 0.0
+    else:
+        stt = notional * 0.0002 if side == "SELL" else 0.0
+
+    exch_rate = 0.0000297 if exch == "NSE" else (0.0000375 if exch == "BSE" else (0.0003503 if is_option else 0.0000173))
+    exchange_txn = notional * exch_rate
+    sebi = notional * 0.000001
+    if side == "BUY":
+        stamp_rate = 0.00015 if (prod in {"CNC", "MTF"} and exch in {"NSE", "BSE"}) else 0.00003
+        stamp_duty = notional * stamp_rate
+    else:
+        stamp_duty = 0.0
+
+    gst = 0.18 * (brokerage + exchange_txn + sebi)
+    total = brokerage + stt + exchange_txn + sebi + stamp_duty + gst
+    return {
+        "brokerage": round(brokerage, 2),
+        "stt": round(stt, 2),
+        "exchange_txn": round(exchange_txn, 2),
+        "sebi": round(sebi, 4),
+        "stamp_duty": round(stamp_duty, 2),
+        "gst": round(gst, 2),
+        "total": round(total, 2),
+    }
+
+
 def create_app(
     config: Optional[TerminalConfig] = None,
     cache: Optional[SQLiteTTLCache] = None,
@@ -60,6 +153,9 @@ def create_app(
     fred_provider: Optional[FredProvider] = None,
     alpaca_provider: Optional[AlpacaMarketProvider] = None,
     static_dir: Optional[Path] = None,
+    india_market_service: Optional[HybridIndiaMarketService] = None,
+    kite_provider: Optional[KiteMarketProvider] = None,
+    kite_client: Optional[KiteCLIClient] = None,
 ) -> FastAPI:
     """Create and configure the Meridian Terminal FastAPI application."""
     cfg = config or get_config()
@@ -82,6 +178,14 @@ def create_app(
         db_path=Path(cfg.cache_db),
         deep_researcher_url=getattr(cfg, "deep_researcher_url", None),
         deep_researcher_timeout=getattr(cfg, "deep_researcher_timeout", None),
+    )
+
+    kite_cli = kite_client or getattr(india_market_service, "kite_client", None) or KiteCLIClient()
+    india_service = india_market_service or HybridIndiaMarketService(kite_client=kite_cli)
+    kite_prov = kite_provider or KiteMarketProvider(
+        market_service=india_service,
+        config=cfg,
+        cache=shared_cache,
     )
 
     resolved_static_dir = Path(static_dir) if static_dir is not None else STATIC_DIR
@@ -118,6 +222,9 @@ def create_app(
     fastapi_app.state.finnhub_provider = finnhub
     fastapi_app.state.fred_provider = fred
     fastapi_app.state.alpaca_provider = alpaca
+    fastapi_app.state.kite_client = kite_cli
+    fastapi_app.state.india_market_service = india_service
+    fastapi_app.state.kite_provider = kite_prov
 
     fastapi_app.mount(
         "/static",
@@ -316,6 +423,265 @@ def create_app(
             "latest": _to_jsonable(latest),
             "history": _to_jsonable(history),
         }
+
+    # ---------------------------------------------------------------------
+    # INDIAN MARKET & ZERODHA KITE ROUTES (READ-ONLY + DRY-RUN ONLY)
+    # ---------------------------------------------------------------------
+    @fastapi_app.get("/api/india/status")
+    async def api_india_status() -> Dict[str, Any]:
+        status_payload = await _call_sync_or_async(india_service.status)
+        result = dict(status_payload) if isinstance(status_payload, dict) else {"status": status_payload}
+        result.setdefault("default_watchlist", list(INDIA_DEFAULT_WATCHLIST))
+        result.setdefault("exchanges", list(INDIA_EXCHANGES))
+        return _to_jsonable(result)
+
+    @fastapi_app.get("/api/india/search")
+    async def api_india_search(
+        q: str = Query(default=""),
+        exchange: Optional[str] = Query(default="NSE"),
+        limit: int = Query(default=20, ge=1, le=100),
+    ) -> Dict[str, Any]:
+        exch_filter = exchange.strip().upper() if exchange and exchange.strip() else None
+        results = await _call_sync_or_async(
+            india_service.search_instruments,
+            q,
+            exchange=exch_filter,
+            limit=limit,
+        )
+        rows = list(results) if isinstance(results, list) else []
+        return {
+            "query": q,
+            "exchange": exch_filter,
+            "count": len(rows),
+            "results": _to_jsonable(rows),
+        }
+
+    @fastapi_app.get("/api/india/quote/{symbol:path}")
+    async def api_india_quote(symbol: str) -> Dict[str, Any]:
+        clean = str(symbol or "").strip()
+        if not clean:
+            raise HTTPException(status_code=400, detail="Symbol must not be empty.")
+        quote = await _call_sync_or_async(india_service.get_quote, clean)
+        return _to_jsonable(quote)
+
+    @fastapi_app.get("/api/india/bars/{symbol:path}")
+    async def api_india_bars(
+        symbol: str,
+        timeframe: str = Query(default="1D"),
+        days: int = Query(default=180, ge=1, le=3650),
+        limit: Optional[int] = Query(default=None, ge=1, le=5000),
+    ) -> Dict[str, Any]:
+        clean = str(symbol or "").strip()
+        if not clean:
+            raise HTTPException(status_code=400, detail="Symbol must not be empty.")
+        effective_limit = limit if limit is not None else (
+            days if timeframe.strip().upper() == "1D" else max(60, min(days * 25, 2000))
+        )
+        try:
+            payload = await _call_maybe_async(
+                kite_prov.get_bars,
+                clean,
+                timeframe=timeframe,
+                limit=effective_limit,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        result = dict(payload) if isinstance(payload, dict) else {"bars": []}
+        result["days"] = days
+        return _to_jsonable(result)
+
+    @fastapi_app.get("/api/india/option-chain/{underlying:path}")
+    async def api_india_option_chain(
+        underlying: str,
+        expiry: Optional[str] = Query(default=None),
+        strikes: int = Query(default=10, ge=1, le=50),
+    ) -> Dict[str, Any]:
+        clean = str(underlying or "").strip()
+        if not clean:
+            raise HTTPException(status_code=400, detail="Underlying must not be empty.")
+        chain = await _call_sync_or_async(
+            india_service.get_option_chain,
+            clean,
+            expiry=expiry,
+            strikes=strikes,
+        )
+        return _to_jsonable(chain)
+
+    @fastapi_app.post("/api/india/order-preview")
+    async def api_india_order_preview(payload: IndiaOrderPreviewRequest) -> Dict[str, Any]:
+        raw_sym = (payload.tradingsymbol or payload.symbol or "").strip().upper()
+        if not raw_sym:
+            raise HTTPException(status_code=400, detail="tradingsymbol or symbol is required.")
+
+        if ":" in raw_sym:
+            exch_part, tsym_part = raw_sym.split(":", 1)
+            exchange = exch_part.strip() or (payload.exchange or "NSE").strip().upper()
+            tradingsymbol = tsym_part.strip()
+        else:
+            exchange = (payload.exchange or "NSE").strip().upper()
+            tradingsymbol = raw_sym
+
+        if not tradingsymbol:
+            raise HTTPException(status_code=400, detail="tradingsymbol must not be empty.")
+
+        side = (payload.transaction_type or payload.side or "BUY").strip().upper()
+        if side not in {"BUY", "SELL"}:
+            raise HTTPException(status_code=400, detail=f"Invalid transaction_type: {side}")
+
+        otype = payload.order_type.strip().upper()
+        if otype not in {"MARKET", "LIMIT", "SL", "SL-M"}:
+            raise HTTPException(status_code=400, detail=f"Invalid order_type: {otype}")
+
+        product = payload.product.strip().upper()
+        validity = payload.validity.strip().upper()
+        variety = payload.variety.strip().lower()
+        kite_sym = to_kite_symbol(f"{exchange}:{tradingsymbol}")
+
+        warnings: List[str] = []
+        if payload.confirm:
+            warnings.append("Live --confirm is forbidden on /api/india/order-preview; forced dry-run only.")
+
+        status_info = await _call_sync_or_async(india_service.status)
+        session_active = bool(isinstance(status_info, dict) and status_info.get("session_active"))
+
+        ref_price = float(payload.price) if payload.price is not None and payload.price > 0 else 0.0
+        if ref_price <= 0:
+            try:
+                q = await _call_sync_or_async(india_service.get_quote, kite_sym)
+                if isinstance(q, dict) and float(q.get("last_price") or 0.0) > 0:
+                    ref_price = float(q["last_price"])
+            except Exception:
+                ref_price = 0.0
+
+        est_value = round(ref_price * payload.quantity, 2)
+        order_spec: Dict[str, Any] = {
+            "exchange": exchange,
+            "tradingsymbol": tradingsymbol,
+            "transaction_type": side,
+            "variety": variety,
+            "product": product,
+            "order_type": otype,
+            "quantity": payload.quantity,
+            "validity": validity,
+        }
+        if payload.price is not None:
+            order_spec["price"] = float(payload.price)
+        if payload.trigger_price is not None:
+            order_spec["trigger_price"] = float(payload.trigger_price)
+
+        if session_active:
+            try:
+                preview_res = await _call_sync_or_async(
+                    kite_cli.preview_order,
+                    exchange=exchange,
+                    tradingsymbol=tradingsymbol,
+                    transaction_type=side,
+                    order_type=otype,
+                    quantity=payload.quantity,
+                    product=product,
+                    price=payload.price,
+                    trigger_price=payload.trigger_price,
+                    validity=validity,
+                    variety=variety,
+                    market_protection=payload.market_protection,
+                    tag=payload.tag,
+                )
+                margins_res: Any = {}
+                charges_res: Any = {}
+                try:
+                    margins_res = await _call_sync_or_async(kite_cli.calculate_order_margins, [order_spec])
+                except Exception as exc:
+                    warnings.append(f"Margin calculation unavailable: {exc}")
+                try:
+                    charges_res = await _call_sync_or_async(kite_cli.calculate_order_charges, [order_spec])
+                except Exception as exc:
+                    warnings.append(f"Charges calculation unavailable: {exc}")
+
+                fallback_charges = _estimate_indian_statutory_charges(
+                    exchange=exchange,
+                    tradingsymbol=tradingsymbol,
+                    transaction_type=side,
+                    product=product,
+                    quantity=payload.quantity,
+                    price=ref_price,
+                )
+                margin_summary = (
+                    margins_res[0]
+                    if isinstance(margins_res, list) and margins_res
+                    else (margins_res if isinstance(margins_res, dict) else {"total": est_value})
+                )
+                charge_summary = (
+                    charges_res[0]
+                    if isinstance(charges_res, list) and charges_res
+                    else (charges_res if isinstance(charges_res, dict) and charges_res else fallback_charges)
+                )
+                return _to_jsonable(
+                    {
+                        "ok": True,
+                        "dry_run": True,
+                        "submitted": False,
+                        "needs_login": False,
+                        "mode": "kite_dry_run",
+                        "symbol": kite_sym,
+                        "exchange": exchange,
+                        "tradingsymbol": tradingsymbol,
+                        "transaction_type": side,
+                        "order_type": otype,
+                        "quantity": payload.quantity,
+                        "product": product,
+                        "price": payload.price,
+                        "trigger_price": payload.trigger_price,
+                        "validity": validity,
+                        "variety": variety,
+                        "estimated_value_inr": est_value,
+                        "preview": preview_res,
+                        "margin": margin_summary,
+                        "charges": charge_summary,
+                        "warnings": warnings,
+                    }
+                )
+            except KiteCLIError as exc:
+                warnings.append(f"Kite CLI dry-run fallback ({exc.error_type}): {exc.message}")
+            except Exception as exc:
+                warnings.append(f"Kite CLI dry-run fallback: {exc}")
+
+        if not session_active:
+            warnings.append("Kite session inactive — showing offline dry-run preview & estimated Indian statutory charges. Run `kite auth login` for live Kite margin/brokerage preview.")
+
+        fallback_charges = _estimate_indian_statutory_charges(
+            exchange=exchange,
+            tradingsymbol=tradingsymbol,
+            transaction_type=side,
+            product=product,
+            quantity=payload.quantity,
+            price=ref_price,
+        )
+        return _to_jsonable(
+            {
+                "ok": True,
+                "dry_run": True,
+                "submitted": False,
+                "needs_login": True,
+                "mode": "offline_dry_run_estimate",
+                "symbol": kite_sym,
+                "exchange": exchange,
+                "tradingsymbol": tradingsymbol,
+                "transaction_type": side,
+                "order_type": otype,
+                "quantity": payload.quantity,
+                "product": product,
+                "price": payload.price,
+                "trigger_price": payload.trigger_price,
+                "validity": validity,
+                "variety": variety,
+                "estimated_value_inr": est_value,
+                "preview": {"dry_run": True, "order": order_spec},
+                "margin": {"total": est_value},
+                "charges": fallback_charges,
+                "warnings": warnings,
+            }
+        )
 
     @fastapi_app.websocket("/ws/market")
     async def ws_market(websocket: WebSocket, sim: int = Query(default=0)) -> None:
