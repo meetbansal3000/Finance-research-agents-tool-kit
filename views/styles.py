@@ -130,9 +130,8 @@ def apply_dashboard_styles() -> None:
             gap: 2px !important;
         }
 
-        section[data-testid="stSidebar"] [data-testid="stRadioOption"],
-        section[data-testid="stSidebar"] .e1dm8mpf1,
-        section[data-testid="stSidebar"] .e1dm8mpf2,
+        /* Option item / row */
+        section[data-testid="stSidebar"] label[data-testid="stRadioOption"],
         section[data-testid="stSidebar"] [role="radiogroup"] label {
             display: flex !important;
             align-items: center !important;
@@ -147,9 +146,17 @@ def apply_dashboard_styles() -> None:
             box-sizing: border-box !important;
         }
 
+        /* Keep flex layout on Streamlit 1.68 inner row wrapper */
+        section[data-testid="stSidebar"] label[data-testid="stRadioOption"] > div {
+            display: flex !important;
+            align-items: center !important;
+            gap: 10px !important;
+            width: 100% !important;
+        }
+
+        /* Unselected Label Text */
         section[data-testid="stSidebar"] [data-testid="stRadioOption"] p,
         section[data-testid="stSidebar"] [data-testid="stRadioOption"] span,
-        section[data-testid="stSidebar"] .e1dm8mpf2 p,
         section[data-testid="stSidebar"] [role="radiogroup"] label div[data-testid="stMarkdownContainer"] p,
         section[data-testid="stSidebar"] [role="radiogroup"] label span {
             color: var(--text-secondary) !important;
@@ -159,45 +166,56 @@ def apply_dashboard_styles() -> None:
             line-height: 1.35 !important;
         }
 
-        section[data-testid="stSidebar"] [data-testid="stRadioOption"]:hover,
-        section[data-testid="stSidebar"] .e1dm8mpf2:hover,
+        /* Hover state for unselected */
+        section[data-testid="stSidebar"] label[data-testid="stRadioOption"]:hover,
         section[data-testid="stSidebar"] [role="radiogroup"] label:hover {
             background: var(--bg-elevated) !important;
         }
 
-        section[data-testid="stSidebar"] [data-testid="stRadioOption"]:hover p,
-        section[data-testid="stSidebar"] .e1dm8mpf2:hover p,
+        section[data-testid="stSidebar"] label[data-testid="stRadioOption"]:hover p,
         section[data-testid="stSidebar"] [role="radiogroup"] label:hover div[data-testid="stMarkdownContainer"] p {
             color: #FFFFFF !important;
         }
 
-        /* Subtle radio indicator */
-        section[data-testid="stSidebar"] .e1dm8mpf4,
-        section[data-testid="stSidebar"] [data-testid="stRadioOption"] div:first-child > div:first-child,
-        section[data-testid="stSidebar"] [role="radiogroup"] label div[data-testid="stWidgetSelection"] > div,
-        section[data-testid="stSidebar"] [role="radiogroup"] label > div:first-child > div {
-            border-color: var(--border-strong) !important;
+        /* Single Hollow Circle for Unselected */
+        section[data-testid="stSidebar"] label[data-testid="stRadioOption"] > div > div:first-child {
+            border: 1.5px solid var(--border-strong) !important;
             background-color: transparent !important;
             width: 12px !important;
             height: 12px !important;
             min-width: 12px !important;
             max-width: 12px !important;
             border-radius: 50% !important;
-            border-width: 1.5px !important;
-            border-style: solid !important;
-            margin-right: 9px !important;
+            box-shadow: none !important;
+            transition: border-color 0.12s ease, background-color 0.12s ease !important;
+            margin: 0 !important;
+            padding: 0 !important;
+            flex-shrink: 0 !important;
+            box-sizing: border-box !important;
             display: flex !important;
             align-items: center !important;
             justify-content: center !important;
+            position: relative !important;
         }
 
-        section[data-testid="stSidebar"] .e1dm8mpf5 {
+        section[data-testid="stSidebar"] label[data-testid="stRadioOption"]:hover > div > div:first-child {
+            border-color: rgba(255, 255, 255, 0.55) !important;
+        }
+
+        /* Reset and hide inner dot when unselected */
+        section[data-testid="stSidebar"] label[data-testid="stRadioOption"] > div > div:first-child > div {
             display: none !important;
+            width: 0 !important;
+            height: 0 !important;
+            border: none !important;
+            margin: 0 !important;
+            padding: 0 !important;
+            background: transparent !important;
+            box-shadow: none !important;
         }
 
-        section[data-testid="stSidebar"] [data-testid="stRadioOption"]:has(input:checked),
-        section[data-testid="stSidebar"] .e1dm8mpf1:has(input:checked),
-        section[data-testid="stSidebar"] .e1dm8mpf2:has(input:checked),
+        /* ACTIVE / SELECTED ROW */
+        section[data-testid="stSidebar"] label[data-testid="stRadioOption"]:has(input:checked),
         section[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked),
         section[data-testid="stSidebar"] .meridian-active-nav {
             background: var(--bg-subtle) !important;
@@ -205,23 +223,28 @@ def apply_dashboard_styles() -> None:
             border-radius: 6px !important;
         }
 
-        section[data-testid="stSidebar"] [data-testid="stRadioOption"]:has(input:checked) p,
-        section[data-testid="stSidebar"] .e1dm8mpf2:has(input:checked) p,
+        section[data-testid="stSidebar"] label[data-testid="stRadioOption"]:has(input:checked) p,
         section[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) div[data-testid="stMarkdownContainer"] p,
         section[data-testid="stSidebar"] .meridian-active-nav p {
             color: #FFFFFF !important;
             font-weight: 600 !important;
         }
 
-        section[data-testid="stSidebar"] [data-testid="stRadioOption"]:has(input:checked) .e1dm8mpf4,
-        section[data-testid="stSidebar"] .e1dm8mpf2:has(input:checked) .e1dm8mpf4,
-        section[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) div[data-testid="stWidgetSelection"] > div,
-        section[data-testid="stSidebar"] .meridian-active-nav .e1dm8mpf4 {
+        /* ACTIVE Radio Circle */
+        section[data-testid="stSidebar"] label[data-testid="stRadioOption"]:has(input:checked) > div > div:first-child {
             border-color: var(--status-green) !important;
             background-color: var(--status-green) !important;
-            position: relative !important;
         }
 
+        section[data-testid="stSidebar"] label[data-testid="stRadioOption"]:has(input:checked) > div > div:first-child > div {
+            display: block !important;
+            width: 5px !important;
+            height: 5px !important;
+            min-width: 5px !important;
+            min-height: 5px !important;
+            border-radius: 50% !important;
+            background: #FFFFFF !important;
+        }
         section[data-testid="stSidebar"] hr {
             border-color: var(--border-subtle) !important;
             margin: 0.75rem 0 !important;

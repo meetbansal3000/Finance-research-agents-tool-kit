@@ -975,11 +975,16 @@ def render_meridian_multi_asset_desk():
             # Sync input widgets whenever ticker, expiration, or contract selection changes
             chain_sig = f"{sym_opt}|{live_asset.get('selected_expiry','')}|{opt_type}|{target_strike_val:.2f}|{active_contract_sym}"
             if st.session_state.get("opt_last_chain_sig") != chain_sig:
-                st.session_state[f"opt_sp_{sym_opt}"] = float(live_asset["price"])
-                st.session_state[f"opt_sk_{sym_opt}"] = float(target_strike_val)
+                st.session_state[f"opt_sp_{sym_opt}"] = max(0.1, float(live_asset["price"]))
+                st.session_state[f"opt_sk_{sym_opt}"] = max(0.1, float(target_strike_val))
                 st.session_state[f"opt_dt_{sym_opt}"] = max(1, int(live_asset["dte"]))
                 st.session_state[f"opt_vl_{sym_opt}"] = max(1.0, min(300.0, float(target_iv_val)))
                 st.session_state["opt_last_chain_sig"] = chain_sig
+            else:
+                st.session_state.setdefault(f"opt_sp_{sym_opt}", max(0.1, float(live_asset["price"])))
+                st.session_state.setdefault(f"opt_sk_{sym_opt}", max(0.1, float(target_strike_val)))
+                st.session_state.setdefault(f"opt_dt_{sym_opt}", max(1, int(live_asset["dte"])))
+                st.session_state.setdefault(f"opt_vl_{sym_opt}", max(1.0, min(300.0, float(target_iv_val))))
 
             # Live Market Banner
             st.markdown(f"""
@@ -1001,7 +1006,6 @@ def render_meridian_multi_asset_desk():
             opt_spot = st.number_input(
                 "Spot Price ($)",
                 min_value=0.1,
-                value=float(live_asset["price"]),
                 step=1.0,
                 format="%.2f",
                 key=f"opt_sp_{sym_opt}"
@@ -1009,7 +1013,6 @@ def render_meridian_multi_asset_desk():
             opt_strike = st.number_input(
                 "Strike Price ($)",
                 min_value=0.1,
-                value=float(target_strike_val),
                 step=1.0,
                 format="%.2f",
                 key=f"opt_sk_{sym_opt}"
@@ -1017,7 +1020,6 @@ def render_meridian_multi_asset_desk():
             opt_dte = st.number_input(
                 "Days to Expiration (DTE)",
                 min_value=1,
-                value=int(live_asset["dte"]),
                 step=1,
                 key=f"opt_dt_{sym_opt}"
             )
@@ -1025,7 +1027,6 @@ def render_meridian_multi_asset_desk():
                 "Implied Volatility (%)",
                 min_value=1.0,
                 max_value=300.0,
-                value=float(target_iv_val),
                 step=0.5,
                 format="%.1f",
                 key=f"opt_vl_{sym_opt}"
@@ -2656,7 +2657,11 @@ def render_meridian_multi_asset_desk():
                     if sync_fut_clicked:
                         st.warning(f"Live futures quote unavailable: {e}")
 
-            prompt_px = st.number_input("Front Month Price ($)", min_value=0.1, value=float(st.session_state.get("fc_px", 75.40)), step=0.5, key="fc_px")
+            st.session_state.setdefault("fc_px", 75.40)
+            st.session_state.setdefault("fc_mult", 1000.0)
+            st.session_state.setdefault("fc_im", 6500.0)
+            st.session_state.setdefault("fc_mm", 5000.0)
+            prompt_px = st.number_input("Front Month Price ($)", min_value=0.1, step=0.5, key="fc_px")
             curve_bias = st.radio("Term Structure Posture", ["Contango (Headwind)", "Backwardation (Tailwind)"], horizontal=True, key="fc_bias")
 
             # Generate synthetic curve based on choice
@@ -2717,13 +2722,13 @@ def render_meridian_multi_asset_desk():
         st.markdown("#### ⚡ Exchange Initial / Maintenance Margin Stress Tester")
         col_mg1, col_mg2, col_mg3, col_mg4, col_mg5 = st.columns(5)
         with col_mg1:
-            multiplier = st.number_input("Multiplier", value=float(st.session_state.get("fc_mult", 1000.0)), step=100.0, key="fc_mult")
+            multiplier = st.number_input("Multiplier", step=100.0, key="fc_mult")
         with col_mg2:
             n_contracts = st.number_input("Contracts", min_value=1, value=15, step=1, key="fc_cnt")
         with col_mg3:
-            init_margin = st.number_input("Initial Margin / Ctr ($)", value=float(st.session_state.get("fc_im", 6500.0)), step=500.0, key="fc_im")
+            init_margin = st.number_input("Initial Margin / Ctr ($)", step=500.0, key="fc_im")
         with col_mg4:
-            maint_margin = st.number_input("Maint. Margin / Ctr ($)", value=float(st.session_state.get("fc_mm", 5000.0)), step=500.0, key="fc_mm")
+            maint_margin = st.number_input("Maint. Margin / Ctr ($)", step=500.0, key="fc_mm")
         with col_mg5:
             acct_eq = st.number_input("Account Equity ($)", value=150000.0, step=10000.0, key="fc_eq")
 
