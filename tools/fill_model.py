@@ -25,14 +25,20 @@ from typing import Dict, Any, Optional, Tuple, Union
 
 from tools.broker_client import ExecutionCostModel
 from tools.market_calendar import (
+    is_indian_market_symbol,
+    is_nse_trading_day,
     is_nyse_early_close,
     is_nyse_trading_day,
+    next_nse_trading_day,
     next_nyse_trading_day,
+    nse_holiday_name,
+    nse_session_close_time,
     nyse_holiday_name,
     nyse_session_close_time,
 )
 
 ET_TZ = zoneinfo.ZoneInfo("America/New_York")
+IST_TZ = zoneinfo.ZoneInfo("Asia/Kolkata")
 
 
 class RealisticFillModel:
@@ -41,9 +47,12 @@ class RealisticFillModel:
     pricing, slippage, partial fills, market hours checking, and corporate actions.
     """
 
-    # Default regular market hours: 09:30:00 to 16:00:00 Eastern Time
+    # Default regular market hours: 09:30:00 to 16:00:00 Eastern Time (US)
     MARKET_OPEN_TIME = datetime.time(9, 30, 0)
     MARKET_CLOSE_TIME = datetime.time(16, 0, 0)
+    # Indian NSE/BSE regular market hours: 09:15:00 to 15:30:00 IST
+    IN_MARKET_OPEN_TIME = datetime.time(9, 15, 0)
+    IN_MARKET_CLOSE_TIME = datetime.time(15, 30, 0)
 
     # Default parameters
     DEFAULT_MAX_QUOTE_AGE_SECONDS = 900.0  # 15 minutes
@@ -54,24 +63,57 @@ class RealisticFillModel:
     def check_market_hours(
         cls,
         asset_class: str = "Equities",
-        current_time: Optional[datetime.datetime] = None
+        current_time: Optional[datetime.datetime] = None,
+        market_region: Optional[str] = None,
+        symbol: Optional[str] = None,
     ) -> Tuple[bool, str]:
         """
-        Verify whether the market is currently open for the given asset class.
+        Verify whether the market is currently open for the given asset class & market region.
         Crypto trades 24/7/365.
         US Equities, Options, and Bonds trade Monday-Friday 09:30 to 16:00 ET.
+        Indian Equities/Options (NSE/BSE, `.NS`/`.BO`) trade Monday-Friday 09:15 to 15:30 IST.
         """
         clean_asset = (asset_class or "Equities").strip().capitalize()
         if clean_asset == "Crypto":
             return True, "Crypto market operates 24/7/365. Session is open."
 
-        # Determine Eastern Time
         if current_time is None:
             now_utc = datetime.datetime.now(datetime.timezone.utc)
         elif current_time.tzinfo is None:
             now_utc = current_time.replace(tzinfo=datetime.timezone.utc)
         else:
             now_utc = current_time
+
+        eff_region = (market_region or "").strip().upper()
+        if not eff_region and symbol and is_indian_market_symbol(symbol):
+            eff_region = "IN"
+
+        if eff_region == "IN":
+            now_ist = now_utc.astimezone(IST_TZ)
+            weekday = now_ist.weekday()
+            today_d = now_ist.date()
+            if weekday >= 5:
+                day_name = "Saturday" if weekday == 5 else "Sunday"
+                return (
+                    False,
+                    f"NSE Market Closed: Weekend trading is disabled ({day_name} {now_ist.strftime('%H:%M:%S %Z')}). "
+                    "Regular NSE hours are Monday-Friday 09:15-15:30 IST."
+                )
+            holiday_name = nse_holiday_name(today_d)
+            if holiday_name:
+                return (
+                    False,
+                    f"NSE Market Closed: Holiday ({holiday_name}, {today_d.isoformat()})."
+                )
+            close_time = nse_session_close_time(today_d)
+            current_tod = now_ist.time()
+            if current_tod < cls.IN_MARKET_OPEN_TIME or current_tod >= close_time:
+                return (
+                    False,
+                    f"NSE Market Closed: Current IST time {now_ist.strftime('%H:%M:%S %Z')} is outside "
+                    f"regular market hours (09:15:00 - {close_time.strftime('%H:%M:%S')} IST)."
+                )
+            return True, f"NSE Market Open: Regular trading session active ({now_ist.strftime('%H:%M:%S %Z')})."
 
         now_et = now_utc.astimezone(ET_TZ)
         weekday = now_et.weekday()  # 0 = Monday, 4 = Friday, 5 = Saturday, 6 = Sunday
@@ -103,6 +145,51 @@ class RealisticFillModel:
             )
 
         return True, f"Market Open: Regular trading session active ({now_et.strftime('%H:%M:%S %Z')})."
+
+    @classmethod
+    def compute_indian_market_session_info(
+        cls,
+        current_time: Optional[datetime.datetime] = None,
+    ) -> Dict[str, Any]:
+        """Return structured Indian NSE/BSE session clock and next open status (IST)."""
+        if current_time is None:
+            now_utc = datetime.datetime.now(datetime.timezone.utc)
+        elif current_time.tzinfo is None:
+            now_utc = current_time.replace(tzinfo=datetime.timezone.utc)
+        else:
+            now_utc = current_time.astimezone(datetime.timezone.utc)
+
+        now_ist = now_utc.astimezone(IST_TZ)
+        wd = now_ist.weekday()
+        tod = now_ist.time()
+        today_d = now_ist.date()
+        close_time = nse_session_close_time(today_d)
+
+        if wd >= 5 or not is_nse_trading_day(today_d):
+            session_state = "WEEKEND" if wd >= 5 else "HOLIDAY"
+            nxt_day = next_nse_trading_day(today_d)
+            next_open_dt = datetime.datetime.combine(nxt_day, cls.IN_MARKET_OPEN_TIME, tzinfo=IST_TZ)
+            is_open = False
+        elif tod < cls.IN_MARKET_OPEN_TIME:
+            session_state = "PRE_MARKET"
+            next_open_dt = now_ist.replace(hour=9, minute=15, second=0, microsecond=0)
+            is_open = False
+        elif tod >= close_time:
+            session_state = "AFTER_HOURS"
+            nxt_day = next_nse_trading_day(today_d)
+            next_open_dt = datetime.datetime.combine(nxt_day, cls.IN_MARKET_OPEN_TIME, tzinfo=IST_TZ)
+            is_open = False
+        else:
+            session_state = "OPEN"
+            next_open_dt = now_ist
+            is_open = True
+
+        return {
+            "is_open": is_open,
+            "session_state": session_state,
+            "ist_time_str": now_ist.strftime("%Y-%m-%d %H:%M:%S %Z"),
+            "next_open_ist": next_open_dt.strftime("%Y-%m-%d %H:%M %Z"),
+        }
 
     @classmethod
     def compute_us_market_session_info(
@@ -359,7 +446,11 @@ class RealisticFillModel:
 
         # 1. Market Hours Check
         if enforce_market_hours:
-            hours_ok, hours_msg = cls.check_market_hours(asset_class=clean_asset, current_time=current_time)
+            hours_ok, hours_msg = cls.check_market_hours(
+                asset_class=clean_asset,
+                current_time=current_time,
+                symbol=symbol,
+            )
             if not hours_ok:
                 return {
                     "success": False,

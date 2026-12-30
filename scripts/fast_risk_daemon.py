@@ -30,6 +30,7 @@ from tools.alpaca_stream import get_alpaca_stream
 from tools.auto_portfolio_manager import (
     DEFAULT_DAEMON_STATUS_PATH,
     AutoPortfolioManager,
+    get_auto_pilot_paths,
     save_fast_daemon_status,
 )
 from tools.broker_client import AlpacaBrokerClient, is_kill_switch_active
@@ -37,7 +38,7 @@ from tools.chart_strategy_engine import run_chart_strategy_cycle
 from tools.desk_data_loader import DEFAULT_JOURNAL_DIR
 from tools.drift_monitor import DriftMonitor
 from tools.eod_report import DEFAULT_REPORTS_DIR, generate_eod_report
-from tools.market_calendar import is_nyse_trading_day
+from tools.market_calendar import is_nse_trading_day, is_nyse_trading_day
 from tools.paper_trading import FileLock, PaperTradingEngine
 from tools.risk_budget import is_eod_entry_cutoff_active
 from tools.telegram_bot import TelegramCommandBot
@@ -64,8 +65,9 @@ def _execute_slow_scan_and_chart(
 ) -> Dict[str, Any]:
     """Run periodic slow scan + chart strategy cycle cleanly for sync or background execution."""
     cfg = mgr.get_config()
+    region = (getattr(mgr, "market_region", None) or getattr(cfg, "market_region", "US") or "US").strip().upper()
     desk_cfg = mgr.get_desk_v2_config() if hasattr(mgr, "get_desk_v2_config") else None
-    cutoff_hhmm = desk_cfg.eod_entry_cutoff_et if desk_cfg is not None else "15:25"
+    cutoff_hhmm = "15:10" if region == "IN" else (desk_cfg.eod_entry_cutoff_et if desk_cfg is not None else "15:25")
     slow_kw: Dict[str, Any] = {
         "execute_trades": bool(cfg.enabled),
         "force_after_hours": bool(cfg.allow_after_hours_paper),
@@ -79,9 +81,16 @@ def _execute_slow_scan_and_chart(
         now_et=now_et_override,
         cutoff_hhmm=cutoff_hhmm,
         allow_after_hours=bool(cfg.allow_after_hours_paper),
+        market_region=region,
     )
-    if killed:
+    if region == "IN":
         chart_cycle_res: Dict[str, Any] = {
+            "ok": True,
+            "status": "SKIPPED_NON_US_REGION",
+            "results": [],
+        }
+    elif killed:
+        chart_cycle_res = {
             "ok": False,
             "status": "BLOCKED_BY_KILL_SWITCH",
             "reason": kill_reason,
@@ -136,15 +145,29 @@ def maybe_run_eod_reconciliation(
     broker: Optional[AlpacaBrokerClient] = None,
     skip_alpaca_api: bool = False,
 ) -> Dict[str, Any]:
-    """Run idempotent post-close DriftMonitor + EOD audit once per NYSE trading day (>= 16:05 ET)."""
-    eff_now = (now_et or datetime.datetime.now(ZoneInfo("America/New_York"))).astimezone(ZoneInfo("America/New_York"))
-    if not is_nyse_trading_day(eff_now.date()):
-        return {"ran": False, "reason": "NON_TRADING_DAY"}
-    if (eff_now.hour, eff_now.minute) < (16, 5):
-        return {"ran": False, "reason": "BEFORE_EOD_WINDOW"}
+    """Run idempotent post-close DriftMonitor + EOD audit once per trading day (>= 16:05 ET or >= 15:35 IST)."""
+    region = (getattr(mgr, "market_region", None) or getattr(getattr(mgr, "engine", None), "market_region", "US") or "US").strip().upper()
+    if region == "IN":
+        ist_tz = ZoneInfo("Asia/Kolkata")
+        eff_now = (now_et or datetime.datetime.now(ist_tz)).astimezone(ist_tz)
+        if not is_nse_trading_day(eff_now.date()):
+            return {"ran": False, "reason": "NON_TRADING_DAY"}
+        if (eff_now.hour, eff_now.minute) < (15, 35):
+            return {"ran": False, "reason": "BEFORE_EOD_WINDOW"}
+        eff_skip_alpaca = True
+    else:
+        eff_now = (now_et or datetime.datetime.now(ZoneInfo("America/New_York"))).astimezone(ZoneInfo("America/New_York"))
+        if not is_nyse_trading_day(eff_now.date()):
+            return {"ran": False, "reason": "NON_TRADING_DAY"}
+        if (eff_now.hour, eff_now.minute) < (16, 5):
+            return {"ran": False, "reason": "BEFORE_EOD_WINDOW"}
+        eff_skip_alpaca = bool(skip_alpaca_api)
 
     r_date = eff_now.date().isoformat()
-    eff_out = Path(output_dir) if output_dir else Path(DEFAULT_REPORTS_DIR)
+    if output_dir is not None:
+        eff_out = Path(output_dir)
+    else:
+        eff_out = (Path(DEFAULT_REPORTS_DIR) / "india") if region == "IN" else Path(DEFAULT_REPORTS_DIR)
     target_json = eff_out / f"eod_audit_{r_date}.json"
     if target_json.is_file():
         return {"ran": False, "reason": "ALREADY_GENERATED", "json_path": str(target_json)}
@@ -155,7 +178,7 @@ def maybe_run_eod_reconciliation(
     alp_acct: Optional[Dict[str, Any]] = None
     alp_pos: Optional[List[Dict[str, Any]]] = None
     alp_fills: List[Dict[str, Any]] = []
-    if not skip_alpaca_api:
+    if not eff_skip_alpaca:
         ap = broker or AlpacaBrokerClient(is_paper=True)
         if ap.is_configured:
             try:
@@ -189,7 +212,7 @@ def maybe_run_eod_reconciliation(
         alpaca_account=alp_acct,
         alpaca_positions=alp_pos,
         drift_summary=drift_res,
-        skip_alpaca_api=skip_alpaca_api,
+        skip_alpaca_api=eff_skip_alpaca,
         persist=True,
     )
     return {
@@ -272,20 +295,23 @@ def run_daemon_iteration(
         }
 
     ticks_count += 1
-    stream = get_alpaca_stream()
-    try:
-        pf_syms = [
-            str(p.get("symbol") or "").strip().upper()
-            for p in mgr.engine.load_portfolio().get("positions", [])
-            if p.get("asset_class") != "Options" and p.get("symbol")
-        ]
-        if stream.is_configured and pf_syms:
-            stream.update_subscriptions(pf_syms)
-    except Exception as exc:
-        logger.warning("Failed to update Alpaca stream subscriptions: %s", exc)
+    region = (getattr(mgr, "market_region", None) or getattr(cfg, "market_region", "US") or "US").strip().upper()
+    stream = get_alpaca_stream() if region == "US" else None
+    if stream is not None:
+        try:
+            pf_syms = [
+                str(p.get("symbol") or "").strip().upper()
+                for p in mgr.engine.load_portfolio().get("positions", [])
+                if p.get("asset_class") != "Options" and p.get("symbol")
+            ]
+            if stream.is_configured and pf_syms:
+                stream.update_subscriptions(pf_syms)
+        except Exception as exc:
+            logger.warning("Failed to update Alpaca stream subscriptions: %s", exc)
 
     status = {
         "running": True,
+        "market_region": region,
         "pid": os.getpid(),
         "started_at": started_at,
         "last_tick_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -294,7 +320,7 @@ def run_daemon_iteration(
         "auto_pilot_enabled": bool(cfg.enabled),
         "market_open": bool(res.get("market_open", False)),
         "execution_enabled": bool(res.get("execution_enabled", False)),
-        "alpaca_stream_connected": bool(stream.is_connected),
+        "alpaca_stream_connected": bool(stream.is_connected) if stream is not None else False,
         "fast_tick_seconds": int(cfg.fast_tick_seconds),
         "slow_scan_seconds": int(cfg.slow_scan_seconds),
         "last_latency_ms": float(res.get("latency_ms", 0.0) or 0.0),
@@ -335,6 +361,7 @@ def _is_telegram_polling_enabled(cli_disabled: bool = False) -> bool:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Meridian Fast Risk Daemon")
+    parser.add_argument("--region", choices=["US", "IN"], default="US", help="Market region desk (US or IN)")
     parser.add_argument("--once", action="store_true", help="Run one slow+fast pass and exit")
     parser.add_argument("--tick-seconds", type=int, default=0, help="Override fast tick interval seconds")
     parser.add_argument("--no-telegram-bot", action="store_true", help="Disable inbound Telegram command polling")
@@ -344,32 +371,37 @@ def main() -> None:
         help="Run only the inbound Telegram command bot without executing trading ticks",
     )
     args = parser.parse_args()
+    region = str(args.region or "US").strip().upper()
+    reg_paths = get_auto_pilot_paths(region)
+    status_path = reg_paths["daemon_status_path"]
+    pid_lock_path = reg_paths["daemon_pid_lock_path"]
+    stop_flag_path = reg_paths["daemon_stop_flag_path"]
 
     singleton_lock: Optional[FileLock] = None
     if not args.once and not args.telegram_only and not os.getenv("PYTEST_CURRENT_TEST"):
-        singleton_lock = FileLock(PID_LOCK_PATH, timeout=0.1)
+        singleton_lock = FileLock(pid_lock_path, timeout=0.1)
         try:
             singleton_lock.acquire()
         except (TimeoutError, OSError):
-            logger.warning("Another fast_risk_daemon instance already holds %s; exiting.", PID_LOCK_PATH)
+            logger.warning("Another fast_risk_daemon instance (%s) already holds %s; exiting.", region, pid_lock_path)
             return
 
     # Clear stale stop flag on startup
-    if os.path.isfile(STOP_FLAG_PATH):
+    if os.path.isfile(stop_flag_path):
         try:
-            os.remove(STOP_FLAG_PATH)
+            os.remove(stop_flag_path)
         except Exception as exc:
-            logger.warning("Failed to remove stale stop flag %s: %s", STOP_FLAG_PATH, exc)
+            logger.warning("Failed to remove stale stop flag %s: %s", stop_flag_path, exc)
 
     pe = PaperTradingEngine(
         initial_capital=None,
-        currency="USD",
+        market_region=region,
         max_position_size_pct=0.20,
         enforce_journal_gate=True,
         real_brokerage_mode=True,
     )
-    mgr = AutoPortfolioManager(engine=pe)
-    stream = get_alpaca_stream()
+    mgr = AutoPortfolioManager(engine=pe, market_region=region)
+    stream = get_alpaca_stream() if region == "US" else None
     tg_bot: Optional[TelegramCommandBot] = None
     if args.telegram_only or (not args.once and _is_telegram_polling_enabled(args.no_telegram_bot)):
         tg_bot = TelegramCommandBot(engine=pe, mgr=mgr)
@@ -408,11 +440,11 @@ def main() -> None:
             tg_bot.start()
 
         if args.telegram_only:
-            while not stop_requested and not os.path.isfile(STOP_FLAG_PATH):
+            while not stop_requested and not os.path.isfile(stop_flag_path):
                 time.sleep(0.5)
             return
 
-        if stream.is_configured and not args.once:
+        if stream is not None and stream.is_configured and not args.once:
             init_syms = [
                 str(p.get("symbol") or "").strip().upper()
                 for p in pe.load_portfolio().get("positions", [])
@@ -426,11 +458,11 @@ def main() -> None:
                 logger.critical("Fast risk daemon halting due to active kill switch: %s", kill_reason)
                 break
 
-            if os.path.isfile(STOP_FLAG_PATH):
+            if os.path.isfile(stop_flag_path):
                 try:
-                    os.remove(STOP_FLAG_PATH)
+                    os.remove(stop_flag_path)
                 except Exception as exc:
-                    logger.warning("Failed to remove stop flag %s: %s", STOP_FLAG_PATH, exc)
+                    logger.warning("Failed to remove stop flag %s: %s", stop_flag_path, exc)
                 break
 
             if slow_future is not None and slow_future.done():
@@ -465,6 +497,7 @@ def main() -> None:
                     last_slow_ts=last_slow_ts,
                     ticks_count=ticks,
                     started_at=started_at,
+                    status_path=status_path,
                     force_slow=bool(args.once),
                     skip_slow=bool(slow_executor is not None),
                     last_chart_status=last_chart_status,
@@ -525,7 +558,7 @@ def main() -> None:
             cfg = mgr.get_config()
             sleep_s = max(1, int(args.tick_seconds or cfg.fast_tick_seconds or 2))
             for _ in range(sleep_s * 5):
-                if stop_requested or os.path.isfile(STOP_FLAG_PATH):
+                if stop_requested or os.path.isfile(stop_flag_path):
                     break
                 time.sleep(0.2)
     finally:
@@ -536,19 +569,24 @@ def main() -> None:
                 tg_bot.stop()
             except Exception as exc:
                 logger.warning("Failed to stop Telegram command bot cleanly: %s", exc)
-        try:
-            stream.stop()
-        except Exception as exc:
-            logger.warning("Failed to stop Alpaca stream cleanly: %s", exc)
+        if stream is not None:
+            try:
+                stream.stop()
+            except Exception as exc:
+                logger.warning("Failed to stop Alpaca stream cleanly: %s", exc)
         if not args.telegram_only:
             try:
-                save_fast_daemon_status({
-                    "running": False,
-                    "pid": None,
-                    "started_at": started_at,
-                    "stopped_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                    "ticks": ticks,
-                })
+                save_fast_daemon_status(
+                    {
+                        "running": False,
+                        "market_region": region,
+                        "pid": None,
+                        "started_at": started_at,
+                        "stopped_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                        "ticks": ticks,
+                    },
+                    status_path=status_path,
+                )
             except (PermissionError, OSError) as exc:
                 logger.warning("Failed to save shutdown fast daemon status: %s", exc)
         if singleton_lock is not None:

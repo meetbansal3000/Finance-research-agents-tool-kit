@@ -44,6 +44,7 @@ logger = logging.getLogger(__name__)
 
 PROJECT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DEFAULT_NEWS_CACHE_PATH = os.path.join(PROJECT_DIR, "journal", "google_news_cache.json")
+DEFAULT_IN_NEWS_CACHE_PATH = os.path.join(PROJECT_DIR, "journal", "google_news_cache_in.json")
 
 # Official Google News Topic IDs (from Oxylabs Google News Scraper guide)
 GOOGLE_NEWS_TOPICS: Dict[str, str] = {
@@ -52,6 +53,21 @@ GOOGLE_NEWS_TOPICS: Dict[str, str] = {
     "WORLD": "CAAqJggKIiBDQkFTRWdvSUwyMHZNRGx1YlY4U0FtVnVHZ0pWVXlnQVAB",
     "US": "CAAqIggKIhxDQkFTRHdvSkwyMHZNRGxqTjNjd0VnSmxiaWdBUAE",
 }
+
+# Indian Financial News Channels (Direct RSS + Google News India Edition)
+INDIAN_RSS_CHANNELS: Dict[str, str] = {
+    "ET_MARKETS": "https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms",
+    "ET_STOCKS": "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms",
+    "MONEYCONTROL_MARKETS": "https://www.moneycontrol.com/rss/marketreports.xml",
+    "MONEYCONTROL_BUZZING": "https://www.moneycontrol.com/rss/buzzingstocks.xml",
+    "LIVEMINT_MARKETS": "https://www.livemint.com/rss/markets",
+    "BUSINESS_STANDARD_MARKETS": "https://www.business-standard.com/rss/markets-106.rss",
+}
+
+INDIAN_NEWS_QUERIES: Tuple[str, ...] = (
+    "NSE Nifty Sensex stocks today",
+    "Indian stock market RBI SEBI FII DII",
+)
 
 DEFAULT_HEADERS = {
     "User-Agent": (
@@ -142,15 +158,78 @@ COMPANY_TO_TICKER: Dict[str, str] = {
     "ADOBE": "ADBE",
 }
 
+INDIAN_COMPANY_TO_TICKER: Dict[str, str] = {
+    "RELIANCE INDUSTRIES": "RELIANCE.NS",
+    "RELIANCE": "RELIANCE.NS",
+    "TATA CONSULTANCY": "TCS.NS",
+    "TCS": "TCS.NS",
+    "INFOSYS": "INFY.NS",
+    "HDFC BANK": "HDFCBANK.NS",
+    "ICICI BANK": "ICICIBANK.NS",
+    "STATE BANK OF INDIA": "SBIN.NS",
+    "SBI": "SBIN.NS",
+    "BHARTI AIRTEL": "BHARTIARTL.NS",
+    "AIRTEL": "BHARTIARTL.NS",
+    "LARSEN & TOUBRO": "LT.NS",
+    "LARSEN AND TOUBRO": "LT.NS",
+    "L&T": "LT.NS",
+    "ITC": "ITC.NS",
+    "HINDUSTAN UNILEVER": "HINDUNILVR.NS",
+    "HUL": "HINDUNILVR.NS",
+    "AXIS BANK": "AXISBANK.NS",
+    "KOTAK MAHINDRA": "KOTAKBANK.NS",
+    "KOTAK BANK": "KOTAKBANK.NS",
+    "BAJAJ FINANCE": "BAJFINANCE.NS",
+    "BAJAJ FINSERV": "BAJAJFINSV.NS",
+    "MARUTI SUZUKI": "MARUTI.NS",
+    "MARUTI": "MARUTI.NS",
+    "MAHINDRA & MAHINDRA": "M&M.NS",
+    "MAHINDRA": "M&M.NS",
+    "SUN PHARMA": "SUNPHARMA.NS",
+    "TITAN": "TITAN.NS",
+    "NTPC": "NTPC.NS",
+    "POWER GRID": "POWERGRID.NS",
+    "POWERGRID": "POWERGRID.NS",
+    "TATA STEEL": "TATASTEEL.NS",
+    "JSW STEEL": "JSWSTEEL.NS",
+    "TATA MOTORS": "TATAMOTORS.NS",
+    "WIPRO": "WIPRO.NS",
+    "HCL TECH": "HCLTECH.NS",
+    "HCLTECH": "HCLTECH.NS",
+    "TECH MAHINDRA": "TECHM.NS",
+    "ADANI ENTERPRISES": "ADANIENT.NS",
+    "ADANI PORTS": "ADANIPORTS.NS",
+    "HINDUSTAN AERONAUTICS": "HAL.NS",
+    "HAL": "HAL.NS",
+    "BHARAT ELECTRONICS": "BEL.NS",
+    "BEL": "BEL.NS",
+    "TRENT": "TRENT.NS",
+    "ULTRATECH CEMENT": "ULTRACEMCO.NS",
+    "ASIAN PAINTS": "ASIANPAINT.NS",
+    "COAL INDIA": "COALINDIA.NS",
+    "ONGC": "ONGC.NS",
+    "BPCL": "BPCL.NS",
+    "CIPLA": "CIPLA.NS",
+    "DR REDDY": "DRREDDY.NS",
+    "ZOMATO": "ETERNAL.NS",
+    "ETERNAL": "ETERNAL.NS",
+    "NIFTY": "^NSEI",
+    "NIFTY 50": "^NSEI",
+    "BANK NIFTY": "^NSEBANK",
+    "SENSEX": "^BSESN",
+}
+
 CATALYST_PATTERNS: Dict[str, re.Pattern[str]] = {
-    "EARNINGS": re.compile(r"\b(earnings|eps|revenue|quarterly|q1|q2|q3|q4|beat|miss|results)\b", re.I),
-    "GUIDANCE": re.compile(r"\b(guidance|outlook|forecast|raises|cuts|lowers|warns)\b", re.I),
-    "M&A": re.compile(r"\b(acquire|acquisition|merger|buyout|takeover|deal)\b", re.I),
-    "REGULATORY": re.compile(r"\b(sec|doj|ftc|antitrust|fda|tariff|ban|probe|investigation|fine)\b", re.I),
-    "LITIGATION_RISK": re.compile(r"\b(lawsuit|sued|fraud|recall|default|bankruptcy|layoffs)\b", re.I),
+    "EARNINGS": re.compile(r"\b(earnings|eps|revenue|quarterly|q1|q2|q3|q4|beat|miss|results|pat|ebitda)\b", re.I),
+    "GUIDANCE": re.compile(r"\b(guidance|outlook|forecast|raises|cuts|lowers|warns|order book|order win|bagged)\b", re.I),
+    "M&A": re.compile(r"\b(acquire|acquisition|merger|buyout|takeover|deal|demerger)\b", re.I),
+    "REGULATORY": re.compile(r"\b(sec|doj|ftc|fda|sebi|rbi|antitrust|tariff|ban|probe|investigation|fine)\b", re.I),
+    "LITIGATION_RISK": re.compile(r"\b(lawsuit|sued|fraud|recall|default|bankruptcy|layoffs|lower circuit)\b", re.I),
     "AI_PRODUCT": re.compile(r"\b(ai|chip|blackwell|gpu|datacenter|cloud|launch|breakthrough|contract)\b", re.I),
-    "ANALYST_RATING": re.compile(r"\b(upgrade|downgrade|price target|outperform|overweight|underweight|buy rating)\b", re.I),
-    "MACRO": re.compile(r"\b(fed|fomc|inflation|cpi|jobs|payroll|interest rate|treasury|yield)\b", re.I),
+    "ANALYST_RATING": re.compile(r"\b(upgrade|downgrade|price target|outperform|overweight|underweight|buy rating|accumulate)\b", re.I),
+    "MACRO": re.compile(r"\b(fed|fomc|rbi|mpc|repo rate|inflation|cpi|jobs|payroll|interest rate|treasury|yield|rupee|inr)\b", re.I),
+    "FII_DII_FLOWS": re.compile(r"\b(fii|fpi|dii|block deal|bulk deal|sip inflow|mutual fund)\b", re.I),
+    "DIVIDEND_BUYBACK": re.compile(r"\b(dividend|buyback|bonus issue|stock split|rights issue)\b", re.I),
 }
 
 _VADER_LOCK = threading.Lock()
@@ -193,6 +272,15 @@ def _get_vader() -> Optional[Any]:
                 "warns": -2.0,
                 "layoffs": -1.9,
                 "bearish": -2.2,
+                "bagged": 2.0,
+                "allotment": 1.3,
+                "buyback": 1.8,
+                "demerger": 1.6,
+                "upper circuit": 2.5,
+                "lower circuit": -2.6,
+                "fii buying": 2.1,
+                "fii selling": -2.1,
+                "sebi probe": -2.4,
             })
             _VADER_INSTANCE = analyzer
         return _VADER_INSTANCE
@@ -203,13 +291,19 @@ class GoogleNewsScraperSettings(BaseSettings):
 
     url: str = "https://news.google.com/"
 
-    def get_url_for_topic(self, topic_id: str) -> str:
+    def get_url_for_topic(self, topic_id: str, region: str = "US") -> str:
+        if str(region or "US").strip().upper() == "IN":
+            return urljoin(self.url, f"topics/{topic_id}?hl=en-IN&gl=IN&ceid=IN%3Aen")
         return urljoin(self.url, f"topics/{topic_id}?hl=en-US&gl=US&ceid=US%3Aen")
 
-    def get_rss_url_for_topic(self, topic_id: str) -> str:
+    def get_rss_url_for_topic(self, topic_id: str, region: str = "US") -> str:
+        if str(region or "US").strip().upper() == "IN":
+            return urljoin(self.url, f"rss/topics/{topic_id}?hl=en-IN&gl=IN&ceid=IN:en")
         return urljoin(self.url, f"rss/topics/{topic_id}?hl=en-US&gl=US&ceid=US:en")
 
-    def get_rss_url_for_query(self, query: str) -> str:
+    def get_rss_url_for_query(self, query: str, region: str = "US") -> str:
+        if str(region or "US").strip().upper() == "IN":
+            return urljoin(self.url, f"rss/search?q={quote_plus(query)}&hl=en-IN&gl=IN&ceid=IN:en")
         return urljoin(self.url, f"rss/search?q={quote_plus(query)}&hl=en-US&gl=US&ceid=US:en")
 
 
@@ -335,6 +429,9 @@ class GoogleNewsHTMLParser:
         )
 
     def parse(self, html: str, topic: Optional[str] = None) -> List[Article]:
+        head = (html or "").lstrip()[:200].lower()
+        if head.startswith("<?xml") or "<rss" in head or "<feed" in head:
+            return []
         soup = BeautifulSoup(html, "html.parser")
         containers = soup.find_all("c-wiz", {"class": "PO9Zff Ccj79 kUVvS"})
         if not containers:
@@ -350,17 +447,45 @@ class GoogleNewsHTMLParser:
         return out
 
 
-def extract_tickers_from_text(text: str, known_universe: Optional[set[str]] = None) -> List[str]:
+def extract_tickers_from_text(
+    text: str,
+    known_universe: Optional[set[str]] = None,
+    region: str = "US",
+) -> List[str]:
     """
-    Extract likely US stock ticker symbols from a news headline/snippet.
-    Combines explicit cashtags/exchange prefixes ($NVDA, NASDAQ: AAPL),
-    company-name resolution (Nvidia -> NVDA), and known-universe matching.
+    Extract likely stock ticker symbols from a news headline/snippet.
+    Supports both US tickers (`$NVDA`, `NASDAQ: AAPL`) and Indian NSE/BSE tickers
+    (`NSE:INFY`, `Reliance Industries` -> `RELIANCE.NS`, `TCS.NS`).
     """
     if not text:
         return []
 
     found: List[str] = []
     upper_text = text.upper()
+    eff_region = str(region or "US").strip().upper()
+    if eff_region != "IN" and known_universe and any(str(s).upper().endswith((".NS", ".BO")) for s in known_universe):
+        eff_region = "IN"
+
+    if eff_region == "IN":
+        for m in re.finditer(r"\b(NSE|BSE)\s*:\s*([A-Z0-9&-]{2,15})\b", upper_text):
+            exch, sym = m.group(1), m.group(2)
+            if sym not in _NON_TICKER_STOPWORDS:
+                found.append(f"{sym}.BO" if exch == "BSE" else f"{sym}.NS")
+
+        for company, sym in INDIAN_COMPANY_TO_TICKER.items():
+            if re.search(rf"\b{re.escape(company)}\b", upper_text):
+                found.append(sym)
+
+        if known_universe:
+            bare_to_full: Dict[str, str] = {}
+            for u in known_universe:
+                su = str(u).strip().upper()
+                bare = su[:-3] if su.endswith((".NS", ".BO")) else su
+                bare_to_full.setdefault(bare, su)
+            for tok in re.findall(r"\b([A-Z]{2,15})\b", text):
+                if tok in bare_to_full and tok not in _NON_TICKER_STOPWORDS:
+                    found.append(bare_to_full[tok])
+        return list(dict.fromkeys(found))
 
     # 1. Explicit cashtags ($NVDA) or exchange tags (NASDAQ: AAPL, NYSE: JPM)
     for m in re.finditer(r"(?:\$|(?:\b(?:NASDAQ|NYSE|AMEX)\s*:\s*))([A-Z]{1,5})\b", upper_text):
@@ -409,11 +534,15 @@ def score_headline_sentiment(text: str) -> float:
     return round(float(vader.polarity_scores(text).get("compound", 0.0)), 4)
 
 
-def enrich_article(article: Article, known_universe: Optional[set[str]] = None) -> Article:
+def enrich_article(
+    article: Article,
+    known_universe: Optional[set[str]] = None,
+    region: str = "US",
+) -> Article:
     """Attach sentiment score, extracted tickers, and catalyst tags to an Article."""
     text = article.title or ""
     article.sentiment_score = score_headline_sentiment(text)
-    article.tickers = extract_tickers_from_text(text, known_universe=known_universe)
+    article.tickers = extract_tickers_from_text(text, known_universe=known_universe, region=region)
     article.catalysts = classify_catalysts(text)
     return article
 
@@ -450,6 +579,8 @@ class GoogleNewsScraper:
         scrape_method: str = "google_news_rss",
         max_articles: int = 30,
         known_universe: Optional[set[str]] = None,
+        region: str = "US",
+        default_source: Optional[str] = None,
     ) -> List[Article]:
         feed = feedparser.parse(xml_text)
         articles: List[Article] = []
@@ -460,11 +591,11 @@ class GoogleNewsScraper:
                 continue
             seen_titles.add(raw_title)
 
-            source_name = None
+            source_name = default_source
             src_obj = entry.get("source")
-            if isinstance(src_obj, dict):
+            if isinstance(src_obj, dict) and src_obj.get("title"):
                 source_name = src_obj.get("title")
-            elif " - " in raw_title:
+            elif " - " in raw_title and not default_source:
                 parts = raw_title.rsplit(" - ", 1)
                 if len(parts) == 2 and len(parts[1]) <= 40:
                     raw_title, source_name = parts[0].strip(), parts[1].strip()
@@ -477,7 +608,7 @@ class GoogleNewsScraper:
                 topic=topic,
                 scrape_method=scrape_method,
             )
-            articles.append(enrich_article(art, known_universe=known_universe))
+            articles.append(enrich_article(art, known_universe=known_universe, region=region))
         return articles
 
     def scrape_topic(
@@ -485,6 +616,7 @@ class GoogleNewsScraper:
         topic_or_id: str = "BUSINESS",
         max_articles: int = 25,
         known_universe: Optional[set[str]] = None,
+        region: str = "US",
     ) -> List[Article]:
         """
         Scrape Google News for a topic name (e.g. 'BUSINESS', 'TECHNOLOGY') or raw topic ID.
@@ -493,6 +625,7 @@ class GoogleNewsScraper:
         key = str(topic_or_id or "BUSINESS").strip()
         topic_id = GOOGLE_NEWS_TOPICS.get(key.upper(), key)
         topic_label = key.upper() if key.upper() in GOOGLE_NEWS_TOPICS else "TOPIC"
+        eff_region = str(region or "US").strip().upper()
 
         cookies: Dict[str, str] = {"CONSENT": "YES+cb.20210720-07-p0.en+FX+410"}
         if self._use_selenium_cookies:
@@ -501,19 +634,19 @@ class GoogleNewsScraper:
                 cookies.update(sel_cookies)
 
         articles: List[Article] = []
-        html_url = google_news_scraper_settings.get_url_for_topic(topic_id)
+        html_url = google_news_scraper_settings.get_url_for_topic(topic_id, region=eff_region)
         try:
             with httpx.Client(timeout=self._timeout, follow_redirects=True, headers=self._headers) as client:
                 resp = client.get(html_url, cookies=cookies)
                 if resp.status_code == 200 and resp.text:
                     articles = self._parser.parse(resp.text, topic=topic_label)
-                    if known_universe:
-                        articles = [enrich_article(a, known_universe=known_universe) for a in articles]
+                    if known_universe or eff_region == "IN":
+                        articles = [enrich_article(a, known_universe=known_universe, region=eff_region) for a in articles]
         except Exception as exc:
             self._logger.debug("Oxylabs HTML topic scrape failed (%s); using RSS fallback.", exc)
 
         if not articles:
-            rss_url = google_news_scraper_settings.get_rss_url_for_topic(topic_id)
+            rss_url = google_news_scraper_settings.get_rss_url_for_topic(topic_id, region=eff_region)
             try:
                 with httpx.Client(timeout=self._timeout, follow_redirects=True, headers=self._headers) as client:
                     rss_resp = client.get(rss_url)
@@ -524,6 +657,7 @@ class GoogleNewsScraper:
                             scrape_method="google_news_rss_fallback",
                             max_articles=max_articles,
                             known_universe=known_universe,
+                            region=eff_region,
                         )
             except Exception as exc:
                 self._logger.warning("Google News RSS topic fallback failed for %s: %s", topic_label, exc)
@@ -538,12 +672,14 @@ class GoogleNewsScraper:
         query: str,
         max_articles: int = 8,
         known_universe: Optional[set[str]] = None,
+        region: str = "US",
     ) -> List[Article]:
         """Scrape Google News RSS search for a specific ticker or company query."""
         q = str(query or "").strip()
         if not q:
             return []
-        rss_url = google_news_scraper_settings.get_rss_url_for_query(q)
+        eff_region = str(region or "US").strip().upper()
+        rss_url = google_news_scraper_settings.get_rss_url_for_query(q, region=eff_region)
         try:
             with httpx.Client(timeout=self._timeout, follow_redirects=True, headers=self._headers) as client:
                 resp = client.get(rss_url)
@@ -554,10 +690,46 @@ class GoogleNewsScraper:
                         scrape_method="google_news_rss_search",
                         max_articles=max_articles,
                         known_universe=known_universe,
+                        region=eff_region,
                     )
         except Exception as exc:
             self._logger.warning("Google News RSS search failed for '%s': %s", q, exc)
         return []
+
+    def scrape_indian_channels(
+        self,
+        channels: Optional[Dict[str, str]] = None,
+        max_per_channel: int = 10,
+        known_universe: Optional[set[str]] = None,
+    ) -> List[Article]:
+        """Scrape curated Indian financial news RSS channels (ET, Moneycontrol, LiveMint, Business Standard)."""
+        feed_map = channels or INDIAN_RSS_CHANNELS
+        all_articles: List[Article] = []
+        seen_titles: set[str] = set()
+        try:
+            with httpx.Client(timeout=self._timeout, follow_redirects=True, headers=self._headers) as client:
+                for channel_name, feed_url in feed_map.items():
+                    try:
+                        resp = client.get(feed_url)
+                        if resp.status_code == 200 and resp.text:
+                            parsed = self._parse_rss_xml(
+                                resp.text,
+                                topic=channel_name,
+                                scrape_method="indian_rss_channel",
+                                max_articles=max_per_channel,
+                                known_universe=known_universe,
+                                region="IN",
+                                default_source=channel_name.replace("_", " ").title(),
+                            )
+                            for art in parsed:
+                                if art.title and art.title not in seen_titles:
+                                    seen_titles.add(art.title)
+                                    all_articles.append(art)
+                    except Exception as exc:
+                        self._logger.debug("Indian RSS channel %s skipped: %s", channel_name, exc)
+        except Exception as exc:
+            self._logger.debug("Indian RSS channels fetch failed: %s", exc)
+        return all_articles
 
     def _save_to_csv(self, articles: List[Article]) -> None:
         if not self._output_file:
@@ -651,14 +823,18 @@ def get_cached_market_news_intel(
     topics: Tuple[str, ...] = ("BUSINESS", "TECHNOLOGY"),
     known_universe: Optional[set[str]] = None,
     ttl_seconds: float = 900.0,
-    cache_path: str = DEFAULT_NEWS_CACHE_PATH,
+    cache_path: Optional[str] = None,
     force_refresh: bool = False,
+    region: str = "US",
 ) -> Dict[str, Any]:
     """
-    Fetch and cache Google News topic intelligence (Oxylabs scraper + RSS fallback).
-    Returns cached payload immediately when fresh (< ttl_seconds).
+    Fetch and cache Google News + regional RSS channel intelligence.
+    When `region="IN"`, aggregates Indian financial news channels (Economic Times,
+    Moneycontrol, LiveMint, Business Standard) plus Google News India (`gl=IN`).
     """
-    cached = _load_news_cache(cache_path)
+    eff_region = str(region or "US").strip().upper()
+    eff_cache = cache_path or (DEFAULT_IN_NEWS_CACHE_PATH if eff_region == "IN" else DEFAULT_NEWS_CACHE_PATH)
+    cached = _load_news_cache(eff_cache)
     age = time.time() - float(cached.get("updated_ts", 0.0) or 0.0)
     if not force_refresh and age < ttl_seconds and cached.get("articles"):
         return cached
@@ -666,24 +842,42 @@ def get_cached_market_news_intel(
     scraper = GoogleNewsScraper()
     all_articles: List[Article] = []
     seen_titles: set[str] = set()
-    for t in topics:
-        for art in scraper.scrape_topic(t, max_articles=25, known_universe=known_universe):
+
+    if eff_region == "IN":
+        for art in scraper.scrape_indian_channels(max_per_channel=10, known_universe=known_universe):
             if art.title and art.title not in seen_titles:
                 seen_titles.add(art.title)
                 all_articles.append(art)
+        for q in INDIAN_NEWS_QUERIES:
+            for art in scraper.scrape_query(q, max_articles=12, known_universe=known_universe, region="IN"):
+                if art.title and art.title not in seen_titles:
+                    seen_titles.add(art.title)
+                    all_articles.append(art)
+        for t in topics:
+            for art in scraper.scrape_topic(t, max_articles=15, known_universe=known_universe, region="IN"):
+                if art.title and art.title not in seen_titles:
+                    seen_titles.add(art.title)
+                    all_articles.append(art)
+    else:
+        for t in topics:
+            for art in scraper.scrape_topic(t, max_articles=25, known_universe=known_universe, region="US"):
+                if art.title and art.title not in seen_titles:
+                    seen_titles.add(art.title)
+                    all_articles.append(art)
 
     ticker_signals = aggregate_ticker_news_signals(all_articles)
     payload = {
         "updated_ts": time.time(),
         "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "region": eff_region,
         "topics": list(topics),
         "article_count": len(all_articles),
         "discovered_tickers": sorted(ticker_signals.keys()),
         "ticker_signals": ticker_signals,
-        "articles": [a.model_dump() for a in all_articles[:50]],
+        "articles": [a.model_dump() for a in all_articles[:60]],
     }
     if all_articles:
-        _save_news_cache(payload, cache_path)
+        _save_news_cache(payload, eff_cache)
     return payload
 
 
@@ -691,6 +885,7 @@ def fetch_ticker_due_diligence_news(
     ticker: str,
     max_articles: int = 5,
     cached_intel: Optional[Dict[str, Any]] = None,
+    region: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Retrieve targeted Google News headlines + sentiment + catalysts for a single ticker
@@ -700,6 +895,8 @@ def fetch_ticker_due_diligence_news(
     if not sym:
         return {"ticker": "", "news_count": 0, "news_sentiment": 0.0, "news_bias": "NEUTRAL_NEWS", "catalysts": [], "headlines": []}
 
+    eff_region = (region or ("IN" if sym.endswith((".NS", ".BO")) or sym.startswith(("NSE:", "BSE:")) else "US")).strip().upper()
+
     # Reuse topic cache if already rich enough
     if cached_intel:
         sig = (cached_intel.get("ticker_signals") or {}).get(sym)
@@ -707,7 +904,9 @@ def fetch_ticker_due_diligence_news(
             return sig
 
     scraper = GoogleNewsScraper()
-    arts = scraper.scrape_query(f"{sym} stock", max_articles=max_articles, known_universe={sym})
+    q_base = sym[:-3] if sym.endswith((".NS", ".BO")) else sym
+    q_text = f"{q_base} NSE stock India" if eff_region == "IN" else f"{sym} stock"
+    arts = scraper.scrape_query(q_text, max_articles=max_articles, known_universe={sym}, region=eff_region)
     if not arts:
         return {"ticker": sym, "news_count": 0, "news_sentiment": 0.0, "news_bias": "NEUTRAL_NEWS", "catalysts": [], "headlines": []}
 

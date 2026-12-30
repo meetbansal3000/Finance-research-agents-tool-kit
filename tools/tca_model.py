@@ -76,6 +76,9 @@ class TCAModelV2:
         is_htb: bool = False,
         is_maker: bool = False,
         config: Optional[DeskV2Config] = None,
+        market_region: Optional[str] = None,
+        symbol: Optional[str] = None,
+        is_intraday: bool = False,
     ) -> Dict[str, Any]:
         """
         Compute TCA v2 spread, market-impact slippage, fees, and short/SSR diagnostics.
@@ -111,11 +114,22 @@ class TCAModelV2:
             fee_pct = fcfg["maker_fee_pct"] if is_maker else fcfg["taker_fee_pct"]
             commission_fees = notional_value * (fee_pct / 100.0)
         else:
-            fcfg = ExecutionCostModel.FEE_SCHEDULES["Equities"]
-            if clean_side == "SELL":
-                commission_fees = (notional_value * fcfg["regulatory_sec_fee_pct"]) + (
-                    qty * fcfg["finra_taf_per_share"]
+            from tools.market_calendar import is_indian_market_symbol
+            eff_region = (market_region or "").strip().upper()
+            if not eff_region and symbol and is_indian_market_symbol(symbol):
+                eff_region = "IN"
+            if eff_region == "IN":
+                commission_fees = ExecutionCostModel.calculate_indian_equity_fees(
+                    side=clean_side,
+                    notional_inr=notional_value,
+                    is_intraday=is_intraday,
                 )
+            else:
+                fcfg = ExecutionCostModel.FEE_SCHEDULES["Equities"]
+                if clean_side == "SELL":
+                    commission_fees = (notional_value * fcfg["regulatory_sec_fee_pct"]) + (
+                        qty * fcfg["finra_taf_per_share"]
+                    )
 
         # 2. Tiered / Live Half-Spread Crossing Cost
         tier_info = cls.classify_liquidity_tier(

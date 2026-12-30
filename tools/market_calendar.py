@@ -139,3 +139,106 @@ def next_nyse_trading_day(d: datetime.date) -> datetime.date:
     while not is_nyse_trading_day(cur):
         cur += datetime.timedelta(days=1)
     return cur
+
+
+# =============================================================================
+# INDIAN NSE / BSE MARKET CALENDAR (IST, Asia/Kolkata)
+# =============================================================================
+
+_NSE_KNOWN_HOLIDAYS: Dict[int, Dict[tuple[int, int], str]] = {
+    2025: {
+        (2, 26): "Mahashivratri",
+        (3, 14): "Holi",
+        (3, 31): "Id-Ul-Fitr (Ramadan Eid)",
+        (4, 10): "Shri Mahavir Jayanti",
+        (4, 14): "Dr. Baba Saheb Ambedkar Jayanti",
+        (5, 1): "Maharashtra Day",
+        (8, 27): "Ganesh Chaturthi",
+        (10, 2): "Mahatma Gandhi Jayanti / Dussehra",
+        (10, 21): "Diwali Laxmi Pujan",
+        (10, 22): "Diwali-Balipratipada",
+        (11, 5): "Prakash Gurpurb Sri Guru Nanak Dev",
+    },
+    2026: {
+        (3, 3): "Holi",
+        (3, 26): "Shri Ram Navami",
+        (3, 31): "Shri Mahavir Jayanti",
+        (4, 14): "Dr. Baba Saheb Ambedkar Jayanti",
+        (5, 1): "Maharashtra Day",
+        (5, 28): "Bakri Id",
+        (6, 26): "Muharram",
+        (9, 14): "Ganesh Chaturthi",
+        (10, 2): "Mahatma Gandhi Jayanti",
+        (10, 20): "Dussehra",
+        (11, 10): "Diwali-Balipratipada",
+        (11, 24): "Prakash Gurpurb Sri Guru Nanak Dev",
+    },
+}
+
+
+@lru_cache(maxsize=64)
+def nse_holidays_for_year(year: int) -> Dict[datetime.date, str]:
+    """Return `{date: holiday_name}` of NSE full-day closures for `year`."""
+    holidays: Dict[datetime.date, str] = {}
+    # Fixed national holidays (when falling on weekdays)
+    for m, d, label in (
+        (1, 26, "Republic Day"),
+        (8, 15, "Independence Day"),
+        (10, 2, "Mahatma Gandhi Jayanti"),
+        (12, 25, "Christmas"),
+    ):
+        dt_val = datetime.date(year, m, d)
+        if dt_val.weekday() < 5:
+            holidays[dt_val] = label
+
+    holidays[_easter_sunday(year) - datetime.timedelta(days=2)] = "Good Friday"
+
+    for (m, d), label in _NSE_KNOWN_HOLIDAYS.get(year, {}).items():
+        dt_val = datetime.date(year, m, d)
+        if dt_val.weekday() < 5:
+            holidays[dt_val] = label
+
+    return holidays
+
+
+def is_nse_holiday(d: datetime.date) -> bool:
+    return d in nse_holidays_for_year(d.year)
+
+
+def nse_holiday_name(d: datetime.date) -> Optional[str]:
+    return nse_holidays_for_year(d.year).get(d)
+
+
+def is_nse_trading_day(d: datetime.date) -> bool:
+    return d.weekday() < 5 and not is_nse_holiday(d)
+
+
+def nse_session_close_time(d: datetime.date) -> datetime.time:
+    del d
+    return datetime.time(15, 30)
+
+
+def previous_nse_trading_day(d: datetime.date) -> datetime.date:
+    cur = d - datetime.timedelta(days=1)
+    while not is_nse_trading_day(cur):
+        cur -= datetime.timedelta(days=1)
+    return cur
+
+
+def next_nse_trading_day(d: datetime.date) -> datetime.date:
+    cur = d + datetime.timedelta(days=1)
+    while not is_nse_trading_day(cur):
+        cur += datetime.timedelta(days=1)
+    return cur
+
+
+def is_indian_market_symbol(symbol: Optional[str]) -> bool:
+    """Return True if ticker uses NSE/BSE/MCX Indian suffix or exchange prefix."""
+    sym = str(symbol or "").strip().upper()
+    if not sym:
+        return False
+    return (
+        sym.endswith((".NS", ".BO"))
+        or sym.startswith(("NSE:", "BSE:", "NFO:", "BFO:", "MCX:"))
+        or sym in {"^NSEI", "^NSEBANK", "^CNXIT", "^INDIAVIX", "^BSESN"}
+    )

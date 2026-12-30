@@ -167,12 +167,17 @@ class MultiSourceNewsProvider:
 
         warnings: List[str] = []
         items: List[NewsItem] = []
-        query = (
-            f"{norm.split('/', 1)[0]} crypto when:7d"
-            if is_crypto_symbol(norm)
-            else f"{norm} stock when:7d"
-        )
-        url = f"{GOOGLE_NEWS_RSS_URL}?q={quote_plus(query)}&hl=en-US&gl=US&ceid=US:en"
+        is_in = norm.endswith((".NS", ".BO")) or norm.startswith(("NSE:", "BSE:"))
+        if is_crypto_symbol(norm):
+            query = f"{norm.split('/', 1)[0]} crypto when:7d"
+            url = f"{GOOGLE_NEWS_RSS_URL}?q={quote_plus(query)}&hl=en-US&gl=US&ceid=US:en"
+        elif is_in:
+            base_q = norm[:-3] if norm.endswith((".NS", ".BO")) else norm.split(":", 1)[-1]
+            query = f"{base_q} NSE stock when:7d"
+            url = f"{GOOGLE_NEWS_RSS_URL}?q={quote_plus(query)}&hl=en-IN&gl=IN&ceid=IN:en"
+        else:
+            query = f"{norm} stock when:7d"
+            url = f"{GOOGLE_NEWS_RSS_URL}?q={quote_plus(query)}&hl=en-US&gl=US&ceid=US:en"
 
         try:
             resp = await asyncio.wait_for(self._get_client().get(url), timeout=self.timeout)
@@ -207,8 +212,10 @@ class MultiSourceNewsProvider:
 
         warnings: List[str] = []
         items: List[NewsItem] = []
-        yahoo_sym = _to_yahoo_symbol(norm)
-        url = f"{YAHOO_FINANCE_RSS_URL}?s={quote_plus(yahoo_sym)}&region=US&lang=en-US"
+        is_in = norm.endswith((".NS", ".BO"))
+        yahoo_sym = norm if is_in else _to_yahoo_symbol(norm)
+        region_q = "region=IN&lang=en-IN" if is_in else "region=US&lang=en-US"
+        url = f"{YAHOO_FINANCE_RSS_URL}?s={quote_plus(yahoo_sym)}&{region_q}"
 
         try:
             resp = await asyncio.wait_for(self._get_client().get(url), timeout=self.timeout)

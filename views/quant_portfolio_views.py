@@ -177,7 +177,7 @@ def render_portfolio_construction_lab(ctx: Dict[str, Any]) -> None:
             st.session_state["custom_port_tickers_str"] = custom_tickers_input
         with col_presets:
             st.markdown("<div style='font-size: 0.8rem; color: var(--text-muted); margin-bottom: 4px;'>Quick Preset Baskets:</div>", unsafe_allow_html=True)
-            b_c1, b_c2, b_c3 = st.columns(3)
+            b_c1, b_c2, b_c3, b_c4 = st.columns(4)
             with b_c1:
                 if st.button("Big Tech 5", key="btn_preset_tech", width="stretch"):
                     st.session_state["custom_port_tickers_str"] = "AAPL, MSFT, NVDA, GOOGL, AMZN"
@@ -187,6 +187,10 @@ def render_portfolio_construction_lab(ctx: Dict[str, Any]) -> None:
                     st.session_state["custom_port_tickers_str"] = "NVDA, TSM, AVGO, MSFT, META"
                     st.rerun()
             with b_c3:
+                if st.button("🇮🇳 Nifty 5", key="btn_preset_nifty", width="stretch"):
+                    st.session_state["custom_port_tickers_str"] = "RELIANCE.NS, TCS.NS, HDFCBANK.NS, INFY.NS, ICICIBANK.NS"
+                    st.rerun()
+            with b_c4:
                 if st.button("Watchlist", key="btn_preset_wl", width="stretch"):
                     st.session_state["custom_port_tickers_str"] = ", ".join(st.session_state.get("watchlist", ["AAPL", "MSFT"]))
                     st.rerun()
