@@ -115,6 +115,8 @@ def _record_derived(
     ticker: str,
     source_tag: str,
     notes: str,
+    payload: Optional[Any] = None,
+    input_refs: Optional[List[str]] = None,
 ) -> Optional[str]:
     if ledger is None:
         return None
@@ -128,6 +130,8 @@ def _record_derived(
             ticker=ticker,
             source_tag=source_tag,
             notes=notes,
+            payload=payload if payload is not None else output,
+            input_refs=input_refs,
         )
     except Exception:
         return None
@@ -477,6 +481,8 @@ class IndustryResearchAnalyst:
             ticker=sym,
             source_tag="INDUSTRY_PEERS",
             notes=f"Peer relative positioning for {sym} ({len(valid_peers)} peers)",
+            payload=metrics,
+            input_refs=list(ledger_ids) or None,
         )
         if l_id:
             ledger_ids.append(l_id)
@@ -724,8 +730,33 @@ class GeopoliticalRiskAnalyst:
             except Exception as exc:
                 warnings.append(f"FuturesCommodityAgent failed: {str(exc)[:140]}")
 
+        # 3b. Advisory Polymarket event/macro catalyst odds (strictly non-overriding)
+        pm_query = str(ctx.get("polymarket_query") or f"{sym} tariff OR recession OR Fed rate").strip()
+        pm_res = self.source_hub.get_polymarket_odds(pm_query) or {}
+        if pm_res.get("ledger_id"):
+            ledger_ids.append(str(pm_res["ledger_id"]))
+        pm_markets = [m for m in (pm_res.get("markets") or []) if isinstance(m, dict)]
+        polymarket_summary: Dict[str, Any] = {
+            "query": pm_query,
+            "status": pm_res.get("status"),
+            "source_tag": "POLYMARKET_PUBLIC",
+            "advisory_only": True,
+            "overrides_risk_gates": False,
+            "market_count": len(pm_markets),
+            "markets": pm_markets[:5],
+        }
+        if pm_markets:
+            sources.append("terminal.providers.polymarket_provider (POLYMARKET_PUBLIC)")
+
         has_any_data = bool(news_available or dgs10 is not None or dgs2 is not None or macro_desk_output or commodity_summary)
         if not has_any_data:
+            if pm_markets:
+                top_m = pm_markets[0]
+                prob = _safe_float(top_m.get("implied_probability"))
+                if prob is not None:
+                    key_points.append(
+                        f"Advisory Polymarket odds ({pm_query}): '{str(top_m.get('question') or '')[:100]}' implied {prob * 100.0:.1f}% (advisory only)."
+                    )
             return SpecialistFinding(
                 agent_id=self.agent_id,
                 agent_name=self.agent_name,
@@ -741,7 +772,9 @@ class GeopoliticalRiskAnalyst:
                     "dgs10": None,
                     "dgs2": None,
                     "spread_2y_10y_bps": None,
+                    "polymarket_odds": polymarket_summary,
                 },
+                key_points=key_points,
                 sources=_dedupe_strings(sources),
                 ledger_ids=_dedupe_strings(ledger_ids),
                 reused_modules=list(self.reused_modules),
@@ -780,6 +813,14 @@ class GeopoliticalRiskAnalyst:
                 f"annualized roll yield {commodity_summary['roll_yield_annual_pct']}%."
             )
 
+        if pm_markets:
+            for top_m in pm_markets[:2]:
+                prob = _safe_float(top_m.get("implied_probability"))
+                if prob is not None:
+                    key_points.append(
+                        f"Advisory Polymarket odds ({pm_query}): '{str(top_m.get('question') or '')[:100]}' implied {prob * 100.0:.1f}% (advisory only)."
+                    )
+
         risk_score = round(min(100.0, risk_points), 1)
         if risk_score >= 60.0:
             signal: SignalDirection = "bearish"
@@ -816,6 +857,7 @@ class GeopoliticalRiskAnalyst:
             "curve_regime": curve_regime,
             "macro_desk_summary": macro_desk_output,
             "commodity_term_structure": commodity_summary,
+            "polymarket_odds": polymarket_summary,
             "geopolitical_macro_risk_score": risk_score,
         }
 
@@ -828,11 +870,14 @@ class GeopoliticalRiskAnalyst:
                 "high_severity_headline_count": high_sev_hits,
                 "spread_2y_10y_bps": spread_2y_10y_bps,
                 "geopolitical_macro_risk_score": risk_score,
+                "polymarket_market_count": len(pm_markets),
             },
             source="World News Keyword Screener + FRED/DataLayer Yield Curve",
             ticker=sym,
             source_tag="MACRO_GEOPOLITICS",
             notes=f"Macro/geopolitical risk score {risk_score}/100 for {sym}",
+            payload=metrics,
+            input_refs=list(ledger_ids) or None,
         )
         if l_id:
             ledger_ids.append(l_id)
@@ -914,6 +959,38 @@ class HeadOfIndustryGeopoliticalResearch:
         ledger_ids = _dedupe_strings([lid for f in findings for lid in f.ledger_ids])
         warnings = _dedupe_strings([w for f in findings for w in f.warnings])
         signal = _aggregate_signal(score, len(available_findings) == 0, bool(red_flags))
+
+        synth_id = _record_derived(
+            self.ledger,
+            tool="market_intelligence.industry_geopolitical_lead",
+            inputs={"ticker": sym},
+            output={
+                "status": status,
+                "signal": signal,
+                "score": score,
+                "confidence": confidence,
+                "available_specialists": len(available_findings),
+            },
+            source="Division 3 Industry & Geopolitics Synthesis",
+            ticker=sym,
+            source_tag="MACRO_GEOPOLITICS",
+            notes=f"Industry & Geopolitics division synthesis for {sym}",
+            payload={
+                "division_id": self.division_id,
+                "ticker": sym,
+                "status": status,
+                "signal": signal,
+                "score": score,
+                "confidence": confidence,
+                "specialists": {
+                    f.agent_id: {"status": f.status, "signal": f.signal, "metrics": f.metrics}
+                    for f in findings
+                },
+            },
+            input_refs=list(ledger_ids) or None,
+        )
+        if synth_id:
+            ledger_ids.append(synth_id)
 
         summary = (
             f"Division 3 ({self.lead_name}) for {sym}: status={status}, signal={signal}, "

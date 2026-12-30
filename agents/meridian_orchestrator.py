@@ -23,6 +23,7 @@ import pandas as pd
 import yfinance as yf
 from tools.ledger import ProvenanceLedger
 from tools.data_layer import DataLayer
+from tools.turn_scope import TurnScope
 from tools.calc.markowitz_opt import run_markowitz_optimization as _calc_markowitz_optimization
 from tools.calc.ma_crossover import run_ma_crossover_backtest as _calc_ma_crossover_backtest
 from agents.options_greek_agent import OptionsGreekStrategist
@@ -83,6 +84,29 @@ class MeridianMultiAssetOrchestrator:
         6. Compile audited memorandum with Red Flags and HMAC-SHA256 signatures
         """
         timestamp = datetime.datetime.now().isoformat()
+        with TurnScope(turn_id=f"committee_{portfolio_name}_{self.ledger.run_id}"):
+            return self._run_multi_asset_committee_impl(
+                portfolio_name=portfolio_name,
+                total_capital_usd=total_capital_usd,
+                allocations_usd=allocations_usd,
+                timestamp=timestamp,
+                options_spec=options_spec,
+                futures_spec=futures_spec,
+                macro_spec=macro_spec,
+                crypto_spec=crypto_spec,
+            )
+
+    def _run_multi_asset_committee_impl(
+        self,
+        portfolio_name: str,
+        total_capital_usd: float,
+        allocations_usd: Dict[str, float],
+        timestamp: str,
+        options_spec: Optional[Dict[str, Any]] = None,
+        futures_spec: Optional[Dict[str, Any]] = None,
+        macro_spec: Optional[Dict[str, Any]] = None,
+        crypto_spec: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         desk_reports: Dict[str, Any] = {}
 
         # 1. Options Desk Analysis

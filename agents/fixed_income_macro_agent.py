@@ -120,3 +120,38 @@ class FixedIncomeMacroAgent:
             "red_flags": red_flags,
             "portfolio_duration_recommendation": "UNDERWEIGHT_DURATION" if curve_res["is_inverted"] else "NEUTRAL_BENCHMARK"
         }
+
+    def fetch_macro_catalyst_odds(
+        self,
+        query: str,
+        *,
+        provider: Optional[Any] = None,
+        offline: bool = False,
+        min_liquidity: float = 1000.0,
+        limit: int = 5,
+    ) -> Dict[str, Any]:
+        """
+        Advisory catalyst probabilities from read-only Polymarket public markets.
+        Provides macro context only and never overrides quantitative or risk-veto gates.
+        """
+        from terminal.providers.polymarket_provider import PolymarketProvider
+
+        pm = provider if provider is not None else PolymarketProvider()
+        res = pm.search_markets(
+            query,
+            limit=limit,
+            min_liquidity=min_liquidity,
+            offline=offline,
+            ledger=self.ledger,
+        )
+        return {
+            "agent": self.agent_role,
+            "advisory_only": True,
+            "overrides_risk_gates": False,
+            "query": query,
+            "status": res.get("status"),
+            "source_tag": res.get("source_tag"),
+            "markets": res.get("markets", []),
+            "provenance_ledger_id": res.get("ledger_id"),
+            "as_of_utc": res.get("as_of_utc"),
+        }

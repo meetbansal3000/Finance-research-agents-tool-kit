@@ -118,6 +118,7 @@ class ChiefIntelligenceReport(BaseModel):
     total_registry_agents: int = 23
     ledger_entries_count: int = 0
     ledger_integrity_verified: bool = True
+    pit_lessons_applied: List[str] = Field(default_factory=list)
     warnings: List[str] = Field(default_factory=list)
 
 

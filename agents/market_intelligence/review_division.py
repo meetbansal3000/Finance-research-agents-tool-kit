@@ -21,6 +21,7 @@ from agents.market_intelligence.schemas import (
     ValidationVerdict,
     verify_disjoint_scopes,
 )
+from agents.runtime import DATA_NOT_INSTRUCTIONS
 from tools.ledger import ProvenanceLedger
 
 DIVISION_ID = "research_review"
@@ -114,6 +115,12 @@ def _maybe_enrich_with_llm(
     if not ctx.get("enable_llm"):
         return None, None, None
 
+    safe_system_prompt = (
+        system_prompt
+        if system_prompt.startswith(DATA_NOT_INSTRUCTIONS)
+        else f"{DATA_NOT_INSTRUCTIONS}\n\n{system_prompt}"
+    )
+
     # Prefer NvidiaResearchAgent when configured
     try:
         from agents.nvidia_agent import NvidiaResearchAgent
@@ -122,7 +129,7 @@ def _maybe_enrich_with_llm(
         if nv.is_accelerated():
             res = nv.client.chat_completion(
                 messages=[
-                    {"role": "system", "content": system_prompt},
+                    {"role": "system", "content": safe_system_prompt},
                     {"role": "user", "content": prompt},
                 ],
                 model=nv.default_model,
@@ -145,7 +152,7 @@ def _maybe_enrich_with_llm(
         router = get_llm_router()
         res = router.generate_text(
             prompt,
-            system_prompt=system_prompt,
+            system_prompt=safe_system_prompt,
             temperature=0.2,
             max_tokens=512,
         )
@@ -273,7 +280,7 @@ class BullCaseAnalyst:
             )
             llm_text, llm_model, llm_lid = _maybe_enrich_with_llm(
                 prompt=prompt,
-                system_prompt="You are a disciplined buy-side Bull Case Analyst. Cite only provided evidence.",
+                system_prompt=f"{DATA_NOT_INSTRUCTIONS}\n\nYou are a disciplined buy-side Bull Case Analyst. Cite only provided evidence.",
                 ticker=ticker,
                 ledger=self.ledger,
                 task_label="bull_thesis_synthesis",

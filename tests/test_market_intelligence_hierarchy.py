@@ -615,3 +615,331 @@ def test_interactive_3d_workflow_renders_all_23_ai_bots():
     assert "btnOrbitView" in html
     assert "btnSimulate" in html
     assert "HARD FIREWALL" in html
+
+
+# ---------------------------------------------------------------------------
+# 8. Adopted TradingAgents v1.0.4 Runtime Upgrades (5/5 Integrations)
+# ---------------------------------------------------------------------------
+
+def test_source_hub_turn_scope_semaphore_and_transient_eviction():
+    import concurrent.futures
+    import threading
+    import time
+
+    from tools.turn_scope import TurnScope
+
+    active = 0
+    max_active = 0
+    lock = threading.Lock()
+    attempts = 0
+
+    def slow_quote(sym: str) -> Dict[str, Any]:
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+        time.sleep(0.04)
+        with lock:
+            active -= 1
+        return {"status": "ok", "available": True, "ticker": sym, "price": 125.0}
+
+    def flaky_news(sym: str) -> Dict[str, Any]:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return {"status": "data_unavailable", "available": False, "ticker": sym, "reason": "transient_503"}
+        return {
+            "status": "ok",
+            "available": True,
+            "ticker": sym,
+            "news_count": 2,
+            "headlines": ["Earnings beat", "Guidance raised"],
+            "sources": ["Reuters"],
+        }
+
+    ledger = ProvenanceLedger(run_id="test_hub_turn_scope")
+    hub = MarketIntelligenceSourceHub(
+        ledger=ledger,
+        offline=False,
+        max_concurrent_data_calls=2,
+        overrides={"get_quote": slow_quote, "get_news_articles": flaky_news},
+    )
+
+    with TurnScope(turn_id="mi_sem_evict", max_concurrent_data_calls=2) as scope:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            syms = ["AAPL", "MSFT", "NVDA", "META", "AMZN", "GOOGL"]
+            out = list(pool.map(scope.bind(hub.get_quote), syms))
+        assert len(out) == 6
+        assert max_active <= 2
+
+        # First call returns transient data_unavailable -> MUST NOT be stuck in cache
+        r1 = hub.get_news_articles("NVDA")
+        assert r1["status"] == "data_unavailable"
+        # Retry succeeds and gets cached
+        r2 = hub.get_news_articles("NVDA")
+        assert r2["status"] == "ok"
+        r3 = hub.get_news_articles("NVDA")
+        assert r3["status"] == "ok"
+        stats = scope.stats()
+
+    assert attempts == 2
+    assert stats["evicted_failures"] == 1
+    assert hub.get_fetch_stats()["news_articles::NVDA"] == 2
+
+
+def test_chief_division_timeout_graceful_degradation_and_events():
+    import time
+
+    from agents.runtime import AgentEvent
+
+    overrides = _build_synthetic_overrides("NVDA")
+    events: List[AgentEvent] = []
+    chief = ChiefMarketIntelligenceOfficer(
+        offline=True,
+        overrides=overrides,
+        division_timeout_s=0.15,
+        wall_time_s=5.0,
+        max_verification_rounds=0,
+    )
+
+    def _hung_division(ticker: str, context=None) -> DivisionDossier:
+        time.sleep(1.5)
+        raise AssertionError("Should have timed out before completing")
+
+    chief.division_leads["industry_geopolitics"].run = _hung_division
+
+    start = time.monotonic()
+    report = chief.run_intelligence_brief(
+        "NVDA",
+        context={"implied_volatility": 0.42},
+        event_callback=events.append,
+    )
+    elapsed = time.monotonic() - start
+
+    assert elapsed < 1.2
+    geo = report.divisions["industry_geopolitics"]
+    assert geo.status in ("partial", "data_unavailable")
+    assert any("division_timeout:" in w for w in geo.warnings)
+    assert any("division_timeout:" in w for w in report.warnings)
+    assert report.divisions["equity_research"].status != "data_unavailable"
+
+    event_types = [e.event_type for e in events]
+    assert "agent.started" in event_types
+    assert "cap.reached" in event_types
+    assert "division.completed" in event_types
+    assert "agent.completed" in event_types
+
+
+def test_zero_copy_ledger_payload_and_input_refs_lineage():
+    from tools.ledger import resolve_ledger_refs
+
+    overrides = _build_synthetic_overrides("NVDA")
+    ledger = ProvenanceLedger(run_id="test_zero_copy")
+    chief = ChiefMarketIntelligenceOfficer(ledger=ledger, offline=True, overrides=overrides)
+    report = chief.run_intelligence_brief("NVDA", context={"implied_volatility": 0.42})
+
+    # Verify chief verification_loop entry carries payload + input_refs pointing to division ledger IDs
+    chief_entries = [
+        (lid, entry)
+        for lid, entry in ledger.entries.items()
+        if entry.get("tool") == "market_intelligence.chief.verification_loop"
+    ]
+    assert len(chief_entries) == 1
+    chief_lid, chief_entry = chief_entries[0]
+    assert chief_entry.get("input_refs")
+    assert len(chief_entry["input_refs"]) > 0
+
+    resolved, refs, errs = resolve_ledger_refs(
+        {
+            "ticker": {"ref": chief_lid, "path": "ticker"},
+            "eq_score": {"ref": chief_lid, "path": "division_scores.equity_research.score"},
+            "val_status": {"ref": chief_lid, "path": "final_validation_status"},
+        },
+        ledger,
+    )
+    assert errs == []
+    assert refs == [chief_lid]
+    assert resolved["ticker"] == "NVDA"
+    assert resolved["eq_score"] == report.divisions["equity_research"].score
+    assert resolved["val_status"] == report.validation_status
+
+    # Verify all 4 division synthesis entries have structured payload & input_refs
+    div_tools = {
+        "market_intelligence.market_news_research_lead",
+        "market_intelligence.equity_research_lead",
+        "market_intelligence.industry_geopolitical_lead",
+        "market_intelligence.market_activity_ownership_lead",
+    }
+    found_tools = set()
+    for lid, entry in ledger.entries.items():
+        if entry.get("tool") in div_tools:
+            found_tools.add(entry["tool"])
+            assert entry.get("input_refs"), f"Missing input_refs on {entry['tool']}"
+            res_div, _refs, div_errs = resolve_ledger_refs(
+                {"div_signal": {"ref": lid, "path": "signal"}},
+                ledger,
+            )
+            assert div_errs == []
+            assert res_div["div_signal"] in ("bullish", "bearish", "neutral", "caution", "unknown")
+    assert found_tools == div_tools
+
+
+def test_pit_safe_lessons_injection_excludes_future_lessons(tmp_path: Path):
+    lessons_file = tmp_path / "lessons.jsonl"
+    past_lesson = {
+        "decision_id": "DEC_PAST",
+        "ticker": "NVDA",
+        "horizon_sessions": 5,
+        "decided_at": "2026-01-02",
+        "resolved_date": "2026-01-10",
+        "direction": "LONG",
+        "benchmark": "SPY",
+        "raw_return": 0.06,
+        "benchmark_return": 0.01,
+        "alpha": 0.05,
+        "lesson_text": "PAST_LESSON_VISIBLE: Avoid chasing extended earnings gaps.",
+        "provider": "yfinance",
+        "created_at_utc": "2026-01-10T22:00:00Z",
+    }
+    future_lesson = {
+        "decision_id": "DEC_FUTURE",
+        "ticker": "NVDA",
+        "horizon_sessions": 20,
+        "decided_at": "2026-02-01",
+        "resolved_date": "2026-03-05",
+        "direction": "LONG",
+        "benchmark": "SPY",
+        "raw_return": -0.10,
+        "benchmark_return": 0.01,
+        "alpha": -0.11,
+        "lesson_text": "FUTURE_LESSON_LEAK: Must never appear before 2026-03-05.",
+        "provider": "yfinance",
+        "created_at_utc": "2026-03-05T22:00:00Z",
+    }
+    lessons_file.write_text(
+        json.dumps(past_lesson) + "\n" + json.dumps(future_lesson) + "\n",
+        encoding="utf-8",
+    )
+
+    overrides = _build_synthetic_overrides("NVDA")
+    chief = ChiefMarketIntelligenceOfficer(offline=True, overrides=overrides)
+    report = chief.run_intelligence_brief(
+        "NVDA",
+        context={"implied_volatility": 0.42},
+        as_of_date="2026-01-15",
+        lessons_path=str(lessons_file),
+    )
+
+    assert len(report.pit_lessons_applied) == 1
+    assert "PAST_LESSON_VISIBLE" in report.pit_lessons_applied[0]
+    assert all("FUTURE_LESSON_LEAK" not in item for item in report.pit_lessons_applied)
+
+    md = chief.render_markdown(report)
+    assert "PIT-Safe Lessons Applied" in md
+    assert "PAST_LESSON_VISIBLE" in md
+    assert "FUTURE_LESSON_LEAK" not in md
+
+
+def test_geopolitical_analyst_advisory_polymarket_odds():
+    from agents.market_intelligence.industry_geopolitics_division import GeopoliticalRiskAnalyst
+
+    overrides = _build_synthetic_overrides("NVDA")
+    overrides["get_polymarket_odds"] = {
+        "status": "ok",
+        "source_tag": "POLYMARKET_PUBLIC",
+        "advisory_only": True,
+        "markets": [
+            {
+                "question": "Will US impose new semiconductor tariffs in 2027?",
+                "implied_probability": 0.44,
+                "liquidity_usd": 45000.0,
+                "volume_usd": 120000.0,
+            }
+        ],
+    }
+
+    ledger = ProvenanceLedger(run_id="test_pm_geo")
+    hub = MarketIntelligenceSourceHub(ledger=ledger, offline=True, overrides=overrides)
+    analyst = GeopoliticalRiskAnalyst(source_hub=hub, ledger=ledger)
+    finding = analyst.analyze("NVDA", context={"polymarket_query": "semiconductor tariffs"})
+
+    pm_meta = finding.metrics["polymarket_odds"]
+    assert pm_meta["source_tag"] == "POLYMARKET_PUBLIC"
+    assert pm_meta["advisory_only"] is True
+    assert pm_meta["overrides_risk_gates"] is False
+    assert pm_meta["market_count"] == 1
+    assert any("Advisory Polymarket odds" in kp for kp in finding.key_points)
+    assert any(
+        entry.get("source_tag") == "POLYMARKET_PUBLIC"
+        for entry in ledger.entries.values()
+    )
+
+    # Confirm strictly advisory: does NOT flip data_unavailable when no news/macro data exist
+    hub_only_pm = MarketIntelligenceSourceHub(
+        ledger=ProvenanceLedger(run_id="test_pm_only"),
+        offline=True,
+        overrides={"get_polymarket_odds": overrides["get_polymarket_odds"]},
+    )
+    f_only = GeopoliticalRiskAnalyst(source_hub=hub_only_pm, ledger=hub_only_pm.ledger).analyze("NVDA")
+    assert f_only.status == "data_unavailable"
+    assert f_only.metrics["polymarket_odds"]["market_count"] == 1
+
+
+def test_cli_intelligence_plan_and_json_ndjson():
+    import subprocess
+    import sys
+
+    from agents.runtime import AgentEvent
+
+    # --mode intelligence --plan --json
+    plan_proc = subprocess.run(
+        [sys.executable, "run_research.py", "NVDA", "--mode", "intelligence", "--plan", "--json"],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15,
+    )
+    plan_lines = [ln for ln in plan_proc.stdout.splitlines() if ln.strip()]
+    assert len(plan_lines) == 1
+    plan_ev = AgentEvent.model_validate_json(plan_lines[0])
+    assert plan_ev.event_type == "plan.updated"
+    assert plan_ev.payload["pipeline_mode"] == "intelligence"
+    assert plan_ev.payload["total_agents"] == 23
+    assert plan_ev.payload["tier_counts"] == {"chief": 1, "lead": 5, "specialist": 17}
+    assert plan_ev.payload["disjoint_scopes_verified"] is True
+    assert plan_ev.payload["network_calls_made"] == 0
+    assert plan_ev.payload["llm_calls_made"] == 0
+
+    # --mode intelligence --offline --json
+    repo_root = Path(__file__).resolve().parent.parent
+    tmp_dir = tempfile.mkdtemp(prefix="mi_ndjson_test_", dir=str(repo_root))
+    try:
+        rel_out = os.path.relpath(tmp_dir, str(repo_root))
+        run_proc = subprocess.run(
+            [
+                sys.executable,
+                "run_research.py",
+                "NVDA",
+                "--mode",
+                "intelligence",
+                "--offline",
+                "--json",
+                "--output-dir",
+                rel_out,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+        run_lines = [ln for ln in run_proc.stdout.splitlines() if ln.strip()]
+        assert len(run_lines) >= 2
+        parsed_events = [AgentEvent.model_validate_json(ln) for ln in run_lines]
+        types = [ev.event_type for ev in parsed_events]
+        assert types[0] == "agent.started"
+        assert "division.completed" in types
+        assert types[-1] == "agent.completed"
+        assert (Path(tmp_dir) / "market_intelligence_brief.md").exists()
+        assert (Path(tmp_dir) / "market_intelligence_brief.provenance.json").exists()
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)

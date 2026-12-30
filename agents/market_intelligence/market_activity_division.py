@@ -94,6 +94,8 @@ def _record_derived(
     ticker: str,
     source_tag: str,
     notes: str,
+    payload: Optional[Any] = None,
+    input_refs: Optional[List[str]] = None,
 ) -> Optional[str]:
     if ledger is None:
         return None
@@ -107,6 +109,8 @@ def _record_derived(
             ticker=ticker,
             source_tag=source_tag,
             notes=notes,
+            payload=payload if payload is not None else output,
+            input_refs=input_refs,
         )
     except Exception:
         return None
@@ -418,6 +422,8 @@ class MarketVolumeIntelligenceAnalyst:
             ticker=sym,
             source_tag="VOLUME_LIQUIDITY",
             notes=f"Volume/liquidity flow for {sym}: RVOL={metrics['rvol']}x, OBV={obv_trend}",
+            payload=metrics,
+            input_refs=list(ledger_ids) or None,
         )
         if l_id:
             ledger_ids.append(l_id)
@@ -637,6 +643,8 @@ class InsiderActivityAnalyst:
             ticker=sym,
             source_tag="INSIDER_FORM4",
             notes=f"Insider trades for {sym}: {buy_count} buys / {sell_count} sells",
+            payload=metrics,
+            input_refs=list(ledger_ids) or None,
         )
         if l_id:
             ledger_ids.append(l_id)
@@ -850,6 +858,8 @@ class FundHoldingsResearchAnalyst:
             ticker=sym,
             source_tag="FUND_HOLDINGS",
             notes=f"Institutional sponsorship={breadth}, top-10={top_10_inst_pct}% for {sym}",
+            payload=metrics,
+            input_refs=list(ledger_ids) or None,
         )
         if l_id:
             ledger_ids.append(l_id)
@@ -1065,6 +1075,8 @@ class ShortSellerResearchAnalyst:
             ticker=sym,
             source_tag="SHORT_INTEREST",
             notes=f"Short interest {short_pct_float}% float, DTC={metrics['days_to_cover']}, hits={len(activist_hits)}",
+            payload=metrics,
+            input_refs=list(ledger_ids) or None,
         )
         if l_id:
             ledger_ids.append(l_id)
@@ -1145,6 +1157,38 @@ class HeadOfMarketActivityOwnershipResearch:
         ledger_ids = _dedupe_strings([lid for f in findings for lid in f.ledger_ids])
         warnings = _dedupe_strings([w for f in findings for w in f.warnings])
         signal = _aggregate_signal(score, len(available_findings) == 0, bool(red_flags))
+
+        synth_id = _record_derived(
+            self.ledger,
+            tool="market_intelligence.market_activity_ownership_lead",
+            inputs={"ticker": sym},
+            output={
+                "status": status,
+                "signal": signal,
+                "score": score,
+                "confidence": confidence,
+                "available_specialists": len(available_findings),
+            },
+            source="Division 4 Market Activity & Ownership Synthesis",
+            ticker=sym,
+            source_tag="MARKET_ACTIVITY",
+            notes=f"Market Activity & Ownership division synthesis for {sym}",
+            payload={
+                "division_id": self.division_id,
+                "ticker": sym,
+                "status": status,
+                "signal": signal,
+                "score": score,
+                "confidence": confidence,
+                "specialists": {
+                    f.agent_id: {"status": f.status, "signal": f.signal, "metrics": f.metrics}
+                    for f in findings
+                },
+            },
+            input_refs=list(ledger_ids) or None,
+        )
+        if synth_id:
+            ledger_ids.append(synth_id)
 
         summary = (
             f"Division 4 ({self.lead_name}) for {sym}: status={status}, signal={signal}, "

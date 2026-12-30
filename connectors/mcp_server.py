@@ -40,6 +40,7 @@ from terminal.providers.alpaca_feed import AlpacaMarketProvider
 from terminal.providers.edgar_provider import EdgarProvider
 from terminal.providers.fred_provider import FredProvider
 from terminal.research_bridge import ResearchBridge, verify_signal_hash
+from tools.ledger import ProvenanceLedger, resolve_ledger_refs
 from tools.promotion_scorecard import evaluate_promotion_scorecard
 import yfinance as yf
 
@@ -1593,8 +1594,17 @@ def handle_meridian_get_promotion_scorecard(
     return scorecard
 
 
-def dispatch_tool(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
-    """Execute tool by name with arguments."""
+def dispatch_tool(
+    tool_name: str,
+    arguments: Dict[str, Any],
+    ledger: Optional[ProvenanceLedger] = None,
+    current_step: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Execute tool by name with arguments, optionally resolving zero-copy ledger refs."""
+    if ledger is not None and arguments:
+        arguments, _refs, ref_errors = resolve_ledger_refs(arguments, ledger, current_step=current_step)
+        if ref_errors:
+            raise ValueError(f"Ledger reference resolution failed for '{tool_name}': {'; '.join(ref_errors)}")
     if tool_name == "resolve_ticker":
         return handle_resolve_ticker(arguments.get("query", ""))
     elif tool_name == "get_live_quote":
@@ -1744,7 +1754,11 @@ def log_debug(msg: str) -> None:
     sys.stderr.flush()
 
 
-def process_message(request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def process_message(
+    request: Dict[str, Any],
+    ledger: Optional[ProvenanceLedger] = None,
+    current_step: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
     """Process incoming JSON-RPC 2.0 MCP message."""
     method = request.get("method")
     req_id = request.get("id")
@@ -1797,7 +1811,7 @@ def process_message(request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         tool_name = params.get("name")
         arguments = params.get("arguments", {})
         try:
-            result_data = dispatch_tool(tool_name, arguments)
+            result_data = dispatch_tool(tool_name, arguments, ledger=ledger, current_step=current_step)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,

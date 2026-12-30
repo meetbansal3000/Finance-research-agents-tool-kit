@@ -18,6 +18,32 @@ import threading
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from tools.ledger import ProvenanceLedger
+from tools.turn_scope import current_turn_scope
+
+
+def _is_cacheable_source_result(value: Any) -> bool:
+    """Return False for transient failures so TurnScope/hub retries can refetch."""
+    if value is None:
+        return False
+    if isinstance(value, dict):
+        if value.get("reason") == "offline_mode":
+            return True
+        status = str(value.get("status") or "").lower()
+        if status in ("data_unavailable", "unavailable", "error"):
+            return False
+        if value.get("available") is False and status not in ("ok", "partial"):
+            return False
+        if (
+            value
+            and "status" not in value
+            and all(isinstance(v, dict) and "status" in v for v in value.values())
+        ):
+            if all(
+                str(v.get("status") or "").lower() in ("data_unavailable", "unavailable", "error")
+                for v in value.values()
+            ):
+                return all(v.get("reason") == "offline_mode" for v in value.values())
+    return True
 
 
 def _clean_ticker(ticker: str) -> str:
@@ -101,12 +127,17 @@ class MarketIntelligenceSourceHub:
         overrides: Optional[Dict[str, Any]] = None,
         offline: bool = False,
         data_layer: Optional[Any] = None,
+        max_concurrent_data_calls: int = 8,
     ) -> None:
+        if max_concurrent_data_calls < 1:
+            raise ValueError("max_concurrent_data_calls must be >= 1")
         self.ledger = ledger
         self.overrides: Dict[str, Any] = dict(overrides or {})
         self.offline = bool(offline)
+        self.max_concurrent_data_calls = int(max_concurrent_data_calls)
         self._explicit_data_layer = data_layer
         self._data_layer_instance: Optional[Any] = None
+        self._polymarket_provider: Optional[Any] = None
 
         self._lock = threading.RLock()
         self._cache: Dict[str, Any] = {}
@@ -140,6 +171,25 @@ class MarketIntelligenceSourceHub:
         with self._lock:
             if key in self._cache:
                 return self._cache[key]
+
+        scope = current_turn_scope()
+        if scope is not None:
+            def _run_in_scope() -> Any:
+                value = loader()
+                with self._lock:
+                    self.fetch_counts[key] = self.fetch_counts.get(key, 0) + 1
+                    if _is_cacheable_source_result(value):
+                        self._cache[key] = value
+                    else:
+                        self._cache.pop(key, None)
+                return value
+
+            return scope.once_per_turn(
+                f"mi_source:{id(self)}:{key}",
+                _run_in_scope,
+                keep_if=_is_cacheable_source_result,
+            )
+
         kl = self._get_key_lock(key)
         with kl:
             with self._lock:
@@ -147,8 +197,11 @@ class MarketIntelligenceSourceHub:
                     return self._cache[key]
             value = loader()
             with self._lock:
-                self._cache[key] = value
                 self.fetch_counts[key] = self.fetch_counts.get(key, 0) + 1
+                if _is_cacheable_source_result(value):
+                    self._cache[key] = value
+                else:
+                    self._cache.pop(key, None)
             return value
 
     def _resolve_override(self, name: str, *args: Any, **kwargs: Any) -> Tuple[bool, Any]:
@@ -171,6 +224,8 @@ class MarketIntelligenceSourceHub:
         period_end: Optional[str] = None,
         raw_value: Any = None,
         notes: Optional[str] = None,
+        payload: Optional[Any] = None,
+        input_refs: Optional[List[str]] = None,
     ) -> Optional[str]:
         if self.ledger is None:
             return None
@@ -185,6 +240,8 @@ class MarketIntelligenceSourceHub:
                 source_tag=source_tag,
                 period_end=period_end,
                 notes=notes,
+                payload=payload,
+                input_refs=input_refs,
             )
         except Exception:
             return None
@@ -878,3 +935,87 @@ class MarketIntelligenceSourceHub:
                 f"&CIK={cik10}&owner=include&count=40"
             ),
         }
+
+    # ------------------------------------------------------------------
+    # 10. Polymarket Prediction-Market Odds (Advisory Only)
+    # ------------------------------------------------------------------
+    def get_polymarket_odds(
+        self,
+        query: str,
+        limit: int = 5,
+        min_liquidity: float = 1000.0,
+    ) -> Dict[str, Any]:
+        """
+        Fetch read-only Polymarket event probabilities for `query`.
+        Advisory catalyst context only — never overrides quantitative valuation or risk gates.
+        """
+        clean_q = str(query or "").strip()
+        cache_key = f"polymarket::{clean_q.lower()}::{int(limit)}::{int(min_liquidity)}"
+
+        def _load() -> Dict[str, Any]:
+            has_ov, ov_val = self._resolve_override("get_polymarket_odds", clean_q)
+            if has_ov:
+                out = dict(ov_val) if isinstance(ov_val, dict) else {"markets": list(ov_val or [])}
+                out.setdefault("query", clean_q)
+                out.setdefault("source_tag", "POLYMARKET_PUBLIC")
+                out.setdefault("advisory_only", True)
+                out.setdefault("status", "ok" if out.get("markets") is not None else "data_unavailable")
+                out.setdefault("available", out.get("status") == "ok" and bool(out.get("markets")))
+                if self.ledger is not None and not out.get("ledger_id"):
+                    l_id = self._record_ledger(
+                        tool="market_intelligence.sources.get_polymarket_odds",
+                        inputs={"query": clean_q, "status": out.get("status")},
+                        output=f"{len(out.get('markets') or [])} open market(s) ({out.get('status')})",
+                        raw_value={
+                            "query": clean_q,
+                            "market_count": len(out.get("markets") or []),
+                            "status": out.get("status"),
+                        },
+                        source=str(out.get("url") or "https://gamma-api.polymarket.com/public-search"),
+                        source_tag="POLYMARKET_PUBLIC",
+                        notes="Read-only advisory prediction-market odds (never overrides quant/risk gates)",
+                        payload=out,
+                    )
+                    if l_id:
+                        out["ledger_id"] = l_id
+                return out
+
+            if self.offline:
+                return _unavailable_payload(
+                    "terminal.providers.polymarket_provider",
+                    "offline_mode",
+                    query=clean_q,
+                    source_tag="POLYMARKET_PUBLIC",
+                    advisory_only=True,
+                    markets=[],
+                )
+            try:
+                from terminal.providers.polymarket_provider import PolymarketProvider
+
+                with self._lock:
+                    if self._polymarket_provider is None:
+                        self._polymarket_provider = PolymarketProvider()
+                    pm = self._polymarket_provider
+                res = pm.search_markets(
+                    clean_q,
+                    limit=limit,
+                    min_liquidity=min_liquidity,
+                    offline=self.offline,
+                    ledger=self.ledger,
+                )
+                out = dict(res)
+                out["available"] = out.get("status") == "ok" and bool(out.get("markets"))
+                if out.get("status") == "unavailable":
+                    out["status"] = "data_unavailable"
+                return out
+            except Exception as exc:
+                return _unavailable_payload(
+                    "terminal.providers.polymarket_provider",
+                    str(exc)[:200],
+                    query=clean_q,
+                    source_tag="POLYMARKET_PUBLIC",
+                    advisory_only=True,
+                    markets=[],
+                )
+
+        return self._memoize(cache_key, _load)

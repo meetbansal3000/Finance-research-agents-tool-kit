@@ -13,8 +13,10 @@ except Exception:
     pass
 
 import datetime
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Dict, List, Optional, Sequence
+import os
+import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from agents.market_intelligence.equity_division import EquityResearchLead
 from agents.market_intelligence.industry_geopolitics_division import (
@@ -36,7 +38,9 @@ from agents.market_intelligence.schemas import (
     get_org_chart_tree,
 )
 from agents.market_intelligence.sources import MarketIntelligenceSourceHub
+from agents.runtime import AgentEvent, EventEmitter, TurnBudget
 from tools.ledger import ProvenanceLedger
+from tools.turn_scope import TurnScope
 
 DIVISION_ORDER: List[str] = [
     "market_news",
@@ -97,16 +101,31 @@ class ChiefMarketIntelligenceOfficer:
         offline: bool = False,
         overrides: Optional[Dict[str, Any]] = None,
         max_verification_rounds: int = 1,
+        division_timeout_s: float = 45.0,
+        wall_time_s: float = 120.0,
+        max_concurrent_data_calls: int = 8,
+        max_turn_tokens: Optional[int] = None,
     ) -> None:
+        if division_timeout_s <= 0:
+            raise ValueError("division_timeout_s must be > 0")
+        if wall_time_s <= 0:
+            raise ValueError("wall_time_s must be > 0")
+        if max_concurrent_data_calls < 1:
+            raise ValueError("max_concurrent_data_calls must be >= 1")
         ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         self.ledger: ProvenanceLedger = ledger or ProvenanceLedger(run_id=f"mi_{ts}")
         self.offline = bool(offline)
         self.max_verification_rounds = max(0, int(max_verification_rounds))
+        self.division_timeout_s = float(division_timeout_s)
+        self.wall_time_s = float(wall_time_s)
+        self.max_concurrent_data_calls = int(max_concurrent_data_calls)
+        self.max_turn_tokens = int(max_turn_tokens) if max_turn_tokens is not None else None
 
         self.source_hub: MarketIntelligenceSourceHub = source_hub or MarketIntelligenceSourceHub(
             ledger=self.ledger,
             overrides=overrides,
             offline=self.offline,
+            max_concurrent_data_calls=self.max_concurrent_data_calls,
         )
 
         # Divisions 1-4 share the memoized source hub + provenance ledger
@@ -148,6 +167,9 @@ class ChiefMarketIntelligenceOfficer:
         ticker: str,
         div_ids: Sequence[str],
         context: Optional[Dict[str, Any]] = None,
+        scope: Optional[TurnScope] = None,
+        emitter: Optional[EventEmitter] = None,
+        deadline: Optional[float] = None,
     ) -> tuple[Dict[str, DivisionDossier], List[str]]:
         results: Dict[str, DivisionDossier] = {}
         run_warnings: List[str] = []
@@ -159,29 +181,103 @@ class ChiefMarketIntelligenceOfficer:
             return lead.run(ticker, context=context)
 
         max_workers = min(4, len(div_ids))
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            future_map = {pool.submit(_invoke, div_id): div_id for div_id in div_ids}
-            for future in as_completed(future_map):
-                div_id = future_map[future]
-                lead = self.division_leads[div_id]
-                try:
-                    dossier = future.result()
-                    results[div_id] = dossier
-                except Exception as exc:
-                    err_msg = f"Division '{div_id}' execution error: {str(exc)[:200]}"
-                    run_warnings.append(err_msg)
-                    results[div_id] = DivisionDossier(
-                        division_id=div_id,
-                        lead_id=getattr(lead, "agent_id", f"{div_id}_lead"),
-                        lead_name=getattr(lead, "agent_name", div_id),
-                        ticker=ticker,
-                        status="data_unavailable",
-                        signal="unknown",
-                        score=50.0,
-                        confidence=0.0,
-                        summary=err_msg,
-                        warnings=[err_msg],
-                    )
+        pool = ThreadPoolExecutor(max_workers=max_workers)
+        try:
+            future_map = {
+                (scope.submit(pool, _invoke, div_id) if scope is not None else pool.submit(_invoke, div_id)): div_id
+                for div_id in div_ids
+            }
+            pending = set(future_map.keys())
+            overall_end = time.monotonic() + self.division_timeout_s
+            if deadline is not None:
+                overall_end = min(overall_end, deadline)
+
+            while pending:
+                wait_s = max(0.0, overall_end - time.monotonic())
+                done, pending = wait(pending, timeout=wait_s, return_when=FIRST_COMPLETED)
+                if not done:
+                    for future in pending:
+                        div_id = future_map[future]
+                        lead = self.division_leads[div_id]
+                        future.cancel()
+                        warn = f"division_timeout:{div_id} exceeded {self.division_timeout_s:.2f}s"
+                        run_warnings.append(warn)
+                        if emitter is not None:
+                            emitter.emit(
+                                "cap.reached",
+                                {
+                                    "reason": "division_timeout",
+                                    "division_id": div_id,
+                                    "timeout_s": self.division_timeout_s,
+                                },
+                            )
+                        results[div_id] = DivisionDossier(
+                            division_id=div_id,
+                            lead_id=getattr(lead, "agent_id", f"{div_id}_lead"),
+                            lead_name=getattr(lead, "agent_name", div_id),
+                            ticker=ticker,
+                            status="partial",
+                            signal="unknown",
+                            score=50.0,
+                            confidence=0.0,
+                            summary=f"Division '{div_id}' timed out after {self.division_timeout_s:.2f}s.",
+                            warnings=[warn],
+                        )
+                        if emitter is not None:
+                            emitter.emit(
+                                "division.completed",
+                                {
+                                    "division_id": div_id,
+                                    "status": "partial",
+                                    "timed_out": True,
+                                },
+                            )
+                    break
+
+                for future in done:
+                    div_id = future_map[future]
+                    lead = self.division_leads[div_id]
+                    try:
+                        dossier = future.result()
+                        results[div_id] = dossier
+                        if emitter is not None:
+                            emitter.emit(
+                                "division.completed",
+                                {
+                                    "division_id": div_id,
+                                    "status": dossier.status,
+                                    "signal": dossier.signal,
+                                    "score": dossier.score,
+                                    "timed_out": False,
+                                },
+                            )
+                    except Exception as exc:
+                        err_msg = f"Division '{div_id}' execution error: {str(exc)[:200]}"
+                        run_warnings.append(err_msg)
+                        results[div_id] = DivisionDossier(
+                            division_id=div_id,
+                            lead_id=getattr(lead, "agent_id", f"{div_id}_lead"),
+                            lead_name=getattr(lead, "agent_name", div_id),
+                            ticker=ticker,
+                            status="data_unavailable",
+                            signal="unknown",
+                            score=50.0,
+                            confidence=0.0,
+                            summary=err_msg,
+                            warnings=[err_msg],
+                        )
+                        if emitter is not None:
+                            emitter.emit(
+                                "division.completed",
+                                {
+                                    "division_id": div_id,
+                                    "status": "data_unavailable",
+                                    "error": err_msg,
+                                },
+                            )
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
         # Keep deterministic canonical ordering
         ordered = {div_id: results[div_id] for div_id in div_ids if div_id in results}
         return ordered, run_warnings
@@ -222,6 +318,9 @@ class ChiefMarketIntelligenceOfficer:
         ticker: str,
         enabled_divisions: Optional[List[str]] = None,
         context: Optional[Dict[str, Any]] = None,
+        event_callback: Optional[Callable[[AgentEvent], None]] = None,
+        as_of_date: Optional[str] = None,
+        lessons_path: Optional[str] = None,
     ) -> ChiefIntelligenceReport:
         sym = str(ticker or "").strip().upper()
         if not sym:
@@ -239,43 +338,141 @@ class ChiefMarketIntelligenceOfficer:
         warnings: List[str] = []
         base_context = dict(context or {})
 
-        # 1. Execute selected Divisions 1-4 in parallel
-        dossiers, div_warnings = self._run_divisions_parallel(sym, target_divisions, context=base_context)
-        warnings.extend(div_warnings)
+        # Load PIT-safe settled lessons read-only (never leak resolved_date > as_of_date)
+        eff_as_of = as_of_date or base_context.get("as_of_date")
+        eff_lessons_path = lessons_path or base_context.get("lessons_path")
+        pit_lessons: List[Dict[str, Any]] = []
+        pit_lesson_summaries: List[str] = []
+        try:
+            from tools.decision_settlement import DEFAULT_LESSONS_PATH, load_pit_lessons
 
-        # 2. Freeze dossiers and run isolated Division 5 review
-        frozen_dossiers = {k: v.model_copy(deep=True) for k, v in dossiers.items()}
-        review = self.review_lead.run(sym, frozen_dossiers, context=base_context)
+            target_lessons_path = eff_lessons_path or DEFAULT_LESSONS_PATH
+            if eff_as_of or eff_lessons_path or os.path.exists(target_lessons_path):
+                cutoff = str(eff_as_of or datetime.date.today().isoformat())
+                pit_lessons = load_pit_lessons(cutoff, lessons_path=target_lessons_path, ticker=sym, limit=5)
+                if not pit_lessons:
+                    pit_lessons = load_pit_lessons(cutoff, lessons_path=target_lessons_path, limit=5)
+                pit_lesson_summaries = [
+                    (
+                        f"[{row.get('resolved_date', '?')}] {row.get('ticker', '?')} "
+                        f"(T+{row.get('horizon_sessions', '?')}, "
+                        f"alpha={float(row.get('alpha') or 0.0) * 100.0:+.2f}%): "
+                        f"{str(row.get('lesson_text') or '').strip()}"
+                    )
+                    for row in pit_lessons
+                    if row.get("lesson_text")
+                ]
+        except Exception as exc:
+            warnings.append(f"PIT lessons load skipped ({str(exc)[:120]}).")
 
-        # 3. Bounded Runtime Verification Loop
-        verification_rounds = 0
-        while (
-            verification_rounds < self.max_verification_rounds
-            and review.validation_status in ("IMPRECISION", "UNVERIFIED")
-        ):
-            raw_flagged = list(review.validation_finding.metrics.get("flagged_divisions") or [])
-            flagged = [d for d in target_divisions if d in raw_flagged]
-            if not flagged:
-                break
+        turn_budget = TurnBudget(
+            max_turn_tokens=self.max_turn_tokens if self.max_turn_tokens is not None else 64_000
+        )
+        emitter = EventEmitter(run_id=self.ledger.run_id, sink=event_callback)
+        deadline = time.monotonic() + self.wall_time_s
+        base_context["pit_lessons"] = pit_lessons
+        base_context["turn_budget"] = turn_budget
 
-            verification_rounds += 1
-            retry_context = {
-                **base_context,
-                "verification_round": verification_rounds,
-                "audit_feedback": list(review.escalation_reasons),
-            }
-            warnings.append(
-                f"Verification round {verification_rounds} triggered for flagged division(s): {', '.join(flagged)}."
+        emitter.emit(
+            "agent.started",
+            {
+                "mode": "intelligence",
+                "ticker": sym,
+                "enabled_divisions": target_divisions,
+                "division_timeout_s": self.division_timeout_s,
+                "wall_time_s": self.wall_time_s,
+                "max_concurrent_data_calls": self.max_concurrent_data_calls,
+                "max_turn_tokens": turn_budget.max_turn_tokens,
+                "pit_lessons_count": len(pit_lessons),
+            },
+        )
+
+        with TurnScope(
+            turn_id=self.ledger.run_id,
+            max_concurrent_data_calls=self.max_concurrent_data_calls,
+        ) as scope:
+            # 1. Execute selected Divisions 1-4 in parallel inside TurnScope
+            dossiers, div_warnings = self._run_divisions_parallel(
+                sym,
+                target_divisions,
+                context=base_context,
+                scope=scope,
+                emitter=emitter,
+                deadline=deadline,
             )
-            updated, retry_warnings = self._run_divisions_parallel(sym, flagged, context=retry_context)
-            warnings.extend(retry_warnings)
-            for div_id, new_dossier in updated.items():
-                dossiers[div_id] = new_dossier
+            warnings.extend(div_warnings)
 
+            # 2. Freeze dossiers and run isolated Division 5 review
             frozen_dossiers = {k: v.model_copy(deep=True) for k, v in dossiers.items()}
-            review = self.review_lead.run(sym, frozen_dossiers, context=retry_context)
+            review = self.review_lead.run(sym, frozen_dossiers, context=base_context)
 
-        # Record verification loop execution count in provenance ledger
+            # 3. Bounded Runtime Verification Loop
+            verification_rounds = 0
+            while (
+                verification_rounds < self.max_verification_rounds
+                and review.validation_status in ("IMPRECISION", "UNVERIFIED")
+            ):
+                if time.monotonic() >= deadline:
+                    warnings.append("wall_time_cap_reached: skipped further verification rounds.")
+                    emitter.emit("cap.reached", {"reason": "wall_time", "verification_rounds": verification_rounds})
+                    break
+                raw_flagged = list(review.validation_finding.metrics.get("flagged_divisions") or [])
+                flagged = [d for d in target_divisions if d in raw_flagged]
+                if not flagged:
+                    break
+
+                verification_rounds += 1
+                emitter.emit(
+                    "verification.round",
+                    {
+                        "round": verification_rounds,
+                        "flagged_divisions": flagged,
+                        "prior_status": review.validation_status,
+                    },
+                )
+                retry_context = {
+                    **base_context,
+                    "verification_round": verification_rounds,
+                    "audit_feedback": list(review.escalation_reasons),
+                }
+                warnings.append(
+                    f"Verification round {verification_rounds} triggered for flagged division(s): {', '.join(flagged)}."
+                )
+                updated, retry_warnings = self._run_divisions_parallel(
+                    sym,
+                    flagged,
+                    context=retry_context,
+                    scope=scope,
+                    emitter=emitter,
+                    deadline=deadline,
+                )
+                warnings.extend(retry_warnings)
+                for div_id, new_dossier in updated.items():
+                    dossiers[div_id] = new_dossier
+
+                frozen_dossiers = {k: v.model_copy(deep=True) for k, v in dossiers.items()}
+                review = self.review_lead.run(sym, frozen_dossiers, context=retry_context)
+
+            turn_scope_stats = scope.stats()
+
+        # Record verification loop execution count and zero-copy lineage in provenance ledger
+        all_division_refs = _dedupe(
+            [lid for d in frozen_dossiers.values() for lid in (d.ledger_ids or [])]
+        )
+        synthesis_payload = {
+            "ticker": sym,
+            "verification_rounds_executed": verification_rounds,
+            "final_validation_status": review.validation_status,
+            "approved_for_decision": review.approved_for_decision,
+            "bull_probability_pct": review.bull_probability_pct,
+            "bear_probability_pct": review.bear_probability_pct,
+            "division_scores": {
+                div_id: {"status": d.status, "signal": d.signal, "score": d.score, "confidence": d.confidence}
+                for div_id, d in frozen_dossiers.items()
+            },
+            "pit_lessons_count": len(pit_lesson_summaries),
+            "turn_scope_stats": turn_scope_stats,
+        }
         self.ledger.record(
             tool="market_intelligence.chief.verification_loop",
             inputs={
@@ -293,6 +490,8 @@ class ChiefMarketIntelligenceOfficer:
             ticker=sym,
             source_tag="ANALYSIS",
             notes=f"verification_rounds_executed={verification_rounds}; final_status={review.validation_status}",
+            payload=synthesis_payload,
+            input_refs=all_division_refs or None,
         )
 
         # 4. Aggregate final verdict, red flags, triggers, and ledger stats
@@ -349,7 +548,10 @@ class ChiefMarketIntelligenceOfficer:
         if all_red_flags:
             exec_summary.append(f"Consolidated Red Flags: {len(all_red_flags)} active item(s) tracked.")
 
-        return ChiefIntelligenceReport(
+        if pit_lesson_summaries:
+            exec_summary.append(f"PIT Lessons Applied: {len(pit_lesson_summaries)} settled historical lesson(s) loaded.")
+
+        report = ChiefIntelligenceReport(
             run_id=self.ledger.run_id,
             ticker=sym,
             company_name=company_name,
@@ -368,8 +570,25 @@ class ChiefMarketIntelligenceOfficer:
             total_registry_agents=len(get_agent_registry()),
             ledger_entries_count=ledger_entries_count,
             ledger_integrity_verified=ledger_integrity_ok,
+            pit_lessons_applied=pit_lesson_summaries,
             warnings=all_warnings,
         )
+        emitter.emit(
+            "agent.completed",
+            {
+                "mode": "intelligence",
+                "ticker": sym,
+                "stance": report.stance,
+                "conviction_score": report.conviction_score,
+                "validation_status": report.validation_status,
+                "approved_for_decision": report.approved_for_decision,
+                "active_agent_count": report.active_agent_count,
+                "pit_lessons_count": len(report.pit_lessons_applied),
+                "turn_scope_stats": turn_scope_stats,
+                "turn_budget": turn_budget.snapshot(),
+            },
+        )
+        return report
 
     def render_markdown(self, report: ChiefIntelligenceReport) -> str:
         """Render a clean institutional markdown dossier for a ChiefIntelligenceReport."""
@@ -478,8 +697,13 @@ class ChiefMarketIntelligenceOfficer:
         else:
             lines.append("_None._")
 
+        if report.pit_lessons_applied:
+            lines.extend(["", "## 6. PIT-Safe Lessons Applied"])
+            for lesson in report.pit_lessons_applied:
+                lines.append(f"- {lesson}")
+
         if report.warnings:
-            lines.extend(["", "## 6. Runtime Warnings"])
+            lines.extend(["", "## 7. Runtime Warnings" if report.pit_lessons_applied else "## 6. Runtime Warnings"])
             for w in report.warnings[:20]:
                 lines.append(f"- {w}")
 

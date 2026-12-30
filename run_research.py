@@ -21,7 +21,7 @@ import argparse
 import datetime
 import shutil
 import tempfile
-from typing import Dict, Any, Optional
+from typing import Dict, Any, List, Optional
 
 # Ensure UTF-8 output on Windows
 if hasattr(sys.stdout, "reconfigure"):
@@ -32,9 +32,26 @@ if hasattr(sys.stdout, "reconfigure"):
         pass
 
 from tools.ledger import ProvenanceLedger
-from agents.analyst import AnalystAgent
-from agents.verifier import ReportVerifier
-from agents.skeptic import SkepticAgent
+from agents.runtime import EventEmitter
+
+# Heavy pipeline agent classes are loaded lazily on first `run_pipeline()` call so
+# `--plan` dry-runs execute instantaneously with zero heavy RAG/data imports.
+AnalystAgent: Any = None
+ReportVerifier: Any = None
+SkepticAgent: Any = None
+
+
+def _ensure_pipeline_agents() -> None:
+    global AnalystAgent, ReportVerifier, SkepticAgent
+    if AnalystAgent is None:
+        from agents.analyst import AnalystAgent as _AnalystAgent
+        AnalystAgent = _AnalystAgent
+    if ReportVerifier is None:
+        from agents.verifier import ReportVerifier as _ReportVerifier
+        ReportVerifier = _ReportVerifier
+    if SkepticAgent is None:
+        from agents.skeptic import SkepticAgent as _SkepticAgent
+        SkepticAgent = _SkepticAgent
 
 
 def _sanitize_identifier(value: str, label: str = "input") -> str:
@@ -54,6 +71,162 @@ def _contain_path(base_dir: str, filename: str) -> str:
         raise ValueError(f"Path escapes base directory {base!r}: {filename!r}")
     return target
 
+def build_research_plan(
+    ticker: str,
+    workflow_number: int = 1,
+    *,
+    perform_refetch: bool = True,
+    strict_audit: bool = False,
+    enable_nvidia: bool = False,
+    enable_rag: bool = True,
+    enable_reach_youtube: bool = False,
+) -> Dict[str, Any]:
+    """Build a structured dry-run research plan without making any network or LLM calls."""
+    clean_ticker = _sanitize_identifier(ticker.strip().upper(), label="ticker")
+    stages: List[Dict[str, Any]] = [
+        {
+            "stage": 1,
+            "name": "AnalystAgent",
+            "action": f"Execute Playbook Workflow {workflow_number} for {clean_ticker}",
+            "ai_enabled": bool(enable_nvidia),
+            "rag_enabled": bool(enable_rag),
+            "youtube_leads": bool(enable_reach_youtube),
+        },
+        {
+            "stage": 2,
+            "name": "ReportVerifier",
+            "action": "Audit analyst report against HMAC-SHA256 ProvenanceLedger",
+            "perform_refetch": bool(perform_refetch),
+            "strict_audit": bool(strict_audit),
+            "max_correction_rounds": 1,
+        },
+        {
+            "stage": 3,
+            "name": "SkepticAgent",
+            "action": "Run adversarial bear-case audit & sensitivity grid",
+            "ai_enabled": bool(enable_nvidia),
+        },
+        {
+            "stage": 4,
+            "name": "Synthesizer",
+            "action": "Compile final boardroom dossier with provenance audit header",
+            "outputs": ["analyst_report.md", "verification_audit.md", "skeptic_review.md", "final_report.md"],
+        },
+    ]
+    return {
+        "mode": "plan",
+        "ticker": clean_ticker,
+        "workflow_number": int(workflow_number),
+        "network_calls_made": 0,
+        "llm_calls_made": 0,
+        "stages": stages,
+        "checks": [
+            "HMAC-SHA256 ProvenanceLedger integrity verification",
+            "Single-round error correction on factual discrepancies",
+            "Skeptic adversarial review & audit gate",
+        ],
+    }
+
+
+def _format_plan_text(plan: Dict[str, Any]) -> str:
+    lines = [
+        f"Research Plan (DRY RUN — 0 network/LLM calls): {plan['ticker']} (Workflow {plan['workflow_number']})",
+        "Stages:",
+    ]
+    for st in plan["stages"]:
+        lines.append(f"  [{st['stage']}/4] {st['name']}: {st['action']}")
+    lines.append("Checks:")
+    for chk in plan["checks"]:
+        lines.append(f"  - {chk}")
+    lines.append("Re-run without --plan to execute.")
+    return "\n".join(lines)
+
+
+def build_intelligence_plan(
+    ticker: str,
+    *,
+    offline: bool = False,
+    enable_nvidia: bool = False,
+    division_timeout_s: float = 45.0,
+    wall_time_s: float = 120.0,
+    max_concurrent_data_calls: int = 8,
+    max_turn_tokens: int = 64_000,
+) -> Dict[str, Any]:
+    """Build a structured dry-run 23-agent Market Intelligence plan with zero network/LLM calls."""
+    from agents.market_intelligence.schemas import get_agent_registry, verify_disjoint_scopes
+
+    clean_ticker = _sanitize_identifier(ticker.strip().upper(), label="ticker")
+    registry = get_agent_registry()
+    scope_ok, scope_errors = verify_disjoint_scopes()
+    tier_counts = {"chief": 0, "lead": 0, "specialist": 0}
+    agents_plan: List[Dict[str, Any]] = []
+    for spec in registry:
+        tier_counts[spec.tier] += 1
+        agents_plan.append(
+            {
+                "agent_id": spec.agent_id,
+                "name": spec.name,
+                "tier": spec.tier,
+                "division": spec.division,
+                "parent_id": spec.parent_id,
+                "owned_inputs": list(spec.owned_inputs),
+            }
+        )
+    return {
+        "mode": "plan",
+        "pipeline_mode": "intelligence",
+        "ticker": clean_ticker,
+        "offline": bool(offline),
+        "enable_nvidia": bool(enable_nvidia),
+        "total_agents": len(registry),
+        "tier_counts": tier_counts,
+        "disjoint_scopes_verified": bool(scope_ok),
+        "scope_errors": list(scope_errors),
+        "network_calls_made": 0,
+        "llm_calls_made": 0,
+        "budget": {
+            "division_timeout_s": float(division_timeout_s),
+            "wall_time_s": float(wall_time_s),
+            "max_concurrent_data_calls": int(max_concurrent_data_calls),
+            "max_turn_tokens": int(max_turn_tokens),
+        },
+        "agents": agents_plan,
+        "checks": [
+            "TurnScope single-flight coalescing & transient-failure eviction",
+            "Per-division wall-clock timeout graceful degradation",
+            "Zero-copy ProvenanceLedger payload & input_refs lineage",
+            "PIT-safe lesson injection (resolved_date <= as_of_date)",
+            "Hard firewall isolating Division 5 Independent Research Review",
+        ],
+    }
+
+
+def _format_intelligence_plan_text(plan: Dict[str, Any]) -> str:
+    tc = plan["tier_counts"]
+    budget = plan["budget"]
+    lines = [
+        f"Market Intelligence Plan (DRY RUN — 0 network/LLM calls): {plan['ticker']}",
+        f"Hierarchy: {plan['total_agents']} agents ({tc['chief']} Chief, {tc['lead']} Leads, {tc['specialist']} Specialists)",
+        f"Disjoint Scopes Verified: {plan['disjoint_scopes_verified']}",
+        (
+            f"Budget: division_timeout={budget['division_timeout_s']:.0f}s | "
+            f"wall_time={budget['wall_time_s']:.0f}s | "
+            f"max_concurrent_data_calls={budget['max_concurrent_data_calls']} | "
+            f"max_turn_tokens={budget['max_turn_tokens']}"
+        ),
+        "Roster & Owned Inputs:",
+    ]
+    for a in plan["agents"]:
+        indent = "" if a["tier"] == "chief" else ("  " if a["tier"] == "lead" else "    ")
+        owned = ", ".join(a["owned_inputs"]) if a["owned_inputs"] else "none"
+        lines.append(f"{indent}- [{a['tier']}] {a['name']} ({a['agent_id']}): {owned}")
+    lines.append("Checks:")
+    for chk in plan["checks"]:
+        lines.append(f"  - {chk}")
+    lines.append("Re-run without --plan to execute.")
+    return "\n".join(lines)
+
+
 def run_pipeline(
     ticker: str,
     workflow_number: int = 1,
@@ -66,13 +239,22 @@ def run_pipeline(
     enable_reach_youtube: bool = False,
     agent_reach_client: Optional[Any] = None,
     progress_callback: Optional[Any] = None,
+    event_emitter: Optional[EventEmitter] = None,
+    quiet: bool = False,
     **kwargs
 ) -> Dict[str, Any]:
     """
     Execute full autonomous research pipeline for a given ticker and workflow.
     """
+    emitter = event_emitter
+
+    def _emit(event_type: str, payload: Dict[str, Any]) -> None:
+        if emitter is not None:
+            emitter.emit(event_type, payload)
+
     def _notify(msg: str):
-        print(msg, flush=True)
+        if not quiet:
+            print(msg, flush=True)
         if progress_callback:
             try:
                 progress_callback(msg)
@@ -127,14 +309,17 @@ def run_pipeline(
             raise ValueError(f"Unsafe report directory path: {safe_folder_name!r}")
     os.makedirs(target_dir, exist_ok=True)
 
-    print("\n=======================================================")
-    print(f"🚀 STARTING RESEARCH PIPELINE: {ticker} (Workflow {workflow_number})")
-    print(f"📁 Destination Directory: {target_dir}")
-    print("=======================================================")
+    if not quiet:
+        print("\n=======================================================")
+        print(f"🚀 STARTING RESEARCH PIPELINE: {ticker} (Workflow {workflow_number})")
+        print(f"📁 Destination Directory: {target_dir}")
+        print("=======================================================")
+    _emit("agent.started", {"ticker": ticker, "workflow_number": workflow_number, "target_dir": target_dir})
 
     # -------------------------------------------------------------------------
     # STAGE 1: Analyst Agent
     # -------------------------------------------------------------------------
+    _ensure_pipeline_agents()
     use_ai = enable_nvidia if enable_ai is None else bool(enable_ai)
     _notify(f"[Stage 1/4] 👨‍💼 Analyst Agent: Executing Workflow {workflow_number} (AI={use_ai}, RAG={enable_rag})...")
     analyst_ledger = ProvenanceLedger(run_id=f"{ticker}_analyst_{date_str}")
@@ -166,6 +351,14 @@ def run_pipeline(
     _notify(
         f"  ✓ Analyst report written to {os.path.basename(analyst_report_path)} "
         f"({len(analyst_res['ledger'].entries)} ledger entries | KB chunks: {analyst_res.get('kb_chunks_used', 0)} | Synthesis: {analyst_res.get('ai_model', 'deterministic')})"
+    )
+    _emit(
+        "ledger.recorded",
+        {
+            "stage": "analyst",
+            "entry_count": len(analyst_res["ledger"].entries),
+            "report_path": analyst_report_path,
+        },
     )
 
     # -------------------------------------------------------------------------
@@ -254,7 +447,7 @@ def run_pipeline(
         raise RuntimeError(
             f"Institutional Hard Stop: Skeptic report failed strict audit with status {sk_audit['summary'].get('status')} ({sk_audit['summary'].get('total_wrong', 0)} wrong, {sk_audit['summary'].get('total_unverifiable', 0)} unverifiable). Pipeline halted under default-deny policy."
         )
-    elif sk_audit["summary"].get("total_wrong", 0) > 0:
+    elif sk_audit["summary"].get("total_wrong", 0) > 0 and not quiet:
         print(f"  ⚠️ Non-strict mode: Skeptic audit noted {sk_audit['summary'].get('total_wrong', 0)} discrepancies under live refetch. Documenting transparently in synthesized memorandum.")
 
     # -------------------------------------------------------------------------
@@ -279,11 +472,22 @@ def run_pipeline(
         f.write(final_content)
 
     _notify(f"  ✓ Final Boardroom Report synthesized: {os.path.basename(final_report_path)}")
-    print("\n=======================================================")
-    print(f"✅ PIPELINE COMPLETE FOR {ticker}!")
-    print(f"Overall Status: {audit_res['summary']['status']} (Analyst) | {sk_audit['summary']['status']} (Skeptic)")
-    print(f"All artifacts saved in: {target_dir}")
-    print("=======================================================\n")
+    if not quiet:
+        print("\n=======================================================")
+        print(f"✅ PIPELINE COMPLETE FOR {ticker}!")
+        print(f"Overall Status: {audit_res['summary']['status']} (Analyst) | {sk_audit['summary']['status']} (Skeptic)")
+        print(f"All artifacts saved in: {target_dir}")
+        print("=======================================================\n")
+    _emit(
+        "agent.completed",
+        {
+            "status": "COMPLETE",
+            "ticker": ticker,
+            "analyst_audit_status": audit_res["summary"]["status"],
+            "skeptic_audit_status": sk_audit["summary"]["status"],
+            "final_report_path": final_report_path,
+        },
+    )
 
     return {
         "status": "COMPLETE",
@@ -428,8 +632,37 @@ def main():
     parser.add_argument("--no-rag", action="store_true", help="Disable ChromaDB RAG excerpt retrieval")
     parser.add_argument("--youtube", action="store_true", help="Enrich final dossier with non-statutory Agent Reach YouTube research leads")
     parser.add_argument("--strict", action="store_true", help="Enforce strict provenance audit hard-stop")
+    parser.add_argument("--plan", action="store_true", help="Print structured research plan and exit with zero network/LLM calls")
+    parser.add_argument("--json", action="store_true", help="Emit typed AgentEvent NDJSON lines to stdout")
 
     args = parser.parse_args()
+    if args.plan:
+        if args.mode == "intelligence":
+            plan = build_intelligence_plan(
+                ticker=args.ticker,
+                offline=args.offline,
+                enable_nvidia=args.enable_nvidia,
+            )
+            text_formatter = _format_intelligence_plan_text
+        else:
+            plan = build_research_plan(
+                ticker=args.ticker,
+                workflow_number=args.workflow,
+                perform_refetch=not args.no_refetch,
+                strict_audit=args.strict,
+                enable_nvidia=args.enable_nvidia,
+                enable_rag=not args.no_rag,
+                enable_reach_youtube=args.youtube,
+            )
+            text_formatter = _format_plan_text
+        if args.json:
+            ev = EventEmitter(run_id=f"plan_{plan['ticker']}")
+            event = ev.emit("plan.updated", plan)
+            print(event.to_ndjson_line(), flush=True)
+        else:
+            print(text_formatter(plan), flush=True)
+        return
+
     safe_output_dir = None
     if args.output_dir:
         cwd_base = os.path.realpath(os.getcwd())
@@ -449,10 +682,12 @@ def main():
         )
         os.makedirs(target_dir, exist_ok=True)
 
+        event_cb = (lambda event: print(event.to_ndjson_line(), flush=True)) if args.json else None
         chief = ChiefMarketIntelligenceOfficer(offline=args.offline)
         report = chief.run_intelligence_brief(
             clean_ticker,
             context={"enable_llm": bool(args.enable_nvidia)},
+            event_callback=event_cb,
         )
         markdown = chief.render_markdown(report)
 
@@ -462,9 +697,17 @@ def main():
             f.write(markdown)
         chief.ledger.save_sidecar(sidecar_path)
 
-        print(markdown)
-        print(f"\n[Saved Market Intelligence Brief to {brief_path}]")
+        if not args.json:
+            print(markdown)
+            print(f"\n[Saved Market Intelligence Brief to {brief_path}]")
         return
+
+    emitter = None
+    if args.json:
+        emitter = EventEmitter(
+            run_id=f"{args.ticker.strip().upper()}_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}",
+            sink=lambda event: print(event.to_ndjson_line(), flush=True),
+        )
 
     run_pipeline(
         ticker=args.ticker,
@@ -475,6 +718,8 @@ def main():
         enable_nvidia=args.enable_nvidia,
         enable_rag=not args.no_rag,
         enable_reach_youtube=args.youtube,
+        event_emitter=emitter,
+        quiet=bool(args.json),
     )
 
 if __name__ == "__main__":

@@ -149,6 +149,8 @@ def _record_ledger(
     ticker: str,
     source_tag: str,
     notes: str,
+    payload: Optional[Any] = None,
+    input_refs: Optional[List[str]] = None,
 ) -> Optional[str]:
     if ledger is None:
         return None
@@ -162,6 +164,8 @@ def _record_ledger(
             ticker=ticker,
             source_tag=source_tag,
             notes=notes,
+            payload=payload if payload is not None else output,
+            input_refs=input_refs,
         )
     except Exception:
         return None
@@ -426,6 +430,8 @@ class NewsResearchAnalyst:
             ticker=sym,
             source_tag="GOOGLE_NEWS",
             notes=f"Factual event timeline compiled for {sym} ({len(headlines)} headlines).",
+            payload=metrics,
+            input_refs=list(ledger_ids) or None,
         )
         if l_id:
             ledger_ids.append(l_id)
@@ -677,6 +683,8 @@ class SentimentAnalyst:
             ticker=sym,
             source_tag="SENTIMENT_INGEST",
             notes=f"Dual-lens sentiment assessment for {sym}",
+            payload=metrics,
+            input_refs=list(ledger_ids) or None,
         )
         if l_id:
             ledger_ids.append(l_id)
@@ -899,6 +907,8 @@ class StockMovementAnalyst:
             ticker=sym,
             source_tag="yfinance",
             notes=f"Price return & SPY benchmark analysis for {sym}",
+            payload=metrics,
+            input_refs=list(ledger_ids) or None,
         )
         if l_id:
             ledger_ids.append(l_id)
@@ -1114,6 +1124,8 @@ class NewsCredibilityAnalyst:
             ticker=sym,
             source_tag="SENTIMENT_INGEST",
             notes=f"Source credibility audit for {sym} ({cred_score:.1f}/100)",
+            payload=metrics,
+            input_refs=list(ledger_ids) or None,
         )
         if l_id:
             ledger_ids.append(l_id)
@@ -1321,6 +1333,8 @@ class MarketImpactAnalyst:
             ticker=sym,
             source_tag="GOOGLE_NEWS",
             notes=f"Catalyst materiality assessment for {sym} ({materiality_score:.1f}/100)",
+            payload=metrics,
+            input_refs=list(ledger_ids) or None,
         )
         if l_id:
             ledger_ids.append(l_id)
@@ -1445,6 +1459,20 @@ class MarketNewsResearchLead:
             ticker=sym,
             source_tag="GOOGLE_NEWS",
             notes=f"Credibility-weighted Market News synthesis for {sym}",
+            payload={
+                "division_id": self.division_id,
+                "ticker": sym,
+                "status": div_status,
+                "signal": div_signal,
+                "score": div_score,
+                "confidence": div_conf,
+                "credibility_factor": round(cred_factor, 3),
+                "specialists": {
+                    f.agent_id: {"status": f.status, "signal": f.signal, "metrics": f.metrics}
+                    for f in findings
+                },
+            },
+            input_refs=list(ledger_ids) or None,
         )
         if synth_id:
             ledger_ids.append(synth_id)

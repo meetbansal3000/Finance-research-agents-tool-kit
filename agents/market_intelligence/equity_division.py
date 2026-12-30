@@ -71,6 +71,8 @@ def _record_ledger(
     ticker: str,
     source_tag: str,
     notes: str,
+    payload: Optional[Any] = None,
+    input_refs: Optional[List[str]] = None,
 ) -> Optional[str]:
     if ledger is None:
         return None
@@ -84,6 +86,8 @@ def _record_ledger(
             ticker=ticker,
             source_tag=source_tag,
             notes=notes,
+            payload=payload if payload is not None else output,
+            input_refs=input_refs,
         )
     except Exception:
         return None
@@ -387,6 +391,8 @@ class FundamentalResearchAnalyst:
             ticker=sym,
             source_tag="SEC" if sec_metrics else "yfinance",
             notes=f"Fundamental valuation & profitability profile for {sym}",
+            payload=metrics,
+            input_refs=list(ledger_ids) or None,
         )
         if l_id:
             ledger_ids.append(l_id)
@@ -602,6 +608,8 @@ class FinancialForensicsAnalyst:
             ticker=sym,
             source_tag="SEC_AUDITED_NOTE" if footnote_ok else "yfinance",
             notes=f"Forensic accounting & footnote check for {sym} ({len(red_flags)} flag(s)).",
+            payload=metrics,
+            input_refs=list(ledger_ids) or None,
         )
         if l_id:
             ledger_ids.append(l_id)
@@ -900,6 +908,8 @@ class PreEarningsIntelligenceAnalyst:
             ticker=sym,
             source_tag="yfinance",
             notes=f"Pre-earnings setup for {sym}",
+            payload=metrics,
+            input_refs=list(ledger_ids) or None,
         )
         if l_id:
             ledger_ids.append(l_id)
@@ -1015,6 +1025,19 @@ class EquityResearchLead:
             ticker=sym,
             source_tag="SEC",
             notes=f"Equity Research division synthesis for {sym}",
+            payload={
+                "division_id": self.division_id,
+                "ticker": sym,
+                "status": div_status,
+                "signal": div_signal,
+                "score": div_score,
+                "confidence": div_conf,
+                "specialists": {
+                    f.agent_id: {"status": f.status, "signal": f.signal, "metrics": f.metrics}
+                    for f in findings
+                },
+            },
+            input_refs=list(ledger_ids) or None,
         )
         if synth_id:
             ledger_ids.append(synth_id)
