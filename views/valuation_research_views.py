@@ -868,6 +868,20 @@ def render_research_studio(ctx: Dict[str, Any]) -> None:
         st.markdown(render_stat_card("Workspace Vault", f"{len(available_dossiers_top)} Dossiers", "100% Tracked", "📄", True, note="reports/ SHA-256 Archive"), unsafe_allow_html=True)
     st.markdown("<div style='height: 1rem;'></div>", unsafe_allow_html=True)
 
+    _sec_ctx = st.session_state.get("voice_sector_context")
+    if isinstance(_sec_ctx, dict) and _sec_ctx.get("tickers"):
+        with st.container(border=True):
+            st.caption(
+                f"Sector Focus: **{_sec_ctx.get('sector_name', 'Sector')}** · Benchmark Leaders: "
+                + ", ".join(f"`{s}`" for s in _sec_ctx["tickers"])
+            )
+            _sec_cols = st.columns(len(_sec_ctx["tickers"]))
+            for _si, _ssym in enumerate(_sec_ctx["tickers"]):
+                with _sec_cols[_si]:
+                    if st.button(f"Focus {_ssym}", key=f"studio_sec_pick_{_ssym}", width="stretch"):
+                        st.session_state["active_ticker"] = _ssym
+                        st.rerun()
+
     col_r1, col_r2 = st.columns([2, 1])
     with col_r1:
         wl_opts = ["(Custom Input)"] + st.session_state["watchlist"]
@@ -875,7 +889,7 @@ def render_research_studio(ctx: Dict[str, Any]) -> None:
         if st.session_state.get("active_ticker") in st.session_state["watchlist"]:
             default_wl_idx = wl_opts.index(st.session_state["active_ticker"])
         r_picked = st.selectbox("⭐ Quick Select from Coverage List", wl_opts, index=default_wl_idx)
-        default_r = r_picked if r_picked != "(Custom Input)" else "AAPL"
+        default_r = r_picked if r_picked != "(Custom Input)" else st.session_state.get("active_ticker", "AAPL")
         r_input = st.text_input("Enter Company Name or Ticker to Research", value=default_r, help="Type company name (e.g. 'Apple') or ticker (e.g. 'AAPL', 'TCS.NS')")
         research_ticker = lookup_primary_ticker(r_input) or r_input.strip().upper()
         if research_ticker != r_input.strip().upper():
@@ -890,8 +904,9 @@ def render_research_studio(ctx: Dict[str, Any]) -> None:
             studio_strict_audit = st.checkbox("🛡️ Strict Provenance Audit", value=True, key="studio_strict_audit")
         studio_enable_dr = st.checkbox("🔬 Also Run Deep Researcher Brief (Tavily Web Search — $0 Free)", value=False, key="studio_enable_dr")
 
-    # Execution Button with Live Streaming Progress Box
-    if st.button("🚀 Run Autonomous Committee Research", type="primary", width="stretch"):
+    # Execution Button with Live Streaming Progress Box (also auto-runs on voice research trigger)
+    _voice_auto_run = bool(st.session_state.pop("voice_auto_run_research", False))
+    if st.button("🚀 Run Autonomous Committee Research", type="primary", width="stretch") or _voice_auto_run:
         with st.status(f"🚀 Multi-Agent Committee Assembling for {research_ticker}...", expanded=True) as status_box:
             def on_progress(msg: str):
                 status_box.write(msg)

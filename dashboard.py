@@ -11,8 +11,10 @@ Organized into 4 core functional domains:
 import os
 import sys
 import datetime
+import time
 import json
 import glob
+import hashlib
 import html
 import re
 import pandas as pd
@@ -988,17 +990,16 @@ def render_tab_info_guide(
 # =============================================================================
 st.sidebar.markdown(
     """
-    <div style="padding: 6px 2px 14px 2px; margin-bottom: 8px; border-bottom: 1px solid rgba(255,255,255,0.08);">
-        <div style="display:flex; align-items:center; gap:10px;">
-            <div style="width:32px; height:32px; border-radius:8px; background:linear-gradient(135deg, #10B981 0%, #059669 100%); display:flex; align-items:center; justify-content:center; color:#FFFFFF; font-weight:800; font-size:14px; box-shadow:0 0 14px rgba(16,185,129,0.45);">◈</div>
+    <div style="padding: 4px 2px 12px 2px; margin-bottom: 6px; border-bottom: 1px solid #242830;">
+        <div style="display:flex; align-items:center; justify-content:space-between;">
             <div>
-                <div style="font-weight:800; font-size:1.10rem; color:#FFFFFF; letter-spacing:-0.02em; line-height:1.15; font-family:var(--font-sans);">MERIDIAN</div>
-                <div style="font-size:0.66rem; color:#8E9BAE; letter-spacing:0.06em; text-transform:uppercase; font-family:var(--font-mono); font-weight:600;">finance-research-agent</div>
+                <div style="font-weight:600; font-size:1.05rem; color:#FFFFFF; letter-spacing:-0.02em; line-height:1.2; font-family:var(--font-sans);">Meridian</div>
+                <div style="font-size:0.72rem; color:#8C94A4; font-family:var(--font-sans);">Equity Research Terminal</div>
             </div>
-        </div>
-        <div style="display:inline-flex; align-items:center; gap:6px; padding:3px 10px; border-radius:9999px; background:rgba(16,185,129,0.12); border:1px solid rgba(16,185,129,0.3); color:#10B981; font-size:0.70rem; font-weight:600; margin-top:10px; font-family:var(--font-mono);">
-            <span style="display:inline-block; width:6px; height:6px; border-radius:50%; background:#10B981; box-shadow:0 0 6px #10B981;"></span>
-            SYSTEM OPERATIONAL
+            <span style="display:inline-flex; align-items:center; gap:5px; color:#34D399; font-size:0.72rem; font-weight:500;">
+                <span style="display:inline-block; width:6px; height:6px; border-radius:50%; background:#34D399;"></span>
+                Live
+            </span>
         </div>
     </div>
     """,
@@ -1061,6 +1062,20 @@ nav_choice = st.sidebar.radio(
     key="active_page",
     label_visibility="collapsed"
 )
+
+if "nav_history" not in st.session_state:
+    st.session_state["nav_history"] = []
+if "_prev_nav_page" not in st.session_state:
+    st.session_state["_prev_nav_page"] = nav_choice
+elif st.session_state.pop("_nav_skip_push", False):
+    st.session_state["_prev_nav_page"] = nav_choice
+elif st.session_state["_prev_nav_page"] != nav_choice:
+    _prev_p = st.session_state["_prev_nav_page"]
+    if not st.session_state["nav_history"] or st.session_state["nav_history"][-1] != _prev_p:
+        st.session_state["nav_history"].append(_prev_p)
+        st.session_state["nav_history"] = st.session_state["nav_history"][-20:]
+    st.session_state["_prev_nav_page"] = nav_choice
+
 if hasattr(st, "query_params") and st.query_params.get("page") != nav_choice:
     st.query_params["page"] = nav_choice
 
@@ -1072,8 +1087,8 @@ st.sidebar.subheader(f"Wishlist Universe ({len(st.session_state['watchlist'])})"
 
 # 1. Quick Active Company Focus Switcher (Synchronizes across all tabs)
 if st.session_state["watchlist"]:
-    curr_active = st.session_state.get("active_ticker", st.session_state["watchlist"][0])
-    wl_options = list(st.session_state["watchlist"])
+    curr_active = str(st.session_state.get("active_ticker") or st.session_state["watchlist"][0]).strip().upper()
+    wl_options = ([curr_active] if curr_active and curr_active not in st.session_state["watchlist"] else []) + list(st.session_state["watchlist"])
     default_idx = wl_options.index(curr_active) if curr_active in wl_options else 0
     picked_active_sym = st.sidebar.selectbox(
         "🎯 Focus Company (All Tabs)",
@@ -1292,50 +1307,563 @@ except Exception:
 
 
 # =============================================================================
-# GLOBAL TOP COMMAND BAR (Always Visible Active Ticker, Live Quote & Paper Equity)
+# GLOBAL TOP COMMAND BAR, VOICE ROUTER, SPLIT WORKSPACE & @st.fragment QUOTES
 # =============================================================================
-try:
-    _cmd_sym = st.session_state.get("active_ticker", "NVDA")
-    _cmd_q = get_cached_fast_quotes((_cmd_sym,)).get(_cmd_sym, {})
-    _cmd_px_str = f"${_cmd_q['price']:,.2f}" if _cmd_q.get("available") and _cmd_q.get("price") else "N/A"
-    _cmd_ts_str = _cmd_q.get("fetched_at", "")[-8:] if _cmd_q.get("fetched_at") else ""
-    _cmd_src_str = _cmd_q.get("source", "yfinance")
-    _cmd_pe = get_paper_trading_engine().load_portfolio()
-    _cmd_eq = float(_cmd_pe.get("total_equity", 100000.0))
-    _cmd_ret = float(_cmd_pe.get("portfolio_return_pct", 0.0))
-    _cmd_c_sym = _cmd_pe.get("currency_symbol", "$")
-    _cmd_alpaca_html = format_alpaca_command_bar_html(get_alpaca_paper_status())
-    _cmd_bar_col, _cmd_ref_col = st.columns([5.3, 0.7])
-    with _cmd_bar_col:
-        st.markdown(
-            f"""
-            <div style="background:rgba(13,18,28,0.88); border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:8px 16px; margin-bottom:14px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; font-size:0.82rem;">
-                <div>
-                    <span style="color:#64748B; font-weight:600;">ACTIVE FOCUS:</span>
-                    <span style="color:#38BDF8; font-weight:800; margin-left:4px;">{_cmd_sym}</span>
-                    <span style="color:#F8FAFC; font-family:var(--font-mono); margin-left:8px;">{_cmd_px_str}</span>
-                    <span style="color:#64748B; font-size:0.72rem; margin-left:6px;">({_cmd_src_str}{(' · ' + _cmd_ts_str) if _cmd_ts_str else ''})</span>
-                </div>
-                <div>
-                    <span style="color:#64748B; font-weight:600;">MODULE:</span>
-                    <span style="color:#E2E8F0; font-weight:600; margin-left:4px;">{nav_choice}</span>
-                </div>
-                <div>
-                    <span style="color:#64748B; font-weight:600;">PAPER EQUITY:</span>
-                    <span style="color:#F8FAFC; font-family:var(--font-mono); font-weight:700; margin-left:4px;">{_cmd_c_sym}{_cmd_eq:,.2f}</span>
-                    <span style="color:{'#10B981' if _cmd_ret >= 0 else '#F43F5E'}; font-weight:700; margin-left:6px;">({_cmd_ret:+.2f}%)</span>
-                </div>
-                {_cmd_alpaca_html}
-            </div>
-            """,
-            unsafe_allow_html=True,
+from agents.voice_agent import VoiceDeskAgent, transcribe_voice_audio_bytes
+from tools.auto_portfolio_chat import collect_system_diagnostics
+from views.auto_portfolio_tab import render_auto_portfolio_chat_panel
+
+if "workspace_layout" not in st.session_state:
+    st.session_state["workspace_layout"] = "Single Screen"
+if "split_dock_module" not in st.session_state:
+    st.session_state["split_dock_module"] = "Meridian Chat"
+
+
+def _apply_voice_or_command_result(cmd_res: dict, prompt_text: str = "") -> bool:
+    """Apply navigation, ticker, layout, or UI DOM actions and log written feedback."""
+    reply_txt = str(cmd_res.get("reply", "") or "")
+    st.session_state["_voice_last_reply"] = reply_txt
+    st.session_state["_voice_last_meta"] = cmd_res.get("advisor_meta")
+    st.session_state["_voice_last_latency_ms"] = cmd_res.get("latency_ms")
+    if reply_txt:
+        _v_log = list(st.session_state.get("voice_feedback_log") or [])
+        _v_log.append({
+            "time": datetime.datetime.now().strftime("%H:%M:%S"),
+            "prompt": str(prompt_text or st.session_state.get("_voice_last_heard") or "Command"),
+            "reply": reply_txt,
+            "intent": cmd_res.get("intent", "CHAT"),
+            "latency_ms": cmd_res.get("latency_ms"),
+        })
+        st.session_state["voice_feedback_log"] = _v_log[-10:]
+    if cmd_res.get("ui_action"):
+        st.session_state["_voice_ui_action"] = cmd_res["ui_action"]
+    changed = False
+    if cmd_res.get("sector_context"):
+        st.session_state["voice_sector_context"] = cmd_res["sector_context"]
+        changed = True
+    if cmd_res.get("trigger_research"):
+        st.session_state["voice_auto_run_research"] = True
+        changed = True
+    if cmd_res.get("add_to_watchlist"):
+        _add_ok, _add_msg, _add_wl = add_to_watchlist(cmd_res["add_to_watchlist"])
+        st.session_state["watchlist"] = _add_wl
+        st.session_state["_voice_last_reply"] = _add_msg
+        changed = True
+    if cmd_res.get("set_tts") is not None:
+        st.session_state["voice_tts_enabled"] = bool(cmd_res["set_tts"])
+        changed = True
+    if cmd_res.get("set_ticker"):
+        _sync_active_ticker(cmd_res["set_ticker"])
+        changed = True
+    if cmd_res.get("set_layout"):
+        st.session_state["workspace_layout"] = cmd_res["set_layout"]
+        changed = True
+    if cmd_res.get("go_back"):
+        _hist = st.session_state.get("nav_history") or []
+        if _hist:
+            st.session_state["_nav_skip_push"] = True
+            st.session_state["pending_page"] = _hist.pop()
+            changed = True
+    if cmd_res.get("navigate_to"):
+        st.session_state["pending_page"] = cmd_res["navigate_to"]
+        changed = True
+    if cmd_res.get("refresh_quotes"):
+        _refresh_live_market_caches()
+        changed = True
+    return changed
+
+
+if hasattr(st, "query_params") and st.query_params.get("voice_cmd"):
+    _q_voice = str(st.query_params.get("voice_cmd") or "").strip()
+    try:
+        del st.query_params["voice_cmd"]
+    except Exception:
+        pass
+    if _q_voice:
+        _vc_res = VoiceDeskAgent(project_dir=PROJECT_DIR).handle_utterance(
+            _q_voice,
+            active_ticker=st.session_state.get("active_ticker", "NVDA"),
+            watchlist=st.session_state.get("watchlist", DEFAULT_WATCHLIST),
+            nav_choices=NAV_CHOICES,
         )
-    with _cmd_ref_col:
-        if st.button("🔄 Live", key="cmd_refresh_live_quotes", help="Clear cached quotes and fetch fresh live market prices now", width="stretch"):
-            _refresh_live_market_caches()
+        if _apply_voice_or_command_result(_vc_res):
             st.rerun()
+
+_fragment_decorator = getattr(st, "fragment", lambda fn: fn)
+
+
+@_fragment_decorator
+def _render_live_command_bar_fragment(active_nav_choice: str) -> None:
+    """Isolated live quote, equity, and Alpaca Paper command strip (no full-app rerun)."""
+    try:
+        _t0_q = time.perf_counter()
+        _cmd_sym = st.session_state.get("active_ticker", "NVDA")
+        _cmd_q = get_cached_fast_quotes((_cmd_sym,)).get(_cmd_sym, {})
+        _cmd_px_str = f"${_cmd_q['price']:,.2f}" if _cmd_q.get("available") and _cmd_q.get("price") else "N/A"
+        _cmd_ts_str = _cmd_q.get("fetched_at", "")[-8:] if _cmd_q.get("fetched_at") else ""
+        _cmd_src_str = _cmd_q.get("source", "yfinance")
+        _cmd_pe = get_paper_trading_engine().load_portfolio()
+        _cmd_eq = float(_cmd_pe.get("total_equity", 100000.0))
+        _cmd_ret = float(_cmd_pe.get("portfolio_return_pct", 0.0))
+        _cmd_c_sym = _cmd_pe.get("currency_symbol", "$")
+        _cmd_alpaca_html = format_alpaca_command_bar_html(get_alpaca_paper_status())
+        _cmd_ms = round((time.perf_counter() - _t0_q) * 1000.0, 1)
+        _cmd_bar_col, _cmd_ref_col = st.columns([5.0, 1.0])
+        with _cmd_bar_col:
+            st.markdown(
+                f"""
+                <div class="meridian-cmd-strip">
+                    <div>
+                        <span style="color:#8C94A4; font-weight:500;">Focus</span>
+                        <span style="color:#FFFFFF; font-weight:600; margin-left:6px;">{_cmd_sym}</span>
+                        <span style="color:#EAECEF; font-variant-numeric:tabular-nums; margin-left:6px;">{_cmd_px_str}</span>
+                        <span style="color:#7E8694; font-size:0.74rem; margin-left:6px;">({_cmd_src_str}{(' · ' + _cmd_ts_str) if _cmd_ts_str else ''} · {_cmd_ms} ms)</span>
+                    </div>
+                    <div>
+                        <span style="color:#8C94A4; font-weight:500;">View</span>
+                        <span style="color:#EAECEF; font-weight:500; margin-left:6px;">{html.escape(str(active_nav_choice))}</span>
+                    </div>
+                    <div>
+                        <span style="color:#8C94A4; font-weight:500;">Paper Equity</span>
+                        <span style="color:#FFFFFF; font-variant-numeric:tabular-nums; font-weight:600; margin-left:6px;">{_cmd_c_sym}{_cmd_eq:,.2f}</span>
+                        <span style="color:{'#34D399' if _cmd_ret >= 0 else '#F87171'}; font-weight:600; margin-left:6px;">({_cmd_ret:+.2f}%)</span>
+                    </div>
+                    {_cmd_alpaca_html}
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+        with _cmd_ref_col:
+            if st.button("Refresh", key="cmd_refresh_live_quotes", help="Refresh live market quotes without rerunning other panels", width="stretch"):
+                _refresh_live_market_caches()
+                st.rerun(scope="fragment") if hasattr(st, "fragment") else st.rerun()
+    except Exception:
+        pass
+
+
+_render_live_command_bar_fragment(nav_choice)
+
+# Unified Command Bar + Concise Non-Truncating Action Controls
+with st.form(key="global_cmd_form", clear_on_submit=True):
+    _g_in_col, _g_go_col = st.columns([5.2, 0.8])
+    with _g_in_col:
+        _global_cmd_txt = st.text_input(
+            "Meridian Command Bar",
+            placeholder="Say or type: 'Meridian, go to coverage and screening', 'Meridian, buy NVDA at 135 and sell at 160', or 'Open DCF'...",
+            label_visibility="visible",
+            key="global_cmd_bar_input",
+        )
+    with _g_go_col:
+        st.markdown("<div style='height:1.72rem'></div>", unsafe_allow_html=True)
+        _global_cmd_go = st.form_submit_button("Go", width="stretch")
+if _global_cmd_go and _global_cmd_txt.strip():
+    _cmd_out = VoiceDeskAgent(project_dir=PROJECT_DIR).handle_utterance(
+        _global_cmd_txt,
+        active_ticker=st.session_state.get("active_ticker", "NVDA"),
+        watchlist=st.session_state.get("watchlist", DEFAULT_WATCHLIST),
+        nav_choices=NAV_CHOICES,
+    )
+    _apply_voice_or_command_result(_cmd_out, prompt_text=_global_cmd_txt)
+    st.rerun()
+
+_ctrl_back, _ctrl_c2, _ctrl_c3, _ctrl_c4, _ctrl_pre = st.columns([0.9, 1.0, 1.1, 1.45, 1.0])
+with _ctrl_back:
+    _hist_list = st.session_state.get("nav_history") or []
+    _back_help = f"Return to {_hist_list[-1]}" if _hist_list else "No previous page in history"
+    if st.button("← Back", key="global_nav_back_btn", disabled=not _hist_list, help=_back_help, width="stretch"):
+        _target_prev = st.session_state["nav_history"].pop()
+        st.session_state["_nav_skip_push"] = True
+        st.session_state["pending_page"] = _target_prev
+        st.rerun()
+
+with _ctrl_c2:
+    if "voice_tts_enabled" not in st.session_state:
+        st.session_state["voice_tts_enabled"] = True
+    if "hey_meridian_wake_enabled" not in st.session_state:
+        st.session_state["hey_meridian_wake_enabled"] = False
+    with st.popover("Hey Meridian", width="stretch"):
+        st.markdown("**Hey Meridian — Voice Agent**")
+        st.caption("Click the bottom-right circular mic icon anywhere for written + spoken responses.")
+        st.caption("Try: 'What is our current position, invested capital, cash, and leverage?', 'Open DCF', or 'Buy NVDA at 135 and sell at 160'.")
+        _speak_back = st.toggle("Read answers aloud", key="voice_tts_enabled")
+        _wake_loop = st.toggle(
+            "Hands-free 'Hey Meridian' wake loop",
+            key="hey_meridian_wake_enabled",
+            help="Continuously watches local mic volume and executes commands prefixed with 'Hey Meridian' (or after saying 'Hey Meridian, activate').",
+        )
+        _heard_last = st.session_state.get("_voice_last_heard")
+        if _heard_last:
+            st.caption(f"Last heard: {_heard_last}")
+        _v_hist = st.session_state.get("voice_feedback_log") or []
+        if _v_hist:
+            st.divider()
+            st.caption("**Recent Written Responses**")
+            for _item in reversed(_v_hist[-4:]):
+                st.caption(f"`{_item.get('time', '')}` **You:** {_item.get('prompt', '')[:60]}")
+                st.markdown(f"> {_item.get('reply', '')[:260]}")
+
+# Standalone Persistent Right-Side Floating Mic Icon (zero Web Speech network error + auto-stop VAD)
+if "_mic_reset_seq" not in st.session_state:
+    st.session_state["_mic_reset_seq"] = 0
+
+with st.container(key="floating_voice_dock"):
+    _mic_key = f"floating_meridian_audio_mic_{st.session_state['_mic_reset_seq']}"
+    _mic_audio = st.audio_input(
+        "Meridian Voice Mic (Click to speak; auto-stops on pause)",
+        sample_rate=16000,
+        key=_mic_key,
+        label_visibility="collapsed",
+    )
+    if _mic_audio is not None:
+        _raw_audio = _mic_audio.getvalue()
+        _audio_hash = hashlib.sha256(_raw_audio).hexdigest() if _raw_audio else ""
+        if _audio_hash and _audio_hash != st.session_state.get("_last_voice_audio_hash"):
+            st.session_state["_last_voice_audio_hash"] = _audio_hash
+            _stt = transcribe_voice_audio_bytes(_raw_audio, mime_type=getattr(_mic_audio, "type", None) or "audio/wav")
+            st.session_state["_mic_reset_seq"] = int(st.session_state.get("_mic_reset_seq", 0)) + 1
+            if _stt.get("ok") and _stt.get("text"):
+                _spoken_cmd = _stt["text"].strip()
+                st.session_state["_voice_last_heard"] = _spoken_cmd
+                _wake_mode_on = bool(st.session_state.get("hey_meridian_wake_enabled"))
+                _wake_until = float(st.session_state.get("_hey_meridian_armed_until", 0.0) or 0.0)
+                _has_wake = "meridian" in _spoken_cmd.lower()
+                if _wake_mode_on and not _has_wake and time.time() > _wake_until:
+                    st.rerun()
+                if _has_wake:
+                    st.session_state["_hey_meridian_armed_until"] = time.time() + 25.0
+                _mic_res = VoiceDeskAgent(project_dir=PROJECT_DIR).handle_utterance(
+                    _spoken_cmd,
+                    active_ticker=st.session_state.get("active_ticker", "NVDA"),
+                    watchlist=st.session_state.get("watchlist", DEFAULT_WATCHLIST),
+                    nav_choices=NAV_CHOICES,
+                )
+                if _mic_res.get("intent") == "ACTIVATE":
+                    st.session_state["_hey_meridian_armed_until"] = time.time() + 30.0
+                _apply_voice_or_command_result(_mic_res, prompt_text=_spoken_cmd)
+                st.rerun()
+            else:
+                st.session_state["_voice_last_reply"] = (
+                    f"Mic could not transcribe audio ({_stt.get('error') or 'no speech detected'}). Try speaking closer or typing in Meridian Command Bar."
+                )
+                st.rerun()
+
+try:
+    _wake_flag_js = "true" if st.session_state.get("hey_meridian_wake_enabled") else "false"
+    st.html(
+        f"""
+        <script>
+          (function() {{
+            window.__meridianWakeMode = {_wake_flag_js};
+            if (window.__meridianVadActive) return;
+            window.__meridianVadActive = true;
+            let vadRunning = false;
+            let vadStream = null;
+            let vadCtx = null;
+            let wakeWatchRunning = false;
+
+            const setListeningRing = (on) => {{
+              const dock = document.querySelector(".st-key-floating_voice_dock");
+              if (dock) {{
+                dock.classList.toggle("meridian-listening", !!on);
+                dock.title = on ? "Hey Meridian listening... speak now (auto-stops on pause)" : "Hey Meridian — click to speak";
+              }}
+            }};
+
+            const cleanupVad = () => {{
+              vadRunning = false;
+              setListeningRing(false);
+              if (vadStream) {{
+                try {{ vadStream.getTracks().forEach((t) => t.stop()); }} catch (e) {{}}
+                vadStream = null;
+              }}
+              if (vadCtx) {{
+                try {{ vadCtx.close(); }} catch (e) {{}}
+                vadCtx = null;
+              }}
+            }};
+
+            const startSilenceWatcher = async () => {{
+              if (vadRunning) return;
+              vadRunning = true;
+              setListeningRing(true);
+              const startedAt = Date.now();
+              let sawSpeech = false;
+              let lastSpeechAt = startedAt;
+
+              try {{
+                if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {{
+                  vadStream = await navigator.mediaDevices.getUserMedia({{ audio: true }});
+                  const AC = window.AudioContext || window.webkitAudioContext;
+                  if (AC) {{
+                    vadCtx = new AC();
+                    const src = vadCtx.createMediaStreamSource(vadStream);
+                    const analyser = vadCtx.createAnalyser();
+                    analyser.fftSize = 512;
+                    src.connect(analyser);
+                    const buf = new Float32Array(analyser.fftSize);
+
+                    const tick = () => {{
+                      const curStop = document.querySelector('.st-key-floating_voice_dock button[aria-label="Stop recording"]');
+                      if (!curStop || !vadRunning) {{
+                        cleanupVad();
+                        return;
+                      }}
+                      analyser.getFloatTimeDomainData(buf);
+                      let sum = 0;
+                      for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+                      const rms = Math.sqrt(sum / buf.length);
+                      const now = Date.now();
+                      if (rms > 0.015) {{
+                        sawSpeech = true;
+                        lastSpeechAt = now;
+                      }}
+                      const silenceMs = now - lastSpeechAt;
+                      const elapsedMs = now - startedAt;
+                      if ((sawSpeech && silenceMs > 1150) || (!sawSpeech && elapsedMs > 8000) || elapsedMs > 20000) {{
+                        cleanupVad();
+                        try {{ curStop.click(); }} catch (e) {{}}
+                        return;
+                      }}
+                      setTimeout(tick, 120);
+                    }};
+                    setTimeout(tick, 350);
+                    return;
+                  }}
+                }}
+              }} catch (err) {{}}
+              vadRunning = false;
+            }};
+
+            const startWakeWatcher = async () => {{
+              if (wakeWatchRunning || !window.__meridianWakeMode || vadRunning) return;
+              const recBtn = document.querySelector('.st-key-floating_voice_dock button[aria-label="Record"]');
+              if (!recBtn) return;
+              wakeWatchRunning = true;
+              try {{
+                if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {{
+                  const s = await navigator.mediaDevices.getUserMedia({{ audio: true }});
+                  const AC = window.AudioContext || window.webkitAudioContext;
+                  if (AC) {{
+                    const ctx = new AC();
+                    const src = ctx.createMediaStreamSource(s);
+                    const analyser = ctx.createAnalyser();
+                    analyser.fftSize = 512;
+                    src.connect(analyser);
+                    const buf = new Float32Array(analyser.fftSize);
+                    const stopWake = () => {{
+                      wakeWatchRunning = false;
+                      try {{ s.getTracks().forEach((t) => t.stop()); }} catch (e) {{}}
+                      try {{ ctx.close(); }} catch (e) {{}}
+                    }};
+                    const poll = () => {{
+                      if (!window.__meridianWakeMode || vadRunning) {{ stopWake(); return; }}
+                      const curRec = document.querySelector('.st-key-floating_voice_dock button[aria-label="Record"]');
+                      if (!curRec) {{ stopWake(); return; }}
+                      analyser.getFloatTimeDomainData(buf);
+                      let sum = 0;
+                      for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+                      const rms = Math.sqrt(sum / buf.length);
+                      if (rms > 0.028) {{
+                        stopWake();
+                        try {{ curRec.click(); }} catch (e) {{}}
+                        return;
+                      }}
+                      setTimeout(poll, 160);
+                    }};
+                    setTimeout(poll, 250);
+                    return;
+                  }}
+                  s.getTracks().forEach((t) => t.stop());
+                }}
+              }} catch (err) {{}}
+              wakeWatchRunning = false;
+            }};
+
+            setInterval(() => {{
+              const stopBtn = document.querySelector('.st-key-floating_voice_dock button[aria-label="Stop recording"]');
+              if (stopBtn && !vadRunning) {{
+                startSilenceWatcher();
+              }} else if (!stopBtn && !vadRunning) {{
+                setListeningRing(false);
+                if (window.__meridianWakeMode && !wakeWatchRunning) {{
+                  startWakeWatcher();
+                }}
+              }}
+            }}, 250);
+          }})();
+        </script>
+        """,
+        unsafe_allow_javascript=True,
+    )
 except Exception:
     pass
+
+if st.session_state.get("voice_tts_enabled") and st.session_state.get("_voice_last_reply"):
+    _tts_sig = hashlib.sha256(str(st.session_state["_voice_last_reply"]).encode("utf-8", errors="ignore")).hexdigest()
+    if _tts_sig != st.session_state.get("_last_tts_spoken_sig"):
+        st.session_state["_last_tts_spoken_sig"] = _tts_sig
+        try:
+            _tts_clean = re.sub(r"[*`#>]+", "", str(st.session_state["_voice_last_reply"])).strip()
+            _tts_json = json.dumps(_tts_clean[:600])
+            st.html(
+                "<script>(function(){ if (window.speechSynthesis) { window.speechSynthesis.cancel(); window.speechSynthesis.speak(new SpeechSynthesisUtterance(" + _tts_json + ")); } })();</script>",
+                unsafe_allow_javascript=True,
+            )
+        except Exception:
+            pass
+
+with _ctrl_c3:
+    with st.popover("Chat", width="stretch"):
+        render_auto_portfolio_chat_panel(
+            active_ticker=st.session_state.get("active_ticker", "NVDA"),
+            key_prefix="global_popover_chat",
+            compact=True,
+        )
+
+with _ctrl_c4:
+    _layout_choice = st.selectbox(
+        "Workspace Layout",
+        options=["Single Screen", "Split View"],
+        index=0 if st.session_state.get("workspace_layout") != "Split View" else 1,
+        label_visibility="collapsed",
+        key="workspace_layout_select",
+    )
+    if _layout_choice != st.session_state.get("workspace_layout"):
+        st.session_state["workspace_layout"] = _layout_choice
+        st.rerun()
+
+with _ctrl_pre:
+    with st.popover("Presets", width="stretch"):
+        st.markdown("**Workflow Presets**")
+        st.caption("Switch workspace layout and companion dock in one click.")
+        if st.button("Market Open", key="preset_market_open", width="stretch"):
+            st.session_state["pending_page"] = "Executive Summary"
+            st.session_state["workspace_layout"] = "Split View"
+            st.session_state["split_dock_module"] = "Meridian Chat"
+            st.rerun()
+        if st.button("Deep Research", key="preset_deep_research", width="stretch"):
+            st.session_state["pending_page"] = "Intrinsic Valuation (DCF)"
+            st.session_state["workspace_layout"] = "Split View"
+            st.session_state["split_dock_module"] = "System Diagnostics & Ledger"
+            st.rerun()
+        if st.button("Trading Desk", key="preset_trading_desk", width="stretch"):
+            st.session_state["pending_page"] = "Chart Engine & Paper Desk"
+            st.session_state["workspace_layout"] = "Split View"
+            st.session_state["split_dock_module"] = "Live Terminal (V3)"
+            st.rerun()
+        if st.button("Reset Single Screen", key="preset_single_screen", width="stretch"):
+            st.session_state["workspace_layout"] = "Single Screen"
+            st.rerun()
+
+if st.session_state.get("_voice_last_reply"):
+    with st.container(border=True):
+        _vr_col1, _vr_col2 = st.columns([5.2, 0.8])
+        with _vr_col1:
+            _v_lat = st.session_state.get("_voice_last_latency_ms")
+            _v_lat_txt = f" (`{_v_lat} ms`)" if _v_lat is not None else ""
+            st.markdown(f"**Meridian{_v_lat_txt}:** {st.session_state['_voice_last_reply']}")
+            _v_meta = st.session_state.get("_voice_last_meta")
+            if isinstance(_v_meta, dict) and _v_meta.get("provider"):
+                st.caption(f"Backed by {_v_meta['provider']} ({_v_meta.get('model', '')}) · {_v_meta.get('latency_ms', 0)} ms")
+        with _vr_col2:
+            if st.button("Dismiss", key="dismiss_voice_reply", width="stretch"):
+                st.session_state.pop("_voice_last_reply", None)
+                st.session_state.pop("_voice_last_meta", None)
+                st.session_state.pop("_voice_last_latency_ms", None)
+                st.rerun()
+
+_pending_ui_act = st.session_state.pop("_voice_ui_action", None)
+if isinstance(_pending_ui_act, dict):
+    try:
+        _act_json = json.dumps(_pending_ui_act)
+        _dom_script = """
+        <script>
+          (function() {
+            const act = __ACT_JSON__;
+            const findScrollTargets = () => {
+              const seen = new Set();
+              const targets = [];
+              const add = (el) => {
+                if (el && !seen.has(el)) {
+                  seen.add(el);
+                  targets.push(el);
+                }
+              };
+              [
+                document.querySelector('section[data-testid="stMain"]'),
+                document.querySelector('[data-testid="stAppViewContainer"]'),
+                document.querySelector('.stMain'),
+                document.querySelector('.main'),
+                document.scrollingElement,
+                document.documentElement,
+                document.body
+              ].forEach(add);
+              for (const el of document.querySelectorAll('*')) {
+                if (el.scrollHeight > el.clientHeight + 24) {
+                  const oy = getComputedStyle(el).overflowY;
+                  if (oy === 'auto' || oy === 'scroll') add(el);
+                }
+              }
+              return targets;
+            };
+            const pulseTarget = (el) => {
+              if (!el) return;
+              el.classList.add("meridian-voice-target-flash");
+              setTimeout(() => el.classList.remove("meridian-voice-target-flash"), 750);
+            };
+            const applyAction = () => {
+              if (act.type === "scroll") {
+                const targets = findScrollTargets();
+                const scroller = targets.find((el) => el.scrollHeight > el.clientHeight + 16) || document.scrollingElement || document.documentElement;
+                if (act.direction === "down") {
+                  scroller.scrollBy({ top: 480, behavior: "smooth" });
+                  window.scrollBy({ top: 480, behavior: "smooth" });
+                } else if (act.direction === "up") {
+                  scroller.scrollBy({ top: -480, behavior: "smooth" });
+                  window.scrollBy({ top: -480, behavior: "smooth" });
+                } else if (act.direction === "top") {
+                  scroller.scrollTo({ top: 0, behavior: "smooth" });
+                  window.scrollTo({ top: 0, behavior: "smooth" });
+                } else if (act.direction === "bottom") {
+                  scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });
+                } else if (act.target) {
+                  const needle = act.target.toLowerCase();
+                  const els = document.querySelectorAll("h1,h2,h3,h4,button,[role='tab'],label");
+                  for (const el of els) {
+                    if ((el.innerText || "").toLowerCase().includes(needle)) {
+                      el.scrollIntoView({ behavior: "smooth", block: "center" });
+                      pulseTarget(el);
+                      break;
+                    }
+                  }
+                }
+              } else if (act.type === "click" && act.target) {
+                const needle = act.target.toLowerCase();
+                const btns = document.querySelectorAll("button,[role='tab'],summary,a");
+                for (const b of btns) {
+                  if ((b.innerText || "").toLowerCase().includes(needle)) {
+                    b.scrollIntoView({ behavior: "smooth", block: "center" });
+                    pulseTarget(b);
+                    requestAnimationFrame(() => b.click());
+                    break;
+                  }
+                }
+              } else if (act.type === "search" && act.query) {
+                const inputs = document.querySelectorAll("section[data-testid='stMain'] input[type='text'], input[type='text']");
+                if (inputs.length > 0) {
+                  inputs[0].focus();
+                  inputs[0].scrollIntoView({ behavior: "smooth", block: "center" });
+                  pulseTarget(inputs[0]);
+                }
+              }
+            };
+            setTimeout(applyAction, 120);
+          })();
+        </script>
+        """.replace("__ACT_JSON__", _act_json)
+        st.html(_dom_script, unsafe_allow_javascript=True)
+    except Exception:
+        pass
 
 # =============================================================================
 # DOMAIN 1: MARKET INTELLIGENCE & SCREENING
@@ -1359,66 +1887,102 @@ _VIEW_CTX = {
     "render_stat_card": render_stat_card,
 }
 
-if "Executive Summary" in nav_choice:
-    from views.market_overview_views import render_executive_summary
-    render_executive_summary(_VIEW_CTX)
-elif "Live Terminal (V3)" in nav_choice:
-    from views.live_terminal_tab import render_live_terminal_tab
-    render_live_terminal_tab(active_ticker=st.session_state.get("active_ticker", "SPY"))
-elif "My Portfolio & Positions" in nav_choice:
-    from views.market_overview_views import render_my_portfolio
-    render_my_portfolio(_VIEW_CTX)
-elif "Coverage & Screening" in nav_choice:
-    from views.market_overview_views import render_coverage_screening
-    render_coverage_screening(_VIEW_CTX)
-elif "Market Terminal & Charts" in nav_choice:
-    from views.market_overview_views import render_market_terminal
-    render_market_terminal(_VIEW_CTX)
-elif "Intrinsic Valuation" in nav_choice:
-    from views.valuation_research_views import render_intrinsic_valuation
-    render_intrinsic_valuation(_VIEW_CTX)
-elif "Autonomous Research Studio" in nav_choice:
-    from views.valuation_research_views import render_research_studio
-    render_research_studio(_VIEW_CTX)
-elif "Financial Copilot" in nav_choice:
-    from views.valuation_research_views import render_financial_copilot
-    render_financial_copilot(_VIEW_CTX)
-elif "Meridian Multi-Asset Desk" in nav_choice:
-    from tools.meridian_desk_ui import render_meridian_multi_asset_desk
-    render_meridian_multi_asset_desk()
-elif "Portfolio Construction Lab" in nav_choice:
-    from views.quant_portfolio_views import render_portfolio_construction_lab
-    render_portfolio_construction_lab(_VIEW_CTX)
-elif "Quant Lab" in nav_choice:
-    from views.quant_portfolio_views import render_quant_lab_view
-    render_quant_lab_view(_VIEW_CTX)
-elif "Supply Chain & Logistics Risk" in nav_choice:
-    from views.quant_portfolio_views import render_supply_chain_risk
-    render_supply_chain_risk(_VIEW_CTX)
-elif "Interactive 3D Pipeline Map" in nav_choice:
-    from views.quant_portfolio_views import render_pipeline_map
-    render_pipeline_map(_VIEW_CTX)
-elif "Investment Decision Journal" in nav_choice:
-    from views.journal_sentiment_views import render_decision_journal
-    render_decision_journal(_VIEW_CTX)
-elif "Sentiment & Conviction Agent" in nav_choice:
-    from views.journal_sentiment_views import render_sentiment_conviction
-    render_sentiment_conviction(_VIEW_CTX)
-elif "Watchlist Screener" in nav_choice:
-    from views.watchlist_tab import render_watchlist_screener_tab
-    render_watchlist_screener_tab(render_tab_info_guide=render_tab_info_guide, escape_dollars_fn=_escape_latex_dollars)
-elif "Backtesting & Attribution" in nav_choice:
-    from views.backtest_tab import render_backtesting_tab
-    render_backtesting_tab(render_tab_info_guide=render_tab_info_guide)
-elif "Chart Engine & Paper Desk" in nav_choice:
-    from views.chart_desk_tab import render_chart_desk_tab
-    render_chart_desk_tab(render_tab_info_guide=render_tab_info_guide, escape_dollars_fn=_escape_latex_dollars)
-elif "Desk Risk & Attribution (V2)" in nav_choice:
-    from views.desk_v2_tab import render_desk_v2_tab
-    render_desk_v2_tab(render_tab_info_guide=render_tab_info_guide, key_prefix="dv2_nav_page")
-elif "Regulatory Filings & Alerts" in nav_choice:
-    from views.journal_sentiment_views import render_regulatory_filings
-    render_regulatory_filings(_VIEW_CTX)
+
+def _render_selected_module(selected_nav: str) -> None:
+    if "Executive Summary" in selected_nav:
+        from views.market_overview_views import render_executive_summary
+        render_executive_summary(_VIEW_CTX)
+    elif "Live Terminal (V3)" in selected_nav:
+        from views.live_terminal_tab import render_live_terminal_tab
+        render_live_terminal_tab(active_ticker=st.session_state.get("active_ticker", "SPY"))
+    elif "My Portfolio & Positions" in selected_nav:
+        from views.market_overview_views import render_my_portfolio
+        render_my_portfolio(_VIEW_CTX)
+    elif "Coverage & Screening" in selected_nav:
+        from views.market_overview_views import render_coverage_screening
+        render_coverage_screening(_VIEW_CTX)
+    elif "Market Terminal & Charts" in selected_nav:
+        from views.market_overview_views import render_market_terminal
+        render_market_terminal(_VIEW_CTX)
+    elif "Intrinsic Valuation" in selected_nav:
+        from views.valuation_research_views import render_intrinsic_valuation
+        render_intrinsic_valuation(_VIEW_CTX)
+    elif "Autonomous Research Studio" in selected_nav:
+        from views.valuation_research_views import render_research_studio
+        render_research_studio(_VIEW_CTX)
+    elif "Financial Copilot" in selected_nav:
+        from views.valuation_research_views import render_financial_copilot
+        render_financial_copilot(_VIEW_CTX)
+    elif "Meridian Multi-Asset Desk" in selected_nav:
+        from tools.meridian_desk_ui import render_meridian_multi_asset_desk
+        render_meridian_multi_asset_desk()
+    elif "Portfolio Construction Lab" in selected_nav:
+        from views.quant_portfolio_views import render_portfolio_construction_lab
+        render_portfolio_construction_lab(_VIEW_CTX)
+    elif "Quant Lab" in selected_nav:
+        from views.quant_portfolio_views import render_quant_lab_view
+        render_quant_lab_view(_VIEW_CTX)
+    elif "Supply Chain & Logistics Risk" in selected_nav:
+        from views.quant_portfolio_views import render_supply_chain_risk
+        render_supply_chain_risk(_VIEW_CTX)
+    elif "Interactive 3D Pipeline Map" in selected_nav:
+        from views.quant_portfolio_views import render_pipeline_map
+        render_pipeline_map(_VIEW_CTX)
+    elif "Investment Decision Journal" in selected_nav:
+        from views.journal_sentiment_views import render_decision_journal
+        render_decision_journal(_VIEW_CTX)
+    elif "Sentiment & Conviction Agent" in selected_nav:
+        from views.journal_sentiment_views import render_sentiment_conviction
+        render_sentiment_conviction(_VIEW_CTX)
+    elif "Watchlist Screener" in selected_nav:
+        from views.watchlist_tab import render_watchlist_screener_tab
+        render_watchlist_screener_tab(render_tab_info_guide=render_tab_info_guide, escape_dollars_fn=_escape_latex_dollars)
+    elif "Backtesting & Attribution" in selected_nav:
+        from views.backtest_tab import render_backtesting_tab
+        render_backtesting_tab(render_tab_info_guide=render_tab_info_guide)
+    elif "Chart Engine & Paper Desk" in selected_nav:
+        from views.chart_desk_tab import render_chart_desk_tab
+        render_chart_desk_tab(render_tab_info_guide=render_tab_info_guide, escape_dollars_fn=_escape_latex_dollars)
+    elif "Desk Risk & Attribution (V2)" in selected_nav:
+        from views.desk_v2_tab import render_desk_v2_tab
+        render_desk_v2_tab(render_tab_info_guide=render_tab_info_guide, key_prefix="dv2_nav_page")
+    elif "Regulatory Filings & Alerts" in selected_nav:
+        from views.journal_sentiment_views import render_regulatory_filings
+        render_regulatory_filings(_VIEW_CTX)
+
+
+def _render_companion_dock() -> None:
+    """Right-hand dock rendered only when Workspace Layout is set to Split View."""
+    with st.container(border=True):
+        dock_choice = st.selectbox(
+            "Companion Panel",
+            options=["Meridian Chat", "System Diagnostics & Ledger", "Live Terminal (V3)"],
+            key="split_dock_module",
+        )
+        active_sym = st.session_state.get("active_ticker", "NVDA")
+        if dock_choice == "Meridian Chat":
+            render_auto_portfolio_chat_panel(active_ticker=active_sym, key_prefix="split_dock_chat", compact=True)
+        elif dock_choice == "System Diagnostics & Ledger":
+            diag = collect_system_diagnostics(PROJECT_DIR, active_ticker=active_sym)
+            st.markdown(f"**Diagnostics (`{diag['active_ticker']}`)**")
+            for issue in (diag.get("issues") or ["No active runtime issues detected."]):
+                st.caption(f"• {issue}")
+            st.markdown("**Recommended Actions**")
+            for act in (diag.get("recommended_actions") or []):
+                st.caption(f"→ {act}")
+        else:
+            from views.live_terminal_tab import render_live_terminal_tab
+            render_live_terminal_tab(active_ticker=active_sym)
+
+
+if st.session_state.get("workspace_layout") == "Split View":
+    _main_col, _dock_col = st.columns([1.65, 1.0])
+    with _main_col:
+        _render_selected_module(nav_choice)
+    with _dock_col:
+        _render_companion_dock()
+else:
+    _render_selected_module(nav_choice)
 
 
 
