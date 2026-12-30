@@ -32,10 +32,26 @@ if hasattr(sys.stdout, "reconfigure"):
         pass
 
 from tools.ledger import ProvenanceLedger
-from agents.analyst import AnalystAgent
-from agents.verifier import ReportVerifier
-from agents.skeptic import SkepticAgent
 from agents.runtime import EventEmitter
+
+# Heavy pipeline agent classes are loaded lazily on first `run_pipeline()` call so
+# `--plan` dry-runs execute instantaneously with zero heavy RAG/data imports.
+AnalystAgent: Any = None
+ReportVerifier: Any = None
+SkepticAgent: Any = None
+
+
+def _ensure_pipeline_agents() -> None:
+    global AnalystAgent, ReportVerifier, SkepticAgent
+    if AnalystAgent is None:
+        from agents.analyst import AnalystAgent as _AnalystAgent
+        AnalystAgent = _AnalystAgent
+    if ReportVerifier is None:
+        from agents.verifier import ReportVerifier as _ReportVerifier
+        ReportVerifier = _ReportVerifier
+    if SkepticAgent is None:
+        from agents.skeptic import SkepticAgent as _SkepticAgent
+        SkepticAgent = _SkepticAgent
 
 
 def _sanitize_identifier(value: str, label: str = "input") -> str:
@@ -218,6 +234,7 @@ def run_pipeline(
     # -------------------------------------------------------------------------
     # STAGE 1: Analyst Agent
     # -------------------------------------------------------------------------
+    _ensure_pipeline_agents()
     use_ai = enable_nvidia if enable_ai is None else bool(enable_ai)
     _notify(f"[Stage 1/4] 👨‍💼 Analyst Agent: Executing Workflow {workflow_number} (AI={use_ai}, RAG={enable_rag})...")
     analyst_ledger = ProvenanceLedger(run_id=f"{ticker}_analyst_{date_str}")
