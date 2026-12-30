@@ -836,7 +836,10 @@ def render_research_studio(ctx: Dict[str, Any]) -> None:
 
     reports_root_studio = os.path.join(PROJECT_DIR, "reports")
     available_dossiers_top = sorted(
-        [d for d in glob.glob(os.path.join(reports_root_studio, "*_*")) if os.path.isdir(d)],
+        [
+            d for d in glob.glob(os.path.join(reports_root_studio, "*_*"))
+            if os.path.isdir(d) and not os.path.basename(d).startswith(("_", "."))
+        ],
         key=os.path.getmtime,
         reverse=True
     )
@@ -947,7 +950,11 @@ def render_research_studio(ctx: Dict[str, Any]) -> None:
     # Discover all saved dossiers on disk using absolute PROJECT_DIR path
     reports_root_studio = os.path.realpath(os.path.join(PROJECT_DIR, "reports"))
     available_dossiers = sorted(glob.glob(os.path.join(reports_root_studio, "*_*")), key=os.path.getmtime, reverse=True)
-    dossier_names = [os.path.basename(d) for d in available_dossiers if os.path.isdir(d)]
+    dossier_names = [
+        os.path.basename(d)
+        for d in available_dossiers
+        if os.path.isdir(d) and not os.path.basename(d).startswith(("_", "."))
+    ]
 
     active_dir = st.session_state.get("active_committee_dir")
     default_sel_idx = 0

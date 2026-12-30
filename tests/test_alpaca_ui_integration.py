@@ -38,6 +38,7 @@ def test_bootstrap_secrets_maps_alpaca_aliases_both_ways(monkeypatch: pytest.Mon
 
     _clear_alpaca_env(monkeypatch)
     monkeypatch.setattr(dashboard, "PROJECT_DIR", str(Path(__file__).resolve().parent / "nonexistent_dir"))
+    monkeypatch.setattr(dashboard.st, "secrets", {})
     monkeypatch.setenv("ALPACA_API_KEY", "PKALIAS123456")
     monkeypatch.setenv("ALPACA_SECRET_KEY", "SKALIAS123456")
     monkeypatch.setenv("ALPACA_API_BASE_URL", "https://paper-api.alpaca.markets")

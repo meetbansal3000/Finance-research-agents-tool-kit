@@ -202,6 +202,7 @@ def test_get_quotes_batch_bounded_parallel_and_deterministic(tmp_path, monkeypat
 
     monkeypatch.setattr(dl, "_fetch_yfinance_quote", mock_yf)
     monkeypatch.setattr(dl, "finnhub_key", None)
+    monkeypatch.setattr(dl, "massive_key", None)
     monkeypatch.setattr(dl, "fmp_key", None)
     monkeypatch.setattr(dl, "alpha_key", None)
 
