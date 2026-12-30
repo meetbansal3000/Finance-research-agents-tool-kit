@@ -15,7 +15,7 @@ import secrets
 import threading
 import time
 import warnings
-from typing import Dict, Any, Optional
+from typing import Dict, Any, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -171,6 +171,7 @@ class ProvenanceLedger:
     def __init__(self, run_id: Optional[str] = None):
         self.run_id = run_id or datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         self.entries: Dict[str, Dict[str, Any]] = {}
+        self._payloads: Dict[str, Any] = {}
         self._counter = 1
         self._lock = threading.RLock()
 
@@ -198,7 +199,10 @@ class ProvenanceLedger:
         source_tag: Optional[str] = None,
         accession: Optional[str] = None,
         url: Optional[str] = None,
-        doc_path: Optional[str] = None
+        doc_path: Optional[str] = None,
+        payload: Optional[Any] = None,
+        input_refs: Optional[List[str]] = None,
+        step: Optional[int] = None,
     ) -> str:
         """Record a data extraction or calculation in the provenance ledger.
         Generates a unique ledger ID and cryptographic integrity signature.
@@ -299,9 +303,45 @@ class ProvenanceLedger:
             "timestamp": ts,
             "integrity_hash": entry_hash
         }
+        if input_refs is not None:
+            entry["input_refs"] = list(input_refs)
+        if step is not None:
+            entry["step"] = int(step)
         with self._lock:
             self.entries[ledger_id] = entry
+            if payload is not None:
+                self._payloads[ledger_id] = payload
         return ledger_id
+
+    def store_payload(self, ledger_id: str, payload: Any) -> None:
+        """Attach a structured in-memory payload to an existing ledger entry."""
+        with self._lock:
+            if ledger_id not in self.entries:
+                raise KeyError(f"Unknown ledger ID '{ledger_id}'.")
+            self._payloads[ledger_id] = payload
+
+    def get_payload(self, ledger_id: str) -> Any:
+        """Return structured payload if stored; otherwise fall back to entry raw_value."""
+        with self._lock:
+            if ledger_id in self._payloads:
+                return self._payloads[ledger_id]
+            entry = self.entries.get(ledger_id)
+            if entry is None:
+                return None
+            return entry.get("raw_value")
+
+    def get_payload_preview(self, ledger_id: str, max_chars: int = 240) -> str:
+        """Return a compact preview string safe for prompt injection/elision stubs."""
+        value = self.get_payload(ledger_id)
+        if value is None:
+            return f"[{ledger_id}: missing]"
+        try:
+            text = json.dumps(value, default=str)
+        except Exception:
+            text = str(value)
+        if len(text) > max_chars:
+            text = text[:max_chars] + "..."
+        return f"[{ledger_id} preview: {text}]"
 
     def verify_entry_integrity(self, ledger_id: str) -> bool:
         """Verify that a ledger entry has not been modified after creation."""
@@ -406,3 +446,157 @@ class ProvenanceLedger:
             ids = [int(k.split("_")[-1]) for k in instance.entries.keys() if "_" in k and k.split("_")[-1].isdigit()]
             instance._counter = (max(ids) + 1) if ids else 1
         return instance
+
+
+# -----------------------------------------------------------------------------
+# Zero-Copy Ledger Reference Resolution (`{"ref": "LEDGER_0007", "path": "..."}`)
+# -----------------------------------------------------------------------------
+
+_LEDGER_REF_ID_RE = re.compile(r"^LEDGER_\d+$")
+_PATH_TOKEN_RE = re.compile(r"(?:^|\.)([A-Za-z_][A-Za-z0-9_]*)|\[(-?\d+)\]|\[((?:-?\d+)?):((?:-?\d+)?)\]")
+_FULL_PATH_RE = re.compile(
+    r"^(?:[A-Za-z_][A-Za-z0-9_]*|\[-?\d+\]|\[(?:-?\d+)?:(?:-?\d+)?\])"
+    r"(?:\.[A-Za-z_][A-Za-z0-9_]*|\[-?\d+\]|\[(?:-?\d+)?:(?:-?\d+)?\])*$"
+)
+
+
+def _is_ledger_ref_dict(value: Any) -> bool:
+    return (
+        isinstance(value, dict)
+        and isinstance(value.get("ref"), str)
+        and bool(_LEDGER_REF_ID_RE.match(value["ref"]))
+    )
+
+
+def _extract_path(root: Any, path: str, ledger_id: str) -> Tuple[Any, Optional[str]]:
+    if not _FULL_PATH_RE.match(path):
+        return None, (
+            f"Malformed path {path!r} for {ledger_id}; use dot fields, [index], or [start:end] "
+            f"slices (e.g. 'closes[-20:]' or 'periods[0].revenue')."
+        )
+    cur = root
+    traversed = ""
+    for match in _PATH_TOKEN_RE.finditer(path):
+        field_name, index_str, slice_start, slice_end = match.groups()
+        if field_name is not None:
+            if not isinstance(cur, dict):
+                return None, (
+                    f"{ledger_id} path {path!r}: expected dict at {traversed or 'root'} to read "
+                    f"field {field_name!r}, got {type(cur).__name__}."
+                )
+            if field_name not in cur:
+                keys = sorted(str(k) for k in cur.keys())[:10]
+                hint = f" Available keys: {keys}." if keys else " Mapping is empty."
+                return None, f"{ledger_id} path {path!r}: missing key {field_name!r} at {traversed or 'root'}.{hint}"
+            cur = cur[field_name]
+            traversed = f"{traversed}.{field_name}" if traversed else field_name
+        elif index_str is not None:
+            idx = int(index_str)
+            if not isinstance(cur, (list, tuple)):
+                return None, (
+                    f"{ledger_id} path {path!r}: expected list/tuple at {traversed or 'root'} "
+                    f"for index [{idx}], got {type(cur).__name__}."
+                )
+            try:
+                cur = cur[idx]
+            except IndexError:
+                return None, (
+                    f"{ledger_id} path {path!r}: index [{idx}] out of range for length "
+                    f"{len(cur)} at {traversed or 'root'}."
+                )
+            traversed = f"{traversed}[{idx}]"
+        else:
+            if not isinstance(cur, (list, tuple)):
+                return None, (
+                    f"{ledger_id} path {path!r}: expected list/tuple at {traversed or 'root'} "
+                    f"for slice [{slice_start or ''}:{slice_end or ''}], got {type(cur).__name__}."
+                )
+            start = int(slice_start) if slice_start else None
+            end = int(slice_end) if slice_end else None
+            cur = cur[slice(start, end)]
+            traversed = f"{traversed}[{slice_start or ''}:{slice_end or ''}]"
+    return cur, None
+
+
+def resolve_ledger_refs(
+    args: Any,
+    ledger: ProvenanceLedger,
+    current_step: Optional[int] = None,
+) -> Tuple[Any, List[str], List[str]]:
+    """
+    Recursively resolve zero-copy ledger references inside tool arguments.
+
+    Supported forms:
+      - `{"ref": "LEDGER_0007"}`
+      - `{"ref": "LEDGER_0007", "path": "closes[-20:]"}`
+      - `{"ref": "LEDGER_0007", "label": "NVDA"}`
+
+    Rejects same-step forward references when `current_step` is supplied and collects
+    actionable error hints instead of raising.
+
+    Returns `(resolved_args, referenced_ids, errors)`.
+    """
+    referenced: List[str] = []
+    seen_refs = set()
+    errors: List[str] = []
+
+    def _walk(value: Any) -> Any:
+        if _is_ledger_ref_dict(value):
+            ledger_id = value["ref"]
+            allowed_keys = {"ref", "path", "label"}
+            extra = [k for k in value.keys() if k not in allowed_keys]
+            if extra:
+                errors.append(
+                    f"Invalid reference {ledger_id}: unexpected keys {sorted(extra)}. "
+                    f"Use only {{'ref': '{ledger_id}', 'path': '...'}}."
+                )
+                return value
+            if "path" in value and "label" in value:
+                errors.append(
+                    f"Invalid reference {ledger_id}: 'label' cannot be combined with 'path'."
+                )
+                return value
+            if "path" in value and not isinstance(value["path"], str):
+                errors.append(
+                    f"Invalid reference {ledger_id}: 'path' must be a string (e.g. 'closes[-20:]')."
+                )
+                return value
+
+            entry = ledger.get_entry(ledger_id)
+            if entry is None:
+                available = sorted(ledger.entries.keys())[-5:]
+                hint = f" Recent entries: {available}." if available else " Ledger is empty."
+                errors.append(f"Unknown ledger reference '{ledger_id}'.{hint}")
+                return value
+
+            if current_step is not None and entry.get("step") is not None and int(entry["step"]) == int(current_step):
+                errors.append(
+                    f"Same-step forward reference '{ledger_id}' rejected (entry step={entry['step']} == current_step={current_step}). "
+                    f"Wait until the next step to reference this output."
+                )
+                return value
+
+            if ledger_id not in seen_refs:
+                seen_refs.add(ledger_id)
+                referenced.append(ledger_id)
+
+            payload = ledger.get_payload(ledger_id)
+            path = value.get("path")
+            if path is not None:
+                if path == "":
+                    return payload
+                extracted, err = _extract_path(payload, path, ledger_id)
+                if err is not None:
+                    errors.append(err)
+                    return value
+                return extracted
+            return payload
+
+        if isinstance(value, list):
+            return [_walk(item) for item in value]
+        if isinstance(value, dict):
+            return {k: _walk(v) for k, v in value.items()}
+        return value
+
+    resolved = _walk(args)
+    return resolved, referenced, errors
