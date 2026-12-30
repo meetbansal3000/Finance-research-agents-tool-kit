@@ -139,6 +139,10 @@ class DecisionJournal:
                 items.append(row)
         return items
 
+    def list_open_decisions(self) -> List[Dict[str, Any]]:
+        """List all journal entries currently in OPEN status."""
+        return [d for d in self.list_decisions() if str(d.get("status", "")).upper().strip() == "OPEN"]
+
     def close_decision(
         self,
         decision_id: str,
