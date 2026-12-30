@@ -36,6 +36,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 import yfinance as yf
 from tools.ledger import ProvenanceLedger
+from tools.turn_scope import once_per_turn
 
 import threading
 
@@ -533,6 +534,16 @@ class DataLayer:
         """
         ticker = ticker.strip().upper()
         cache_key = f"quote_{ticker}"
+        if not force_refresh:
+            return once_per_turn(
+                f"data_layer:{cache_key}",
+                lambda: self._get_quote_impl(ticker, ledger=ledger, force_refresh=False),
+                keep_if=lambda r: isinstance(r, dict) and r.get("price") is not None and "error" not in r,
+            )
+        return self._get_quote_impl(ticker, ledger=ledger, force_refresh=True)
+
+    def _get_quote_impl(self, ticker: str, ledger: Optional[ProvenanceLedger] = None, force_refresh: bool = False) -> Dict[str, Any]:
+        cache_key = f"quote_{ticker}"
         cached_entry = None if force_refresh else self.cache.get_with_metadata(cache_key)
         if cached_entry is not None:
             cached, cache_meta = cached_entry
@@ -870,6 +881,20 @@ class DataLayer:
         24-hour disk caching, configured user agent, and provenance ledger recording.
         """
         cache_key = f"sec_{hashlib.sha256(url.encode('utf-8')).hexdigest()}"
+        return once_per_turn(
+            f"data_layer:{cache_key}:{int(is_json)}",
+            lambda: self._fetch_sec_edgar_impl(url, cache_key, is_json=is_json, timeout=timeout, ledger=ledger),
+            keep_if=lambda r: r is not None,
+        )
+
+    def _fetch_sec_edgar_impl(
+        self,
+        url: str,
+        cache_key: str,
+        is_json: bool = True,
+        timeout: int = 25,
+        ledger: Optional[ProvenanceLedger] = None,
+    ) -> Any:
         cached = self.cache.get(cache_key)
         if cached is not None:
             if ledger:
@@ -921,6 +946,13 @@ class DataLayer:
         3. Yahoo Finance Rate Proxy (e.g. ^TNX for 10Y Treasury, ^IRX for 3M T-bill)
         """
         cache_key = f"macro_{series_id}"
+        return once_per_turn(
+            f"data_layer:{cache_key}",
+            lambda: self._get_macro_series_impl(series_id, cache_key, ledger=ledger),
+            keep_if=lambda r: isinstance(r, dict) and r.get("value") is not None,
+        )
+
+    def _get_macro_series_impl(self, series_id: str, cache_key: str, ledger: Optional[ProvenanceLedger] = None) -> Dict[str, Any]:
         cached_entry = self.cache.get_with_metadata(cache_key)
         if cached_entry is not None:
             cached, cache_meta = cached_entry
@@ -1011,6 +1043,13 @@ class DataLayer:
         """
         clean_ticker = ticker.strip().upper()
         cache_key = f"fundamentals_{clean_ticker}"
+        return once_per_turn(
+            f"data_layer:{cache_key}",
+            lambda: self._get_fundamentals_impl(clean_ticker, cache_key, ledger=ledger),
+            keep_if=lambda r: isinstance(r, dict) and r.get("revenue") is not None,
+        )
+
+    def _get_fundamentals_impl(self, clean_ticker: str, cache_key: str, ledger: Optional[ProvenanceLedger] = None) -> Dict[str, Any]:
         cached_entry = self.cache.get_with_metadata(cache_key)
         if cached_entry is not None:
             cached, cache_meta = cached_entry
