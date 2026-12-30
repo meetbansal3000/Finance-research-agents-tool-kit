@@ -1317,7 +1317,9 @@ th,
   .bull-bear-grid,
   .ai-tearsheet-top,
   .order-grid,
-  .depth-full-grid {
+  .depth-full-grid,
+  .imbal-split,
+  .net-split {
     grid-template-columns: 1fr;
   }
   .gp-split-layout {
@@ -1667,4 +1669,389 @@ th,
   gap: 12px;
   flex-wrap: wrap;
   padding-top: 4px;
+}
+
+/* =========================================================================
+   VIEW 8: NYSE ORDER IMBALANCE TRACKER
+   ========================================================================= */
+.imbal-clock-pill {
+  border-color: rgba(56, 189, 248, 0.45);
+  color: var(--blue);
+}
+
+.imbal-clock-pill .status-dot {
+  background: var(--blue);
+}
+
+.imbal-clock-pill.frozen {
+  border-color: rgba(239, 68, 68, 0.55);
+  color: var(--red);
+}
+
+.imbal-clock-pill.frozen .status-dot {
+  background: var(--red);
+  box-shadow: 0 0 6px var(--red);
+}
+
+.imbal-banner-live {
+  padding: 6px 12px;
+  background: rgba(16, 185, 129, 0.1);
+  border-bottom: 1px solid rgba(16, 185, 129, 0.35);
+  color: #6ee7b7;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.imbal-banner-sim {
+  padding: 6px 12px;
+  background: rgba(245, 158, 11, 0.16);
+  border-bottom: 1px solid rgba(245, 158, 11, 0.5);
+  color: var(--amber);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.imbal-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.imbal-split {
+  display: grid;
+  grid-template-columns: minmax(480px, 1.35fr) minmax(360px, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+
+.imbal-right-col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.imbal-pressure-bar {
+  display: flex;
+  width: 100%;
+  min-width: 78px;
+  height: 10px;
+  background: #0d121c;
+  border: 1px solid var(--border-strong);
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.imbal-pressure-buy {
+  background: var(--green);
+  height: 100%;
+}
+
+.imbal-pressure-sell {
+  background: var(--red);
+  height: 100%;
+}
+
+.imbal-buy {
+  color: var(--green);
+  font-weight: 700;
+}
+
+.imbal-sell {
+  color: var(--red);
+  font-weight: 700;
+}
+
+.imbal-balanced {
+  color: var(--text-muted);
+  font-weight: 700;
+}
+
+.imbal-row-selected {
+  background: rgba(245, 158, 11, 0.14) !important;
+  outline: 1px solid rgba(245, 158, 11, 0.45);
+}
+
+.imbal-sim-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.imbal-sim-result {
+  margin-top: 10px;
+  padding: 8px 10px;
+  background: #0c1018;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  font-size: 11px;
+}
+
+.imbal-mini-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px 12px;
+  margin-bottom: 10px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.imbal-flip-tag {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 2px;
+  background: var(--amber-dim);
+  border: 1px solid rgba(245, 158, 11, 0.5);
+  color: var(--amber);
+  font-size: 9.5px;
+  font-weight: 800;
+}
+
+/* =========================================================================
+   VIEW 9: RELATED COMPANIES NETWORK (VIS.JS)
+   ========================================================================= */
+.net-status-banner {
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  background: #0d121c;
+  color: var(--text-muted);
+}
+
+.net-status-banner.net-source-massive {
+  background: rgba(16, 185, 129, 0.1);
+  border-bottom-color: rgba(16, 185, 129, 0.35);
+  color: #6ee7b7;
+}
+
+.net-status-banner.net-source-finnhub {
+  background: rgba(56, 189, 248, 0.1);
+  border-bottom-color: rgba(56, 189, 248, 0.35);
+  color: #7dd3fc;
+}
+
+.net-status-banner.net-source-none {
+  background: rgba(245, 158, 11, 0.1);
+  border-bottom-color: rgba(245, 158, 11, 0.35);
+  color: var(--amber);
+}
+
+.net-banner-warn {
+  color: #fcd34d;
+  font-weight: 500;
+}
+
+.net-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.net-split {
+  display: grid;
+  grid-template-columns: minmax(0, 7fr) minmax(300px, 3fr);
+  gap: 12px;
+  align-items: start;
+}
+
+.net-canvas-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.net-canvas-wrap {
+  position: relative;
+  background: #090c12;
+}
+
+.net-canvas {
+  width: 100%;
+  height: 540px;
+  background:
+    radial-gradient(circle at 50% 50%, rgba(14, 165, 233, 0.05), transparent 65%),
+    #090c12;
+}
+
+.net-offline-fallback {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 24px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text);
+  gap: 6px;
+}
+
+.net-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  padding: 7px 12px;
+  background: #0b1018;
+  border-top: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.net-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.net-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  display: inline-block;
+}
+
+.net-dot-root {
+  background: #f59e0b;
+  border: 1px solid #fde68a;
+}
+
+.net-dot-hop1 {
+  background: #0ea5e9;
+  border: 1px solid #7dd3fc;
+}
+
+.net-dot-hop2 {
+  background: #6366f1;
+  border: 1px solid #a5b4fc;
+}
+
+.net-line {
+  width: 18px;
+  height: 0;
+  display: inline-block;
+}
+
+.net-line-mutual {
+  border-top: 2.5px solid #10b981;
+}
+
+.net-line-oneway {
+  border-top: 2px solid #38bdf8;
+}
+
+.net-line-hop2 {
+  border-top: 2px dashed #64748b;
+}
+
+.net-side-col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.net-inspector-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px 10px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  margin-bottom: 10px;
+}
+
+.net-hop1-txt {
+  color: #38bdf8;
+  font-weight: 700;
+}
+
+.net-hop2-txt {
+  color: #a5b4fc;
+  font-weight: 700;
+}
+
+.net-connected-wrap {
+  margin-bottom: 10px;
+}
+
+.net-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  max-height: 96px;
+  overflow-y: auto;
+}
+
+.net-peer-chip {
+  background: #111827;
+  color: #cbd5e1;
+  border: 1px solid var(--border-strong);
+  border-radius: 2px;
+  padding: 2px 6px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.net-peer-chip.mutual {
+  border-color: rgba(16, 185, 129, 0.55);
+  color: #6ee7b7;
+}
+
+.net-peer-chip:hover {
+  border-color: var(--amber);
+  color: var(--amber);
+}
+
+.net-inspector-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.net-peer-scroll {
+  max-height: 290px;
+  overflow-y: auto;
+}
+
+.net-row-selected {
+  background: rgba(245, 158, 11, 0.14) !important;
+  outline: 1px solid rgba(245, 158, 11, 0.45);
+}
+
+.net-badge-root,
+.net-badge-hop1,
+.net-badge-hop2 {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 2px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 800;
+}
+
+.net-badge-root {
+  background: rgba(245, 158, 11, 0.2);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.5);
+}
+
+.net-badge-hop1 {
+  background: rgba(14, 165, 233, 0.18);
+  color: #38bdf8;
+  border: 1px solid rgba(14, 165, 233, 0.45);
+}
+
+.net-badge-hop2 {
+  background: rgba(99, 102, 241, 0.18);
+  color: #a5b4fc;
+  border: 1px solid rgba(99, 102, 241, 0.45);
 }

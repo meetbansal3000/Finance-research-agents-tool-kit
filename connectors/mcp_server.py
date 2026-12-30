@@ -79,6 +79,10 @@ READ_ONLY_MERIDIAN_TOOLS = (
     "kite_search_instruments",
     "kite_portfolio_snapshot",
     "kite_option_chain",
+    "nyse_imbalance_snapshot",
+    "nyse_imbalance_symbol",
+    "nyse_clearing_price_calc",
+    "related_companies_network",
 )
 
 
@@ -747,6 +751,159 @@ MCP_TOOLS = [
                 }
             },
             "required": ["exchange", "tradingsymbol", "transaction_type", "order_type", "quantity"]
+        }
+    },
+    {
+        "name": "nyse_imbalance_snapshot",
+        "description": "Strictly read-only NYSE opening/closing auction order imbalance snapshot with auction clock, market summary, sector breakdown, and per-symbol metrics. Zero-fabrication default (sim=False returns live/uploaded SQLite records only; pass sim=True for deterministic synthetic replay).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "auction_type": {
+                    "type": "string",
+                    "enum": ["OPEN", "CLOSE", "HALT", "IPO"],
+                    "description": "NYSE auction type (default: 'CLOSE')",
+                    "default": "CLOSE"
+                },
+                "symbols": {
+                    "anyOf": [
+                        {
+                            "type": "array",
+                            "items": {"type": "string"}
+                        },
+                        {
+                            "type": "string"
+                        }
+                    ],
+                    "description": "Optional list of ticker symbols or comma-separated string (e.g. ['JPM', 'WMT'] or 'JPM,WMT')"
+                },
+                "sim": {
+                    "type": "boolean",
+                    "description": "If true, return deterministic synthetic replay (SYNTHETIC_SIM); default false (zero-fabrication live/uploaded feed only)",
+                    "default": False
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of symbol snapshots to return (1-200, default: 25)",
+                    "default": 25
+                }
+            }
+        }
+    },
+    {
+        "name": "nyse_imbalance_symbol",
+        "description": "Strictly read-only intraday NYSE auction imbalance trajectory for a single symbol: latest snapshot, delta imbalance, paired liquidity growth %, side-flip detection, price drift bps, and ordered history points.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "symbol": {
+                    "type": "string",
+                    "description": "NYSE ticker symbol (e.g. 'JPM', 'BA', 'IBM')"
+                },
+                "auction_type": {
+                    "type": "string",
+                    "enum": ["OPEN", "CLOSE", "HALT", "IPO"],
+                    "description": "NYSE auction type (default: 'CLOSE')",
+                    "default": "CLOSE"
+                },
+                "sim": {
+                    "type": "boolean",
+                    "description": "If true, return deterministic synthetic trajectory (SYNTHETIC_SIM); default false (zero-fabrication live/uploaded feed only)",
+                    "default": False
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of history points to return (2-200, default: 40)",
+                    "default": 40
+                }
+            },
+            "required": ["symbol"]
+        }
+    },
+    {
+        "name": "nyse_clearing_price_calc",
+        "description": "Deterministic NYSE Rule 7.35P auction clearing-price calculator. Evaluates MOC/MOO/LOC/LOO/LIMIT/DQUOTE orders with optional lower/upper collars and returns exact clearing price, paired shares, residual imbalance, dislocation bps, collar clamping flag, and cumulative price ladder.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "reference_price": {
+                    "type": "number",
+                    "description": "Auction reference price (> 0)"
+                },
+                "orders": {
+                    "type": "array",
+                    "description": "Auction order book entries",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "side": {
+                                "type": "string",
+                                "enum": ["BUY", "SELL"],
+                                "description": "Order side"
+                            },
+                            "order_type": {
+                                "type": "string",
+                                "enum": ["MOC", "MOO", "LOC", "LOO", "LIMIT", "DQUOTE"],
+                                "description": "Auction order type",
+                                "default": "LOC"
+                            },
+                            "quantity": {
+                                "type": "integer",
+                                "description": "Share quantity (> 0)"
+                            },
+                            "limit_price": {
+                                "type": "number",
+                                "description": "Limit price (> 0; required for non-market orders LOC/LOO/LIMIT/DQUOTE)"
+                            }
+                        },
+                        "required": ["side", "order_type", "quantity"]
+                    }
+                },
+                "lower_collar": {
+                    "type": "number",
+                    "description": "Optional lower auction collar price (> 0)"
+                },
+                "upper_collar": {
+                    "type": "number",
+                    "description": "Optional upper auction collar price (> 0)"
+                }
+            },
+            "required": ["reference_price", "orders"]
+        }
+    },
+    {
+        "name": "related_companies_network",
+        "description": "Strictly read-only live related-companies peer network graph (1-hop or 2-hop) sourced from Massive /v1/related-companies with optional Finnhub fallback and zero fabrication. Returns vis.js-ready vis_nodes/vis_edges alongside structured nodes, edges, metrics, source, and warnings.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "symbol": {
+                    "type": "string",
+                    "description": "Root ticker symbol (e.g. 'NVDA', 'JPM', 'AAPL')"
+                },
+                "depth": {
+                    "type": "integer",
+                    "description": "Network expansion depth: 1 or 2 (default: 1)",
+                    "enum": [1, 2],
+                    "default": 1
+                },
+                "max_peers": {
+                    "type": "integer",
+                    "description": "Maximum direct peers to keep per expansion (1-25, default: 10)",
+                    "default": 10
+                },
+                "enrich": {
+                    "type": "boolean",
+                    "description": "Enrich nodes with Massive /v3/reference/tickers metadata (default: false)",
+                    "default": False
+                },
+                "check_mutual": {
+                    "type": "boolean",
+                    "description": "Check reciprocal peer links to flag mutual connections (default: true)",
+                    "default": True
+                }
+            },
+            "required": ["symbol"]
         }
     }
 ]
@@ -2211,6 +2368,128 @@ def handle_kite_order_dry_run(
         }
 
 
+def _normalize_symbol_list_arg(symbols: Any) -> Optional[List[str]]:
+    if symbols is None:
+        return None
+    if isinstance(symbols, str):
+        parsed = [part.strip().upper() for part in symbols.split(",") if part.strip()]
+        return parsed or None
+    if isinstance(symbols, (list, tuple, set)):
+        parsed = [str(part).strip().upper() for part in symbols if str(part).strip()]
+        return parsed or None
+    cleaned = str(symbols).strip().upper()
+    return [cleaned] if cleaned else None
+
+
+def handle_nyse_imbalance_snapshot(
+    auction_type: str = "CLOSE",
+    symbols: Any = None,
+    sim: bool = False,
+    limit: int = 25,
+    db_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Strictly read-only NYSE auction imbalance universe snapshot."""
+    from tools.nyse_imbalance import NYSEImbalanceService, NYSEImbalanceStore
+
+    safe_limit = max(1, min(int(limit), 200))
+    sym_list = _normalize_symbol_list_arg(symbols)
+    store = NYSEImbalanceStore(db_path=db_path) if db_path else None
+    svc = NYSEImbalanceService(store=store)
+    result = svc.get_snapshot(
+        auction_type=auction_type,
+        symbols=sym_list,
+        sim=bool(sim),
+        limit=safe_limit,
+    )
+    out = _to_jsonable(result)
+    out["read_only"] = True
+    return out
+
+
+def handle_nyse_imbalance_symbol(
+    symbol: str,
+    auction_type: str = "CLOSE",
+    sim: bool = False,
+    limit: int = 40,
+    db_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Strictly read-only NYSE auction imbalance trajectory for a single symbol."""
+    from tools.nyse_imbalance import NYSEImbalanceService, NYSEImbalanceStore
+
+    clean_sym = str(symbol or "").strip().upper()
+    if not clean_sym:
+        raise ValueError("symbol must be non-empty")
+    safe_limit = max(2, min(int(limit), 200))
+    store = NYSEImbalanceStore(db_path=db_path) if db_path else None
+    svc = NYSEImbalanceService(store=store)
+    result = svc.get_history(
+        symbol=clean_sym,
+        auction_type=auction_type,
+        sim=bool(sim),
+        limit=safe_limit,
+    )
+    analytics = result.get("analytics") or {}
+    out = _to_jsonable(result)
+    out["latest"] = _to_jsonable(analytics.get("latest"))
+    out["read_only"] = True
+    return out
+
+
+def handle_nyse_clearing_price_calc(
+    reference_price: float,
+    orders: List[Dict[str, Any]],
+    lower_collar: Optional[float] = None,
+    upper_collar: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Deterministic NYSE Rule 7.35P auction clearing-price calculation."""
+    from tools.nyse_imbalance import AuctionOrder, compute_auction_clearing_price
+
+    if not isinstance(orders, (list, tuple)):
+        raise ValueError("orders must be a list of order objects")
+    parsed_orders = [
+        o if isinstance(o, AuctionOrder) else AuctionOrder(**o)
+        for o in orders
+    ]
+    res = compute_auction_clearing_price(
+        orders=parsed_orders,
+        reference_price=float(reference_price),
+        lower_collar=float(lower_collar) if lower_collar is not None else None,
+        upper_collar=float(upper_collar) if upper_collar is not None else None,
+    )
+    out = _to_jsonable(res.model_dump())
+    out["read_only"] = True
+    return out
+
+
+def handle_related_companies_network(
+    symbol: str,
+    depth: int = 1,
+    max_peers: int = 10,
+    enrich: bool = False,
+    check_mutual: bool = True,
+) -> Dict[str, Any]:
+    """Strictly read-only live related companies peer network graph."""
+    from tools.related_companies import RelatedCompaniesService
+
+    clean_sym = str(symbol or "").strip().upper()
+    if not clean_sym:
+        raise ValueError("symbol must be non-empty")
+    safe_depth = max(1, min(int(depth), 2))
+    safe_max_peers = max(1, min(int(max_peers), 25))
+
+    svc = RelatedCompaniesService()
+    graph = svc.get_network_sync(
+        symbol=clean_sym,
+        depth=safe_depth,
+        max_peers=safe_max_peers,
+        enrich=bool(enrich),
+        check_mutual=bool(check_mutual),
+    )
+    out = _to_jsonable(graph.model_dump())
+    out["read_only"] = True
+    return out
+
+
 def dispatch_tool(
     tool_name: str,
     arguments: Dict[str, Any],
@@ -2389,6 +2668,37 @@ def dispatch_tool(
             variety=str(arguments.get("variety", "regular")),
             tag=arguments.get("tag"),
             confirm=bool(arguments.get("confirm", False)),
+        )
+    elif tool_name == "nyse_imbalance_snapshot":
+        return handle_nyse_imbalance_snapshot(
+            auction_type=str(arguments.get("auction_type", "CLOSE")),
+            symbols=arguments.get("symbols"),
+            sim=bool(arguments.get("sim", False)),
+            limit=int(arguments.get("limit", 25)),
+            db_path=arguments.get("db_path"),
+        )
+    elif tool_name == "nyse_imbalance_symbol":
+        return handle_nyse_imbalance_symbol(
+            symbol=str(arguments.get("symbol", "")),
+            auction_type=str(arguments.get("auction_type", "CLOSE")),
+            sim=bool(arguments.get("sim", False)),
+            limit=int(arguments.get("limit", 40)),
+            db_path=arguments.get("db_path"),
+        )
+    elif tool_name == "nyse_clearing_price_calc":
+        return handle_nyse_clearing_price_calc(
+            reference_price=float(arguments["reference_price"]),
+            orders=arguments["orders"],
+            lower_collar=float(arguments["lower_collar"]) if arguments.get("lower_collar") is not None else None,
+            upper_collar=float(arguments["upper_collar"]) if arguments.get("upper_collar") is not None else None,
+        )
+    elif tool_name == "related_companies_network":
+        return handle_related_companies_network(
+            symbol=str(arguments.get("symbol", "")),
+            depth=int(arguments.get("depth", 1)),
+            max_peers=int(arguments.get("max_peers", 10)),
+            enrich=bool(arguments.get("enrich", False)),
+            check_mutual=bool(arguments.get("check_mutual", True)),
         )
     else:
         raise ValueError(f"Unknown tool '{tool_name}'")

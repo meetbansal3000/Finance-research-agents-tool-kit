@@ -24,6 +24,8 @@
     "AI",
     "MACRO",
     "DESK",
+    "IMBAL",
+    "NET",
     "IN_DEPTH",
     "IN_CHAIN",
     "IN_WATCH",
@@ -32,7 +34,10 @@
   const VIEW_ALIASES = {
     CHART: "GP",
     PRICE: "GP",
-    GRAPH: "GP",
+    GRAPH: "NET",
+    NETWORK: "NET",
+    PEERS: "NET",
+    RELATED: "NET",
     TRADING: "GP",
     FIN: "FA",
     FUNDAMENTALS: "FA",
@@ -46,6 +51,11 @@
     YIELD: "MACRO",
     PORTFOLIO: "DESK",
     POSITIONS: "DESK",
+    IMBALANCE: "IMBAL",
+    NOI: "IMBAL",
+    AUCTION: "IMBAL",
+    MOC: "IMBAL",
+    MOO: "IMBAL",
     DEPTH: "IN_DEPTH",
     LADDER: "IN_DEPTH",
     QUOTE: "IN_DEPTH",
@@ -126,6 +136,20 @@
     paletteTimer: null,
     bars: [], // current chart OHLCVBar[]
     deskState: null,
+    imbalAuctionType: "CLOSE",
+    imbalSimOverride: null, // null -> follow global state.simMode; true/false -> panel-local override
+    imbalSelectedSymbol: null,
+    imbalSnapshot: null,
+    imbalHistory: null,
+    imbalClock: null,
+    netDepth: 1,
+    netMaxPeers: 10,
+    netLayout: "forceAtlas2Based",
+    netEnrich: false,
+    netPhysics: true,
+    netData: null,
+    netSelectedId: null,
+    netRequestSeq: 0,
     faStatementFilter: "all",
     faData: null,
     filingsFilter: "ALL",
@@ -202,6 +226,9 @@
   let sma50Series = null;
   let activePriceLines = [];
   let chartResizeObserver = null;
+  let visNetwork = null;
+  let visNodesDs = null;
+  let visEdgesDs = null;
 
   const $ = (id) => document.getElementById(id);
 
@@ -542,7 +569,7 @@
       kbdHint.innerHTML =
         region === "IN"
           ? "<kbd>1</kbd>-<kbd>5</kbd> Kite Workspaces"
-          : "<kbd>1</kbd>-<kbd>7</kbd> Panels";
+          : "<kbd>1</kbd>-<kbd>9</kbd> Panels";
     }
 
     if (changed && !opts.keepSymbol) {
@@ -589,6 +616,9 @@
 
     const symbolChanged = parsed.symbol && parsed.symbol !== state.activeSymbol;
     if (parsed.symbol && parsed.view !== "MACRO" && parsed.view !== "DESK") {
+      if (parsed.view === "IMBAL") {
+        state.imbalSelectedSymbol = parsed.symbol;
+      }
       state.activeSymbol = parsed.symbol;
       if (isIndiaSymbol(parsed.symbol)) {
         state.lastIndiaSymbol = parsed.symbol;
@@ -2651,6 +2681,19 @@
     if (gpBtn) {
       gpBtn.classList.toggle("active", state.simMode);
     }
+    syncImbalSimButton();
+  }
+
+  function isImbalSim() {
+    return state.imbalSimOverride !== null ? state.imbalSimOverride : state.simMode;
+  }
+
+  function syncImbalSimButton() {
+    const btn = $("imbal-sim-btn");
+    if (!btn) return;
+    const sim = isImbalSim();
+    btn.textContent = sim ? "SYNTHETIC SIM" : "LIVE / UPLOADED";
+    btn.classList.toggle("active", sim);
   }
 
   function syncTimeframeButtons() {
@@ -2661,14 +2704,459 @@
 
   async function toggleSimMode() {
     state.simMode = !state.simMode;
+    state.imbalSimOverride = null;
     syncSimButtons();
     setStatus(state.simMode ? "SIM MODE ENABLED — RECONNECTING WS..." : "SIM MODE DISABLED — RECONNECTING WS...");
     connectWebSocket();
     if (state.activeView === "GP") {
       await loadGP();
+    } else if (state.activeView === "IMBAL") {
+      await loadImbal();
     }
     seedWatchlistQuotes();
     refreshHealth();
+  }
+
+  // =========================================================================
+  // PANEL 8: IMBAL (NYSE ORDER IMBALANCE TRACKER)
+  // =========================================================================
+  function formatCountdown(secs) {
+    const total = Math.max(0, Math.round(Number(secs) || 0));
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m ${String(s).padStart(2, "0")}s`;
+    return `${String(m).padStart(2, "0")}m ${String(s).padStart(2, "0")}s`;
+  }
+
+  function renderImbalClock(clock) {
+    if (!clock) return;
+    state.imbalClock = clock;
+    const pill = $("nyse-clock-pill");
+    const txt = $("nyse-clock-text");
+    if (pill) {
+      pill.classList.toggle("frozen", Boolean(clock.moc_freeze_active));
+    }
+    if (txt) {
+      const liveMkt =
+        clock.live_massive_status && clock.live_massive_status.nyse_exchange
+          ? ` · MSV:${String(clock.live_massive_status.nyse_exchange).toUpperCase()}`
+          : "";
+      const freezeTag = clock.moc_freeze_active ? " · MOC FROZEN" : "";
+      txt.textContent = `${clock.phase || "--"} · ${clock.active_auction_type || "CLOSE"} T-${formatCountdown(
+        clock.seconds_to_next_auction
+      )}${freezeTag}${liveMkt}`;
+    }
+  }
+
+  function updateImbalSourceBanner(isSynthetic, dataSource, count) {
+    const banner = $("nyse-source-banner");
+    if (!banner) return;
+    if (isSynthetic) {
+      banner.className = "imbal-banner-sim";
+      banner.textContent = `SYNTHETIC SIM ACTIVE (${dataSource || "synthetic_sim"}) — Simulated NYSE auction imbalance data for exploration/testing only. Do NOT treat as live market flow.`;
+    } else if (count > 0) {
+      banner.className = "imbal-banner-live";
+      banner.textContent = `LIVE / INGESTED (${dataSource || "user_upload"}) — Showing ${count} verified NYSE auction imbalance snapshot(s). Zero fabrication enforced.`;
+    } else {
+      banner.className = "imbal-banner-live";
+      banner.textContent =
+        "LIVE / INGESTED (EMPTY) — Zero-fabrication mode active. Ingest a NYSE Pillar / NOI CSV via POST /api/nyse/imbalance/ingest or toggle SYNTHETIC SIM for exploration.";
+    }
+  }
+
+  function renderPressureBarHtml(buyPct, sellPct) {
+    const b = Math.max(0, Math.min(100, Number(buyPct ?? 50)));
+    const s = Math.max(0, Math.min(100, Number(sellPct ?? 100 - b)));
+    return `
+      <div class="imbal-pressure-bar" title="Buy ${b.toFixed(1)}% / Sell ${s.toFixed(1)}%">
+        <div class="imbal-pressure-buy" style="width:${b.toFixed(1)}%"></div>
+        <div class="imbal-pressure-sell" style="width:${s.toFixed(1)}%"></div>
+      </div>
+    `;
+  }
+
+  function prefillImbalSimFromSnap(snap) {
+    if (!snap) return;
+    const refEl = $("imbal-sim-ref");
+    const lowEl = $("imbal-sim-low");
+    const highEl = $("imbal-sim-high");
+    const baseSideEl = $("imbal-sim-base-side");
+    const baseQtyEl = $("imbal-sim-base-qty");
+    const dqSideEl = $("imbal-sim-dq-side");
+    const dqLimitEl = $("imbal-sim-dq-limit");
+
+    if (refEl && snap.reference_price) refEl.value = Number(snap.reference_price).toFixed(2);
+    if (lowEl) lowEl.value = snap.lower_collar ? Number(snap.lower_collar).toFixed(2) : "";
+    if (highEl) highEl.value = snap.upper_collar ? Number(snap.upper_collar).toFixed(2) : "";
+    const side = snap.imbalance_side === "SELL" ? "SELL" : "BUY";
+    if (baseSideEl) baseSideEl.value = side;
+    if (baseQtyEl && Number(snap.total_imbalance_shares) > 0) {
+      baseQtyEl.value = String(Math.round(Number(snap.total_imbalance_shares)));
+    }
+    if (dqSideEl) dqSideEl.value = side === "BUY" ? "SELL" : "BUY";
+    if (dqLimitEl && snap.indicative_match_price) {
+      dqLimitEl.value = Number(snap.indicative_match_price).toFixed(2);
+    }
+  }
+
+  function renderImbalDashboard(payload) {
+    const kpiStrip = $("imbal-kpi-strip");
+    const lbBody = $("imbal-leaderboard-body");
+    const countBadge = $("imbal-count-badge");
+    const snaps = Array.isArray(payload.snapshots) ? payload.snapshots : [];
+    const summary = payload.summary || {};
+
+    if (payload.clock) renderImbalClock(payload.clock);
+    updateImbalSourceBanner(Boolean(payload.is_synthetic), payload.data_source, snaps.length);
+    showWarnings("imbal-warnings", payload.warnings || []);
+
+    if (countBadge) countBadge.textContent = `${snaps.length} SYMBOL${snaps.length === 1 ? "" : "S"}`;
+
+    const netNotional = Number(summary.net_imbalance_notional || 0);
+    const netCls = netNotional > 0 ? "pos" : netNotional < 0 ? "neg" : "muted";
+    const buyPct = Number(summary.buy_pressure_pct ?? 50);
+    const sellPct = Number(summary.sell_pressure_pct ?? 50);
+    const avgDisloc = Number(summary.avg_dislocation_bps || 0);
+    const dislocCls = avgDisloc > 0 ? "pos" : avgDisloc < 0 ? "neg" : "muted";
+    const collarRisk = Number(summary.collar_risk_count || 0);
+
+    if (kpiStrip) {
+      kpiStrip.innerHTML = `
+        <div class="kpi-card">
+          <div class="kpi-label">NET MARKET IMBALANCE ($)</div>
+          <div class="kpi-value ${netCls}">${formatSignedMoney(netNotional)}</div>
+          <div class="kpi-sub">BUY: ${Number(summary.buy_count || 0)} · SELL: ${Number(summary.sell_count || 0)} · BAL: ${Number(summary.balanced_count || 0)}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">TOTAL PAIRED NOTIONAL ($)</div>
+          <div class="kpi-value amber">${formatMoney(summary.total_paired_notional || 0)}</div>
+          <div class="kpi-sub">GROSS IMB: ${formatMoney(summary.gross_imbalance_notional || 0)}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">BUY VS. SELL PRESSURE</div>
+          <div class="kpi-value" style="font-size:14px;display:flex;justify-content:space-between;margin-bottom:4px">
+            <span class="pos">${buyPct.toFixed(1)}%</span>
+            <span class="neg">${sellPct.toFixed(1)}%</span>
+          </div>
+          ${renderPressureBarHtml(buyPct, sellPct)}
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">AVG CLEARING DISLOCATION</div>
+          <div class="kpi-value ${dislocCls}">${avgDisloc > 0 ? "+" : ""}${avgDisloc.toFixed(1)} bps</div>
+          <div class="kpi-sub">${escapeHtml(payload.auction_type || state.imbalAuctionType)} AUCTION</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">COLLAR BREACH RISK</div>
+          <div class="kpi-value ${collarRisk > 0 ? "neg" : "pos"}">${collarRisk}</div>
+          <div class="kpi-sub">&ge; 85% collar utilization</div>
+        </div>
+      `;
+    }
+
+    if (!lbBody) return;
+    if (!snaps.length) {
+      lbBody.innerHTML = `
+        <div class="placeholder-box" style="margin:12px">
+          No live NYSE imbalance snapshots available for <strong>${escapeHtml(payload.auction_type || state.imbalAuctionType)}</strong>.<br />
+          <span class="muted">Ingest a real NYSE Pillar / NOI feed via <code>POST /api/nyse/imbalance/ingest</code> or click <strong>LIVE / UPLOADED</strong> to toggle opt-in <strong>SYNTHETIC SIM</strong>.</span>
+        </div>
+      `;
+      const detailSym = $("imbal-detail-sym");
+      const detailBody = $("imbal-detail-body");
+      if (detailSym) detailSym.textContent = "--";
+      if (detailBody) {
+        detailBody.innerHTML = `<div class="placeholder-box">No snapshot loaded to inspect.</div>`;
+      }
+      return;
+    }
+
+    const rowsHtml = snaps
+      .map((s) => {
+        const side = String(s.imbalance_side || "BALANCED").toUpperCase();
+        const sideCls = side === "BUY" ? "imbal-buy" : side === "SELL" ? "imbal-sell" : "imbal-balanced";
+        const disloc = Number(s.clearing_dislocation_bps || 0);
+        const dislocRowCls = disloc > 0 ? "pos" : disloc < 0 ? "neg" : "muted";
+        const selectedCls = s.symbol === state.imbalSelectedSymbol ? "imbal-row-selected" : "";
+        const riskMark = s.collar_breach_risk ? ' <span class="neg" title="Collar breach risk">&bull;</span>' : "";
+        return `
+          <tr class="clickable-row ${selectedCls}" data-imbal-sym="${escapeHtml(s.symbol)}" title="Inspect ${escapeHtml(s.symbol)} auction history">
+            <td class="amber"><strong>${escapeHtml(s.symbol)}</strong>${riskMark}</td>
+            <td class="${sideCls}">${escapeHtml(side)}</td>
+            <td class="num ${sideCls}">${formatVolume(s.signed_imbalance_shares ?? s.total_imbalance_shares)}</td>
+            <td class="num ${sideCls}">${formatSignedMoney(s.imbalance_notional || 0)}</td>
+            <td class="num">${formatVolume(s.paired_shares)}</td>
+            <td class="num">${formatPrice(s.reference_price, s.symbol)}</td>
+            <td class="num">${formatPrice(s.indicative_match_price, s.symbol)}</td>
+            <td class="num ${dislocRowCls}">${disloc > 0 ? "+" : ""}${disloc.toFixed(1)}</td>
+            <td>${renderPressureBarHtml(s.buy_pressure_pct, s.sell_pressure_pct)}</td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    lbBody.innerHTML = `
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>SYMBOL</th>
+            <th>SIDE</th>
+            <th class="num">IMB SHS</th>
+            <th class="num">IMB $</th>
+            <th class="num">PAIRED SHS</th>
+            <th class="num">REF PX</th>
+            <th class="num">CLEAR PX</th>
+            <th class="num">DISLOC BPS</th>
+            <th>BUY / SELL</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+    `;
+
+    lbBody.querySelectorAll("[data-imbal-sym]").forEach((row) => {
+      row.addEventListener("click", async () => {
+        const sym = row.getAttribute("data-imbal-sym");
+        if (!sym) return;
+        state.imbalSelectedSymbol = sym;
+        lbBody.querySelectorAll("[data-imbal-sym]").forEach((r) => {
+          r.classList.toggle("imbal-row-selected", r.getAttribute("data-imbal-sym") === sym);
+        });
+        const pickedSnap = snaps.find((item) => item.symbol === sym);
+        if (pickedSnap) prefillImbalSimFromSnap(pickedSnap);
+        await loadImbalHistory(sym, pickedSnap || null);
+      });
+    });
+  }
+
+  function renderImbalDetail(symbol, snap, historyPayload) {
+    const symEl = $("imbal-detail-sym");
+    const body = $("imbal-detail-body");
+    if (symEl) symEl.textContent = symbol || "--";
+    if (!body) return;
+
+    const history = (historyPayload && Array.isArray(historyPayload.history)) ? historyPayload.history : [];
+    const analytics = (historyPayload && historyPayload.analytics) || {};
+    const activeSnap = snap || analytics.latest || (history.length ? history[history.length - 1] : null);
+
+    if (!activeSnap && !history.length) {
+      body.innerHTML = `<div class="placeholder-box">No detail or history available for ${escapeHtml(symbol || "--")}.</div>`;
+      return;
+    }
+
+    const s = activeSnap || {};
+    const side = String(s.imbalance_side || "BALANCED").toUpperCase();
+    const sideCls = side === "BUY" ? "imbal-buy" : side === "SELL" ? "imbal-sell" : "imbal-balanced";
+    const util = s.collar_utilization_pct;
+    const utilText = util !== null && util !== undefined ? `${Number(util).toFixed(1)}%` : "N/A";
+    const utilCls = s.collar_breach_risk ? "neg" : "amber";
+    const flipTag = analytics.side_flipped
+      ? `<span class="imbal-flip-tag">FLIPPED (${Number(analytics.flip_count || 1)}x)</span>`
+      : `<span class="muted">NO FLIP</span>`;
+
+    const summaryHtml = `
+      <div class="imbal-mini-grid">
+        <div><span class="muted">SIDE:</span> <span class="${sideCls}">${escapeHtml(side)}</span></div>
+        <div><span class="muted">FREEZE:</span> <span class="${s.freeze_status === "FROZEN" ? "neg" : "pos"}">${escapeHtml(s.freeze_status || "OPEN")}</span></div>
+        <div><span class="muted">PAIRED SHS:</span> <span>${formatVolume(s.paired_shares)}</span></div>
+        <div><span class="muted">IMB SHS:</span> <span class="${sideCls}">${formatVolume(s.total_imbalance_shares)}</span></div>
+        <div><span class="muted">MKT IMB SHS:</span> <span>${formatVolume(s.market_imbalance_shares)}</span></div>
+        <div><span class="muted">IMB RATIO:</span> <span>${Number(s.imbalance_ratio_pct || 0).toFixed(1)}%</span></div>
+        <div><span class="muted">REF PRICE:</span> <span>${formatPrice(s.reference_price, symbol)}</span></div>
+        <div><span class="muted">CLEARING PX:</span> <span class="amber">${formatPrice(s.indicative_match_price, symbol)}</span></div>
+        <div><span class="muted">LOWER COLLAR:</span> <span>${s.lower_collar ? formatPrice(s.lower_collar, symbol) : "--"}</span></div>
+        <div><span class="muted">UPPER COLLAR:</span> <span>${s.upper_collar ? formatPrice(s.upper_collar, symbol) : "--"}</span></div>
+        <div><span class="muted">COLLAR UTIL:</span> <span class="${utilCls}">${escapeHtml(utilText)}</span></div>
+        <div><span class="muted">SIDE FLIPS:</span> ${flipTag}</div>
+      </div>
+      ${renderPressureBarHtml(s.buy_pressure_pct, s.sell_pressure_pct)}
+    `;
+
+    let prevSigned = null;
+    let prevSide = null;
+    const timelineRows = history
+      .slice()
+      .map((pt) => {
+        const curSigned = Number(pt.signed_imbalance_shares || 0);
+        const delta = prevSigned === null ? null : curSigned - prevSigned;
+        const ptSide = String(pt.imbalance_side || "BALANCED").toUpperCase();
+        const isFlip = prevSide !== null && ptSide !== "BALANCED" && ptSide !== prevSide;
+        if (ptSide === "BUY" || ptSide === "SELL") prevSide = ptSide;
+        prevSigned = curSigned;
+
+        const sideClass = ptSide === "BUY" ? "imbal-buy" : ptSide === "SELL" ? "imbal-sell" : "imbal-balanced";
+        const deltaCls = delta === null ? "muted" : delta > 0 ? "pos" : delta < 0 ? "neg" : "muted";
+        const tsShort = pt.timestamp_et ? String(pt.timestamp_et).slice(11, 19) : String(pt.timestamp_utc || "").slice(11, 19);
+        return `
+          <tr>
+            <td>${escapeHtml(tsShort || "--")}</td>
+            <td class="${sideClass}">${escapeHtml(ptSide)}${isFlip ? ' <span class="imbal-flip-tag">FLIP</span>' : ""}</td>
+            <td class="num ${sideClass}">${formatVolume(curSigned)}</td>
+            <td class="num ${deltaCls}">${delta === null ? "--" : `${delta > 0 ? "+" : ""}${formatVolume(delta)}`}</td>
+            <td class="num">${formatVolume(pt.paired_shares)}</td>
+            <td class="num">${formatPrice(pt.indicative_match_price, symbol)}</td>
+          </tr>
+        `;
+      })
+      .reverse()
+      .slice(0, 14)
+      .join("");
+
+    const timelineHtml = history.length
+      ? `
+        <div class="table-wrap" style="margin-top:10px;max-height:240px;overflow-y:auto">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>ET TIME</th>
+                <th>SIDE</th>
+                <th class="num">IMB SHS</th>
+                <th class="num">DELTA</th>
+                <th class="num">PAIRED</th>
+                <th class="num">CLEAR PX</th>
+              </tr>
+            </thead>
+            <tbody>${timelineRows}</tbody>
+          </table>
+        </div>
+      `
+      : `<div class="muted mono" style="margin-top:10px">No intraday history ticks stored for ${escapeHtml(symbol)}.</div>`;
+
+    body.innerHTML = summaryHtml + timelineHtml;
+  }
+
+  async function loadImbalHistory(symbol, snap = null) {
+    if (!symbol) return;
+    const body = $("imbal-detail-body");
+    const symEl = $("imbal-detail-sym");
+    if (symEl) symEl.textContent = symbol;
+    if (body) body.innerHTML = `<div class="placeholder-box">Loading intraday timeline for ${escapeHtml(symbol)}...</div>`;
+    try {
+      const simFlag = isImbalSim() ? "true" : "false";
+      const data = await apiGet(
+        `/api/nyse/imbalance/history/${encodeURIComponent(symbol)}?auction_type=${encodeURIComponent(
+          state.imbalAuctionType
+        )}&sim=${simFlag}&limit=60`
+      );
+      state.imbalHistory = data;
+      renderImbalDetail(symbol, snap, data);
+    } catch (err) {
+      if (body) body.innerHTML = `<div class="placeholder-box">Failed to load history: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  async function loadImbalClock() {
+    try {
+      const clk = await apiGet("/api/nyse/imbalance/clock");
+      renderImbalClock(clk);
+    } catch (_err) {
+      // Keep previous clock display on transient error
+    }
+  }
+
+  async function loadImbal() {
+    syncImbalSimButton();
+    const sel = $("imbal-auction-select");
+    if (sel) sel.value = state.imbalAuctionType;
+
+    const simFlag = isImbalSim() ? "true" : "false";
+    setStatus(`LOADING NYSE IMBAL (${state.imbalAuctionType}${isImbalSim() ? " / SIM" : ""})...`);
+    try {
+      const [clockRes, snapRes] = await Promise.allSettled([
+        apiGet("/api/nyse/imbalance/clock"),
+        apiGet(
+          `/api/nyse/imbalance/snapshot?auction_type=${encodeURIComponent(
+            state.imbalAuctionType
+          )}&sim=${simFlag}&limit=50`
+        ),
+      ]);
+
+      if (clockRes.status === "fulfilled") {
+        renderImbalClock(clockRes.value);
+      }
+
+      if (snapRes.status === "rejected") {
+        showWarnings("imbal-warnings", [`Failed to load imbalance snapshot: ${snapRes.reason.message}`]);
+        setStatus("ERR: NYSE IMBAL");
+        return;
+      }
+
+      const payload = snapRes.value;
+      state.imbalSnapshot = payload;
+      const snaps = Array.isArray(payload.snapshots) ? payload.snapshots : [];
+
+      if (snaps.length) {
+        const hasSelected = state.imbalSelectedSymbol && snaps.some((s) => s.symbol === state.imbalSelectedSymbol);
+        if (!hasSelected) {
+          state.imbalSelectedSymbol = snaps[0].symbol;
+        }
+      } else {
+        state.imbalSelectedSymbol = null;
+      }
+
+      renderImbalDashboard(payload);
+
+      if (state.imbalSelectedSymbol) {
+        const activeSnap = snaps.find((s) => s.symbol === state.imbalSelectedSymbol) || null;
+        if (activeSnap) prefillImbalSimFromSnap(activeSnap);
+        await loadImbalHistory(state.imbalSelectedSymbol, activeSnap);
+      }
+      setStatus(`NYSE IMBAL LOADED (${snaps.length} SYMS)`);
+    } catch (err) {
+      showWarnings("imbal-warnings", [`Error loading NYSE imbalance panel: ${err.message}`]);
+      setStatus("ERR: NYSE IMBAL");
+    }
+  }
+
+  async function submitImbalClearingSim(e) {
+    if (e) e.preventDefault();
+    const resEl = $("imbal-sim-result");
+    const refPx = Number(($("imbal-sim-ref") && $("imbal-sim-ref").value) || 0);
+    const lowRaw = $("imbal-sim-low") ? $("imbal-sim-low").value.trim() : "";
+    const highRaw = $("imbal-sim-high") ? $("imbal-sim-high").value.trim() : "";
+    const baseSide = ($("imbal-sim-base-side") && $("imbal-sim-base-side").value) || "BUY";
+    const baseQty = Math.round(Number(($("imbal-sim-base-qty") && $("imbal-sim-base-qty").value) || 0));
+    const dqSide = ($("imbal-sim-dq-side") && $("imbal-sim-dq-side").value) || "SELL";
+    const dqQty = Math.round(Number(($("imbal-sim-dq-qty") && $("imbal-sim-dq-qty").value) || 0));
+    const dqLimit = Number(($("imbal-sim-dq-limit") && $("imbal-sim-dq-limit").value) || 0);
+
+    if (resEl) resEl.textContent = "Computing Rule 7.35P clearing price...";
+
+    const payload = {
+      reference_price: refPx,
+      lower_collar: lowRaw ? Number(lowRaw) : null,
+      upper_collar: highRaw ? Number(highRaw) : null,
+      orders: [
+        { side: baseSide, order_type: "MOC", quantity: baseQty },
+        { side: dqSide, order_type: "DQUOTE", quantity: dqQty, limit_price: dqLimit },
+      ],
+    };
+
+    try {
+      const data = await apiPost("/api/nyse/imbalance/simulate-clearing", payload);
+      const sideCls = data.imbalance_side === "BUY" ? "imbal-buy" : data.imbalance_side === "SELL" ? "imbal-sell" : "imbal-balanced";
+      const disloc = Number(data.dislocation_bps || 0);
+      const dislocCls = disloc > 0 ? "pos" : disloc < 0 ? "neg" : "muted";
+      const clampBadge = data.collar_clamped
+        ? `<span class="imbal-flip-tag">COLLAR CLAMPED</span>`
+        : `<span class="pos">WITHIN COLLARS</span>`;
+      if (resEl) {
+        resEl.innerHTML = `
+          <div class="imbal-mini-grid" style="margin-bottom:0">
+            <div><span class="muted">CLEAR PX:</span> <strong class="amber">${formatPrice(data.clearing_price)}</strong></div>
+            <div><span class="muted">DISLOC:</span> <span class="${dislocCls}">${disloc > 0 ? "+" : ""}${disloc.toFixed(1)} bps</span></div>
+            <div><span class="muted">PAIRED:</span> <span>${formatVolume(data.paired_shares)}</span></div>
+            <div><span class="muted">RESIDUAL:</span> <span class="${sideCls}">${escapeHtml(data.imbalance_side)} ${formatVolume(data.imbalance_shares)}</span></div>
+            <div style="grid-column:1 / -1"><span class="muted">COLLAR STATUS:</span> ${clampBadge}</div>
+          </div>
+        `;
+      }
+      setStatus(`CLEARING SIM: ${formatPrice(data.clearing_price)} (${disloc.toFixed(1)} bps)`);
+    } catch (err) {
+      if (resEl) {
+        resEl.innerHTML = `<span class="neg">Simulation error: ${escapeHtml(err.message)}</span>`;
+      }
+    }
   }
 
   // =========================================================================
@@ -3267,6 +3755,515 @@
   }
 
   // =========================================================================
+  // VIEW 9: RELATED COMPANIES NETWORK (VIS.JS)
+  // =========================================================================
+  function syncNetControls() {
+    const depthSel = $("net-depth-select");
+    if (depthSel) depthSel.value = String(state.netDepth);
+    const maxSel = $("net-max-peers-select");
+    if (maxSel) maxSel.value = String(state.netMaxPeers);
+    const layoutSel = $("net-layout-select");
+    if (layoutSel) layoutSel.value = state.netLayout;
+    const enrichBtn = $("net-enrich-btn");
+    if (enrichBtn) {
+      enrichBtn.classList.toggle("active", state.netEnrich);
+      enrichBtn.textContent = state.netEnrich ? "ENRICH: ON" : "ENRICH: OFF";
+    }
+    const physBtn = $("net-physics-btn");
+    if (physBtn) {
+      physBtn.classList.toggle("active", state.netPhysics);
+      physBtn.textContent = state.netPhysics ? "PHYSICS: ON" : "PHYSICS: OFF";
+    }
+  }
+
+  function buildVisOptions(layoutMode, physicsEnabled) {
+    const base = {
+      autoResize: true,
+      interaction: {
+        hover: true,
+        tooltipDelay: 120,
+        navigationButtons: false,
+        keyboard: false,
+        zoomView: true,
+        dragView: true,
+      },
+      nodes: {
+        shape: "dot",
+        borderWidth: 2,
+        borderWidthSelected: 3,
+        scaling: {
+          min: 14,
+          max: 42,
+          label: { enabled: true, min: 11, max: 18 },
+        },
+        font: {
+          color: "#e2e8f0",
+          face: "Inter, system-ui, sans-serif",
+        },
+      },
+      edges: {
+        smooth: {
+          enabled: true,
+          type: layoutMode === "hierarchical" ? "cubicBezier" : "dynamic",
+          roundness: 0.25,
+        },
+        arrows: {
+          to: { enabled: true, scaleFactor: 0.65 },
+        },
+      },
+    };
+
+    if (layoutMode === "hierarchical") {
+      return {
+        ...base,
+        layout: {
+          hierarchical: {
+            enabled: true,
+            direction: "UD",
+            sortMethod: "directed",
+            levelSeparation: 115,
+            nodeSpacing: 130,
+            treeSpacing: 170,
+          },
+        },
+        physics: {
+          enabled: Boolean(physicsEnabled),
+          hierarchicalRepulsion: {
+            nodeDistance: 135,
+            springLength: 110,
+            damping: 0.2,
+          },
+        },
+      };
+    }
+
+    if (layoutMode === "barnesHut") {
+      return {
+        ...base,
+        layout: { hierarchical: { enabled: false } },
+        physics: {
+          enabled: Boolean(physicsEnabled),
+          solver: "barnesHut",
+          barnesHut: {
+            gravitationalConstant: -4200,
+            centralGravity: 0.25,
+            springLength: 140,
+            springConstant: 0.04,
+            damping: 0.12,
+            avoidOverlap: 0.35,
+          },
+          stabilization: { iterations: 150, fit: true },
+        },
+      };
+    }
+
+    return {
+      ...base,
+      layout: { hierarchical: { enabled: false } },
+      physics: {
+        enabled: Boolean(physicsEnabled),
+        solver: "forceAtlas2Based",
+        forceAtlas2Based: {
+          gravitationalConstant: -65,
+          centralGravity: 0.012,
+          springLength: 135,
+          springConstant: 0.06,
+          damping: 0.4,
+          avoidOverlap: 0.55,
+        },
+        stabilization: { iterations: 150, fit: true },
+      },
+    };
+  }
+
+  function renderNetBanner(data) {
+    const banner = $("net-status-banner");
+    if (!banner) return;
+    const src = String((data && data.source) || "none").toUpperCase();
+    const warnings = (data && Array.isArray(data.warnings)) ? data.warnings.filter(Boolean) : [];
+    banner.className = "net-status-banner";
+    if (src === "MASSIVE") banner.classList.add("net-source-massive");
+    else if (src === "FINNHUB") banner.classList.add("net-source-finnhub");
+    else banner.classList.add("net-source-none");
+
+    const warnHtml = warnings.length
+      ? ` &middot; <span class="net-banner-warn">${warnings.map((w) => escapeHtml(w)).join(" | ")}</span>`
+      : "";
+    const tsShort = data && data.timestamp_utc ? String(data.timestamp_utc).slice(11, 19) + " UTC" : "--";
+    banner.innerHTML = `<strong>SOURCE: ${escapeHtml(src)}</strong> &middot; ROOT: <strong>${escapeHtml((data && data.root_ticker) || "--")}</strong> &middot; DEPTH: ${escapeHtml(String((data && data.depth) || state.netDepth))} &middot; UPDATED: ${escapeHtml(tsShort)}${warnHtml}`;
+  }
+
+  function renderNetKpis(data) {
+    const strip = $("net-kpi-strip");
+    if (!strip) return;
+    const m = (data && data.metrics) || {};
+    const hubs = Array.isArray(m.top_hubs) ? m.top_hubs : [];
+    const topHub = hubs.length ? hubs[0] : null;
+    const densityPct = m.density !== undefined && m.density !== null ? Number(m.density).toFixed(3) : "0.000";
+
+    strip.innerHTML = `
+      <div class="kpi-card">
+        <div class="kpi-label">NODES</div>
+        <div class="kpi-value amber tabular-nums">${escapeHtml(String(m.node_count ?? 0))}</div>
+        <div class="kpi-sub">${escapeHtml(String(m.direct_peer_count ?? 0))} 1-Hop &middot; ${escapeHtml(String(m.second_hop_count ?? 0))} 2-Hop</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">EDGES</div>
+        <div class="kpi-value tabular-nums">${escapeHtml(String(m.edge_count ?? 0))}</div>
+        <div class="kpi-sub">Deduplicated relationships</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">MUTUAL LINKS</div>
+        <div class="kpi-value pos tabular-nums">${escapeHtml(String(m.mutual_edge_count ?? 0))}</div>
+        <div class="kpi-sub">Reciprocal peer pairs</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">GRAPH DENSITY</div>
+        <div class="kpi-value tabular-nums">${escapeHtml(densityPct)}</div>
+        <div class="kpi-sub">2E / N(N-1)</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">TOP HUB</div>
+        <div class="kpi-value" style="color:#38bdf8">${topHub ? escapeHtml(topHub.ticker) : "--"}</div>
+        <div class="kpi-sub">${topHub ? `${escapeHtml(String(topHub.degree))} links` : "No peer hubs yet"}</div>
+      </div>
+    `;
+  }
+
+  function getConnectedPeerSummary(nodeId, edges) {
+    const connected = [];
+    for (const e of edges || []) {
+      if (e.source === nodeId) {
+        connected.push({ ticker: e.target, mutual: Boolean(e.mutual) });
+      } else if (e.target === nodeId) {
+        connected.push({ ticker: e.source, mutual: Boolean(e.mutual) });
+      }
+    }
+    connected.sort((a, b) => (a.mutual === b.mutual ? a.ticker.localeCompare(b.ticker) : a.mutual ? -1 : 1));
+    return connected;
+  }
+
+  function renderNetInspector(nodeId) {
+    const symEl = $("net-inspector-sym");
+    const body = $("net-inspector-body");
+    if (!body) return;
+
+    const data = state.netData;
+    const nodes = (data && Array.isArray(data.nodes)) ? data.nodes : [];
+    const edges = (data && Array.isArray(data.edges)) ? data.edges : [];
+    const node = nodes.find((n) => n.id === nodeId || n.ticker === nodeId) || null;
+
+    if (!node) {
+      if (symEl) symEl.textContent = "--";
+      body.innerHTML = `<div class="placeholder-box">Select a node in the graph or peer list to inspect details.</div>`;
+      return;
+    }
+
+    if (symEl) symEl.textContent = node.ticker;
+    const connected = getConnectedPeerSummary(node.ticker, edges);
+    const mcapStr = node.market_cap ? formatMoney(node.market_cap, "$") : "N/A (Enable ENRICH)";
+    const sicStr = node.sic_description
+      ? `${node.sic_code ? `${node.sic_code} — ` : ""}${node.sic_description}`
+      : "N/A";
+    const roleLabel = node.is_root ? "ROOT" : `${node.hop}-HOP PEER`;
+    const roleCls = node.is_root ? "amber" : node.hop === 1 ? "net-hop1-txt" : "net-hop2-txt";
+
+    const peerChips = connected.length
+      ? connected
+          .map(
+            (p) =>
+              `<button type="button" class="net-peer-chip${p.mutual ? " mutual" : ""}" data-net-chip="${escapeHtml(p.ticker)}" title="${p.mutual ? "Mutual peer" : "Direct/cross link"}">${escapeHtml(p.ticker)}${p.mutual ? " &harr;" : ""}</button>`
+          )
+          .join("")
+      : `<span class="muted">None</span>`;
+
+    body.innerHTML = `
+      <div class="net-inspector-grid">
+        <div><span class="muted">TICKER:</span> <strong class="amber">${escapeHtml(node.ticker)}</strong></div>
+        <div><span class="muted">ROLE:</span> <span class="${roleCls}">${escapeHtml(roleLabel)}</span></div>
+        <div style="grid-column:1 / -1"><span class="muted">NAME:</span> <span>${escapeHtml(node.name || "N/A")}</span></div>
+        <div><span class="muted">EXCHANGE:</span> <span>${escapeHtml(node.primary_exchange || "N/A")}</span></div>
+        <div><span class="muted">MARKET CAP:</span> <span class="tabular-nums">${escapeHtml(mcapStr)}</span></div>
+        <div style="grid-column:1 / -1"><span class="muted">SIC INDUSTRY:</span> <span>${escapeHtml(sicStr)}</span></div>
+        <div><span class="muted">DEGREE:</span> <span class="tabular-nums">${escapeHtml(String(node.degree ?? connected.length))}</span></div>
+        <div><span class="muted">SOURCE:</span> <span>${escapeHtml(String(node.data_source || "none").toUpperCase())}</span></div>
+      </div>
+      <div class="net-connected-wrap">
+        <div class="muted" style="font-size:10px;margin-bottom:4px;font-family:var(--font-mono)">CONNECTED PEERS (${connected.length})</div>
+        <div class="net-chip-list">${peerChips}</div>
+      </div>
+      <div class="net-inspector-actions">
+        <button id="net-recenter-btn" class="primary-amber-btn" type="button">Re-Center Graph on Ticker</button>
+        <button id="net-open-gp-btn" class="action-btn-sm" type="button">Open GP Chart</button>
+      </div>
+    `;
+
+    body.querySelectorAll("[data-net-chip]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const sym = btn.getAttribute("data-net-chip");
+        if (sym) selectNetNode(sym, true);
+      });
+    });
+
+    const recenterBtn = $("net-recenter-btn");
+    if (recenterBtn) {
+      recenterBtn.addEventListener("click", () => recenterNetGraph(node.ticker));
+    }
+
+    const gpBtn = $("net-open-gp-btn");
+    if (gpBtn) {
+      gpBtn.addEventListener("click", () => {
+        state.activeSymbol = node.ticker;
+        ensureSymbolInWatchlist(node.ticker);
+        navigateTo("GP");
+      });
+    }
+  }
+
+  function renderNetPeerList(data) {
+    const body = $("net-peer-table-body");
+    const countEl = $("net-peer-count");
+    if (!body) return;
+
+    const nodes = (data && Array.isArray(data.nodes)) ? data.nodes : [];
+    const ranked = nodes
+      .slice()
+      .sort((a, b) => {
+        if (a.is_root !== b.is_root) return a.is_root ? -1 : 1;
+        if ((b.degree || 0) !== (a.degree || 0)) return (b.degree || 0) - (a.degree || 0);
+        if ((b.market_cap || 0) !== (a.market_cap || 0)) return (b.market_cap || 0) - (a.market_cap || 0);
+        return String(a.ticker).localeCompare(String(b.ticker));
+      });
+
+    if (countEl) countEl.textContent = `${ranked.filter((n) => !n.is_root).length} PEERS`;
+
+    if (!ranked.length) {
+      body.innerHTML = `<div class="placeholder-box">No nodes returned for this symbol.</div>`;
+      return;
+    }
+
+    const rowsHtml = ranked
+      .map((n) => {
+        const isSel = state.netSelectedId === n.ticker;
+        const hopBadge = n.is_root
+          ? `<span class="net-badge-root">ROOT</span>`
+          : n.hop === 1
+            ? `<span class="net-badge-hop1">1H</span>`
+            : `<span class="net-badge-hop2">2H</span>`;
+        const mcap = n.market_cap ? formatMoney(n.market_cap, "$") : "--";
+        return `
+          <tr class="${isSel ? "net-row-selected" : ""}" data-net-row="${escapeHtml(n.ticker)}" style="cursor:pointer">
+            <td><strong>${escapeHtml(n.ticker)}</strong></td>
+            <td>${hopBadge}</td>
+            <td class="num tabular-nums">${escapeHtml(String(n.degree ?? 0))}</td>
+            <td class="num tabular-nums">${escapeHtml(mcap)}</td>
+            <td class="muted" style="max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(n.name || n.sic_description || "")}">${escapeHtml(n.name || n.sic_description || "--")}</td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    body.innerHTML = `
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>TICKER</th>
+            <th>HOP</th>
+            <th class="num">DEG</th>
+            <th class="num">MCAP</th>
+            <th>NAME / SIC</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+    `;
+
+    body.querySelectorAll("[data-net-row]").forEach((row) => {
+      row.addEventListener("click", () => {
+        const sym = row.getAttribute("data-net-row");
+        if (sym) selectNetNode(sym, true);
+      });
+      row.addEventListener("dblclick", () => {
+        const sym = row.getAttribute("data-net-row");
+        if (sym) recenterNetGraph(sym);
+      });
+    });
+  }
+
+  function selectNetNode(nodeId, focusGraph = false) {
+    state.netSelectedId = nodeId;
+    renderNetInspector(nodeId);
+    const body = $("net-peer-table-body");
+    if (body) {
+      body.querySelectorAll("[data-net-row]").forEach((r) => {
+        r.classList.toggle("net-row-selected", r.getAttribute("data-net-row") === nodeId);
+      });
+    }
+    if (focusGraph && visNetwork && nodeId) {
+      try {
+        visNetwork.selectNodes([nodeId]);
+        visNetwork.focus(nodeId, { scale: 1.05, animation: { duration: 280, easingFunction: "easeInOutQuad" } });
+      } catch (_err) {
+        // ignore if node not present in canvas
+      }
+    }
+  }
+
+  function renderVisNetwork(data) {
+    const container = $("vis-network-canvas");
+    if (!container) return;
+
+    const visNodes = (data && Array.isArray(data.vis_nodes)) ? data.vis_nodes : [];
+    const visEdges = (data && Array.isArray(data.vis_edges)) ? data.vis_edges : [];
+
+    if (!window.vis || !window.vis.Network || !window.vis.DataSet) {
+      if (visNetwork) {
+        try {
+          visNetwork.destroy();
+        } catch (_err) {
+          // ignore
+        }
+        visNetwork = null;
+      }
+      container.innerHTML = `
+        <div class="net-offline-fallback">
+          <strong>Interactive graph library (vis-network) unavailable offline.</strong><br />
+          <span class="muted">The peer list, KPIs, and node inspector on the right remain fully interactive.</span>
+        </div>
+      `;
+      return;
+    }
+
+    if (!visNodes.length) {
+      if (visNetwork) {
+        try {
+          visNetwork.destroy();
+        } catch (_err) {
+          // ignore
+        }
+        visNetwork = null;
+        visNodesDs = null;
+        visEdgesDs = null;
+      }
+      container.innerHTML = `
+        <div class="net-offline-fallback">
+          <strong>No related companies returned.</strong><br />
+          <span class="muted">Check MASSIVE_API_KEY / FINNHUB_API_KEY or try another US equity ticker.</span>
+        </div>
+      `;
+      return;
+    }
+
+    container.innerHTML = "";
+    visNodesDs = new window.vis.DataSet(visNodes);
+    visEdgesDs = new window.vis.DataSet(visEdges);
+    const options = buildVisOptions(state.netLayout, state.netPhysics);
+
+    if (visNetwork) {
+      try {
+        visNetwork.destroy();
+      } catch (_err) {
+        // ignore
+      }
+      visNetwork = null;
+    }
+
+    visNetwork = new window.vis.Network(
+      container,
+      { nodes: visNodesDs, edges: visEdgesDs },
+      options
+    );
+
+    visNetwork.on("click", (params) => {
+      if (params.nodes && params.nodes.length) {
+        selectNetNode(String(params.nodes[0]), false);
+      }
+    });
+
+    visNetwork.on("doubleClick", (params) => {
+      if (params.nodes && params.nodes.length) {
+        recenterNetGraph(String(params.nodes[0]));
+      }
+    });
+
+    visNetwork.once("stabilizationIterationsDone", () => {
+      try {
+        visNetwork.fit({ animation: { duration: 240, easingFunction: "easeOutQuad" } });
+      } catch (_err) {
+        // ignore
+      }
+    });
+  }
+
+  function applyNetLayoutAndPhysics() {
+    if (!visNetwork) return;
+    visNetwork.setOptions(buildVisOptions(state.netLayout, state.netPhysics));
+    try {
+      visNetwork.fit({ animation: { duration: 240, easingFunction: "easeOutQuad" } });
+    } catch (_err) {
+      // ignore
+    }
+  }
+
+  async function recenterNetGraph(ticker) {
+    const clean = String(ticker || "").trim().toUpperCase();
+    if (!clean) return;
+    state.activeSymbol = clean;
+    ensureSymbolInWatchlist(clean);
+    updateActiveSecurityHeader();
+    const inp = $("net-symbol-input");
+    if (inp) inp.value = clean;
+    await loadNetwork(clean);
+  }
+
+  async function loadNetwork(symbolOverride) {
+    syncNetControls();
+    const inp = $("net-symbol-input");
+    let rawSym = symbolOverride || (inp && inp.value.trim()) || state.activeSymbol || "NVDA";
+    // Avoid sending invalid slashes to /api/network/related/{symbol}
+    if (rawSym.includes("/") && !symbolOverride) {
+      rawSym = "NVDA";
+    }
+    const sym = String(rawSym).trim().toUpperCase();
+    if (!sym) return;
+    if (inp) inp.value = sym;
+
+    const reqSeq = ++state.netRequestSeq;
+    const banner = $("net-status-banner");
+    if (banner) {
+      banner.className = "net-status-banner net-source-none";
+      banner.innerHTML = `LOADING RELATED NETWORK FOR <strong>${escapeHtml(sym)}</strong> (depth=${state.netDepth}, max_peers=${state.netMaxPeers}, enrich=${state.netEnrich ? "true" : "false"})...`;
+    }
+    setStatus(`LOADING NET: ${sym}...`);
+
+    try {
+      const url = `/api/network/related/${encodeURIComponent(sym)}?depth=${state.netDepth}&max_peers=${state.netMaxPeers}&enrich=${state.netEnrich ? "true" : "false"}&check_mutual=true`;
+      const data = await apiGet(url);
+      if (reqSeq !== state.netRequestSeq) return;
+
+      state.netData = data;
+      const nodes = Array.isArray(data.nodes) ? data.nodes : [];
+      state.netSelectedId = nodes.some((n) => n.ticker === data.root_ticker)
+        ? data.root_ticker
+        : (nodes[0] ? nodes[0].ticker : null);
+
+      renderNetBanner(data);
+      renderNetKpis(data);
+      renderVisNetwork(data);
+      renderNetPeerList(data);
+      renderNetInspector(state.netSelectedId);
+      setStatus(`NET LOADED: ${data.root_ticker} (${nodes.length} NODES)`);
+    } catch (err) {
+      if (reqSeq !== state.netRequestSeq) return;
+      if (banner) {
+        banner.className = "net-status-banner net-source-none";
+        banner.innerHTML = `<span class="neg">Failed to load related network for ${escapeHtml(sym)}: ${escapeHtml(err.message)}</span>`;
+      }
+      setStatus(`ERR: NET ${sym}`);
+    }
+  }
+
+  // =========================================================================
   // INSTRUMENT COMMAND PALETTE (Ctrl+K or /)
   // =========================================================================
   function closeCommandPalette() {
@@ -3349,6 +4346,8 @@
 
     // 2. Quick workspace commands
     const cmds = [
+      { label: "IMBAL", desc: "NYSE Opening/Closing Auction Order Imbalance Tracker", tag: "US [8]", india: false, command: "IMBAL" },
+      { label: "NET", desc: "Related Companies Interactive Network Graph (vis.js)", tag: "US [9]", india: false, command: "NET" },
       { label: "DEPTH", desc: "Kite 5-Level Bid/Ask Market Depth & Quote", tag: "KITE [2]", india: true, command: "DEPTH" },
       { label: "CHAIN", desc: "NFO/BFO Option Chain OI & PCR Ladder", tag: "KITE [3]", india: true, command: "CHAIN" },
       { label: "INWATCH", desc: "India Watchlist & Instrument Search", tag: "KITE [4]", india: true, command: "INWATCH" },
@@ -3436,6 +4435,12 @@
         break;
       case "DESK":
         await loadDeskState(true);
+        break;
+      case "IMBAL":
+        await loadImbal();
+        break;
+      case "NET":
+        await loadNetwork(state.activeSymbol);
         break;
       case "IN_DEPTH":
         await loadIndiaDepth();
@@ -3584,6 +4589,8 @@
             "5": "AI",
             "6": "MACRO",
             "7": "DESK",
+            "8": "IMBAL",
+            "9": "NET",
           };
           if (hotkeyMap[e.key]) {
             e.preventDefault();
@@ -3760,6 +4767,102 @@
     if (macroRefresh) macroRefresh.addEventListener("click", loadMacro);
     const deskRefresh = $("desk-refresh-btn");
     if (deskRefresh) deskRefresh.addEventListener("click", () => loadDeskState(true));
+
+    // NYSE Order Imbalance (Panel 8) controls
+    const imbalAuctionSel = $("imbal-auction-select");
+    if (imbalAuctionSel) {
+      imbalAuctionSel.addEventListener("change", () => {
+        state.imbalAuctionType = imbalAuctionSel.value || "CLOSE";
+        loadImbal();
+      });
+    }
+    const imbalSimBtn = $("imbal-sim-btn");
+    if (imbalSimBtn) {
+      imbalSimBtn.addEventListener("click", () => {
+        state.imbalSimOverride = !isImbalSim();
+        syncImbalSimButton();
+        loadImbal();
+      });
+    }
+    const imbalRefreshBtn = $("imbal-refresh-btn");
+    if (imbalRefreshBtn) imbalRefreshBtn.addEventListener("click", loadImbal);
+    const imbalClearingForm = $("imbal-clearing-form");
+    if (imbalClearingForm) {
+      imbalClearingForm.addEventListener("submit", submitImbalClearingSim);
+    }
+
+    // Related Companies Network (Panel 9) controls
+    const netBuildBtn = $("net-build-btn");
+    if (netBuildBtn) {
+      netBuildBtn.addEventListener("click", () => {
+        const inp = $("net-symbol-input");
+        const val = inp ? inp.value.trim().toUpperCase() : "";
+        if (val) {
+          recenterNetGraph(val);
+        } else {
+          loadNetwork(state.activeSymbol);
+        }
+      });
+    }
+    const netSymbolInput = $("net-symbol-input");
+    if (netSymbolInput) {
+      netSymbolInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          const val = netSymbolInput.value.trim().toUpperCase();
+          if (val) recenterNetGraph(val);
+        }
+      });
+    }
+    const netDepthSel = $("net-depth-select");
+    if (netDepthSel) {
+      netDepthSel.addEventListener("change", () => {
+        state.netDepth = Number(netDepthSel.value) || 1;
+        loadNetwork();
+      });
+    }
+    const netMaxSel = $("net-max-peers-select");
+    if (netMaxSel) {
+      netMaxSel.addEventListener("change", () => {
+        state.netMaxPeers = Number(netMaxSel.value) || 10;
+        loadNetwork();
+      });
+    }
+    const netLayoutSel = $("net-layout-select");
+    if (netLayoutSel) {
+      netLayoutSel.addEventListener("change", () => {
+        state.netLayout = netLayoutSel.value || "forceAtlas2Based";
+        applyNetLayoutAndPhysics();
+      });
+    }
+    const netEnrichBtn = $("net-enrich-btn");
+    if (netEnrichBtn) {
+      netEnrichBtn.addEventListener("click", () => {
+        state.netEnrich = !state.netEnrich;
+        syncNetControls();
+        loadNetwork();
+      });
+    }
+    const netPhysicsBtn = $("net-physics-btn");
+    if (netPhysicsBtn) {
+      netPhysicsBtn.addEventListener("click", () => {
+        state.netPhysics = !state.netPhysics;
+        syncNetControls();
+        applyNetLayoutAndPhysics();
+      });
+    }
+    const netFitBtn = $("net-fit-btn");
+    if (netFitBtn) {
+      netFitBtn.addEventListener("click", () => {
+        if (visNetwork) {
+          try {
+            visNetwork.fit({ animation: { duration: 240, easingFunction: "easeOutQuad" } });
+          } catch (_err) {
+            // ignore
+          }
+        }
+      });
+    }
 
     // FA statement filter subtabs
     document.querySelectorAll(".fa-subtab").forEach((btn) => {
