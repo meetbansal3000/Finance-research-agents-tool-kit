@@ -19,20 +19,30 @@
         </div>
       </div>
 
-      <form id="go-form" class="go-form" autocomplete="off">
-        <span class="go-prompt" aria-hidden="true">&gt;</span>
-        <input
-          id="go-input"
-          class="go-input"
-          type="text"
-          spellcheck="false"
-          placeholder="CMD: NVDA GP | BTC/USD GP | AAPL FA | AAPL FILINGS | NVDA NEWS | NVDA AI | MACRO | DESK (Ctrl+K or /)"
-          aria-label="Terminal GO command bar"
-        />
-        <button id="go-btn" class="go-btn" type="submit">&lt;GO&gt;</button>
-      </form>
+      <div class="go-wrap">
+        <form id="go-form" class="go-form" autocomplete="off">
+          <span class="go-prompt" aria-hidden="true">&gt;</span>
+          <input
+            id="go-input"
+            class="go-input"
+            type="text"
+            spellcheck="false"
+            placeholder="CMD: NVDA GP | NSE:RELIANCE | NIFTY CHAIN | DEPTH | ORDER (Ctrl+K or /)"
+            aria-label="Terminal GO command bar"
+          />
+          <button id="go-btn" class="go-btn" type="submit">&lt;GO&gt;</button>
+        </form>
+        <div id="cmd-palette" class="cmd-palette hidden" role="listbox" aria-label="Instrument Command Palette"></div>
+      </div>
 
       <div class="topbar-status">
+        <button id="region-toggle-btn" class="pill-btn region-pill" type="button" title="Switch Market Region: US / Alpaca vs IN / Zerodha Kite">
+          US / ALPACA
+        </button>
+        <div id="india-status-pill" class="status-pill status-india-fallback" title="Indian Market IST Clock &amp; Zerodha Kite Mode">
+          <span class="status-dot"></span>
+          <span id="india-status-text">IST --:--:-- · --</span>
+        </div>
         <button id="global-sim-btn" class="pill-btn" type="button" title="Toggle Synthetic SIM Market Data Mode">
           SIM: OFF
         </button>
@@ -47,7 +57,7 @@
     <!-- LEFT RAIL WATCHLIST TAPE -->
     <aside class="watchlist-rail" aria-label="Live Watchlist Tape">
       <div class="rail-header">
-        <span class="rail-title">WATCHLIST TAPE</span>
+        <span id="rail-title" class="rail-title">WATCHLIST TAPE</span>
         <span id="watchlist-count" class="rail-badge tabular-nums">0</span>
       </div>
       <div class="rail-columns">
@@ -61,13 +71,25 @@
           <span class="muted">FEED</span>
           <span id="feed-label" class="amber tabular-nums">--</span>
         </div>
-        <div class="rail-meta-row">
-          <span class="muted">DESK EQ</span>
-          <span id="rail-equity" class="tabular-nums">--</span>
+        <div id="rail-us-meta">
+          <div class="rail-meta-row">
+            <span class="muted">DESK EQ</span>
+            <span id="rail-equity" class="tabular-nums">--</span>
+          </div>
+          <div class="rail-meta-row">
+            <span class="muted">UNREAL PNL</span>
+            <span id="rail-pnl" class="tabular-nums">--</span>
+          </div>
         </div>
-        <div class="rail-meta-row">
-          <span class="muted">UNREAL PNL</span>
-          <span id="rail-pnl" class="tabular-nums">--</span>
+        <div id="rail-in-meta" class="hidden">
+          <div class="rail-meta-row">
+            <span class="muted">KITE MODE</span>
+            <span id="rail-kite-mode" class="amber tabular-nums">--</span>
+          </div>
+          <div class="rail-meta-row">
+            <span class="muted">IST PHASE</span>
+            <span id="rail-ist-phase" class="tabular-nums">--</span>
+          </div>
         </div>
       </div>
     </aside>
@@ -83,7 +105,7 @@
           <span id="active-source-tag" class="source-tag">--</span>
         </div>
 
-        <nav class="panel-tabs" role="tablist" aria-label="Terminal Panels">
+        <nav id="us-panel-tabs" class="panel-tabs" role="tablist" aria-label="Terminal Panels">
           <button class="panel-tab active" data-view="GP" role="tab" aria-selected="true">
             <span class="tab-key">1</span> GP
           </button>
@@ -104,6 +126,24 @@
           </button>
           <button class="panel-tab" data-view="DESK" role="tab" aria-selected="false">
             <span class="tab-key">7</span> DESK
+          </button>
+        </nav>
+
+        <nav id="india-panel-tabs" class="panel-tabs hidden" role="tablist" aria-label="India Kite TUI Workspaces">
+          <button class="panel-tab india-tab active" data-view="GP" role="tab" aria-selected="true">
+            <span class="tab-key">1</span> TRADING
+          </button>
+          <button class="panel-tab india-tab" data-view="IN_DEPTH" role="tab" aria-selected="false">
+            <span class="tab-key">2</span> DEPTH
+          </button>
+          <button class="panel-tab india-tab" data-view="IN_CHAIN" role="tab" aria-selected="false">
+            <span class="tab-key">3</span> OPTION CHAIN
+          </button>
+          <button class="panel-tab india-tab" data-view="IN_WATCH" role="tab" aria-selected="false">
+            <span class="tab-key">4</span> IN WATCHLIST
+          </button>
+          <button class="panel-tab india-tab" data-view="IN_ORDER" role="tab" aria-selected="false">
+            <span class="tab-key">5</span> ORDER TICKET
           </button>
         </nav>
       </div>
@@ -141,11 +181,29 @@
         <div id="gp-warning-banner" class="warning-banner hidden"></div>
         <div id="gp-overlays-strip" class="overlays-strip hidden"></div>
 
-        <div class="chart-stage">
-          <div id="gp-chart-container" class="chart-container"></div>
-          <div id="gp-empty-overlay" class="empty-overlay hidden">
-            No historical bars returned. Toggle <strong>SIM</strong> for live synthetic market streaming.
+        <div class="gp-split-layout">
+          <div class="chart-stage">
+            <div id="gp-chart-container" class="chart-container"></div>
+            <div id="gp-empty-overlay" class="empty-overlay hidden">
+              No historical bars returned. Toggle <strong>SIM</strong> for live synthetic market streaming.
+            </div>
           </div>
+
+          <aside id="gp-india-drawer" class="gp-india-drawer hidden" aria-label="Kite 5-Level Market Depth">
+            <div class="drawer-header">
+              <span>5-LEVEL DEPTH &amp; QUOTE</span>
+              <button id="gp-depth-expand-btn" class="action-btn-sm" type="button" title="Open Full Depth & Quote [2]">[2] EXPAND</button>
+            </div>
+            <div id="gp-india-quote-box" class="drawer-quote-box">
+              <div class="muted mono">Select an Indian instrument to view depth &amp; quote.</div>
+            </div>
+            <div id="gp-india-depth-box" class="drawer-depth-box"></div>
+            <div class="drawer-actions">
+              <button id="gp-quick-buy-btn" class="btn-buy-sm" type="button">[b] BUY PREVIEW</button>
+              <button id="gp-quick-sell-btn" class="btn-sell-sm" type="button">[s] SELL PREVIEW</button>
+              <button id="gp-quick-chain-btn" class="action-btn-sm" type="button">[3] CHAIN</button>
+            </div>
+          </aside>
         </div>
       </section>
 
@@ -269,13 +327,194 @@
           <div class="placeholder-box">Loading read-only desk state...</div>
         </div>
       </section>
+
+      <!-- INDIA KITE TUI WORKSPACE 2: 5-LEVEL DEPTH & QUOTE -->
+      <section id="view-IN_DEPTH" class="panel-view" data-view-panel="IN_DEPTH">
+        <div class="panel-toolbar">
+          <div class="toolbar-group">
+            <span class="toolbar-title">ZERODHA KITE // 5-LEVEL MARKET DEPTH &amp; QUOTE</span>
+            <span id="depth-symbol-label" class="amber-chip">NSE:RELIANCE</span>
+            <span id="depth-source-chip" class="status-chip">--</span>
+          </div>
+          <div class="toolbar-group">
+            <button id="depth-buy-btn" class="btn-buy-sm" type="button">[b] BUY DRY-RUN</button>
+            <button id="depth-sell-btn" class="btn-sell-sm" type="button">[s] SELL DRY-RUN</button>
+            <button id="depth-refresh-btn" class="action-btn-sm" type="button">REFRESH</button>
+          </div>
+        </div>
+        <div id="depth-warnings" class="warning-banner hidden"></div>
+        <div id="depth-content" class="panel-scroll">
+          <div class="placeholder-box">Loading 5-level bid/ask depth and quote summary...</div>
+        </div>
+      </section>
+
+      <!-- INDIA KITE TUI WORKSPACE 3: OPTION CHAIN -->
+      <section id="view-IN_CHAIN" class="panel-view" data-view-panel="IN_CHAIN">
+        <div class="panel-toolbar">
+          <div class="toolbar-group">
+            <span class="toolbar-title">NFO / BFO OPTION CHAIN // OI &amp; PCR LADDER</span>
+            <div class="toolbar-group" role="group" aria-label="Index Underlyings">
+              <button class="oc-under-btn active" data-underlying="NIFTY" type="button">NIFTY</button>
+              <button class="oc-under-btn" data-underlying="BANKNIFTY" type="button">BANKNIFTY</button>
+              <button class="oc-under-btn" data-underlying="FINNIFTY" type="button">FINNIFTY</button>
+              <button class="oc-under-btn" data-underlying="MIDCPNIFTY" type="button">MIDCPNIFTY</button>
+              <button class="oc-under-btn" data-underlying="SENSEX" type="button">SENSEX</button>
+            </div>
+          </div>
+          <div class="toolbar-group">
+            <label class="toolbar-label" for="oc-strikes-select">STRIKES</label>
+            <select id="oc-strikes-select" class="kite-select">
+              <option value="6">6</option>
+              <option value="10" selected>10</option>
+              <option value="15">15</option>
+              <option value="20">20</option>
+            </select>
+            <button id="oc-oi-lots-btn" class="toggle-btn" type="button" title="Toggle OI quantity vs lots">OI: QTY</button>
+            <button id="oc-refresh-btn" class="action-btn-sm" type="button">REFRESH</button>
+          </div>
+        </div>
+        <div id="oc-warnings" class="warning-banner hidden"></div>
+        <div id="oc-content" class="panel-scroll">
+          <div class="placeholder-box">Loading NFO/BFO option chain...</div>
+        </div>
+      </section>
+
+      <!-- INDIA KITE TUI WORKSPACE 4: INDIA WATCHLIST & INSTRUMENT SEARCH -->
+      <section id="view-IN_WATCH" class="panel-view" data-view-panel="IN_WATCH">
+        <div class="panel-toolbar">
+          <div class="toolbar-group">
+            <span class="toolbar-title">INDIA WATCHLIST &amp; INSTRUMENT MASTER SEARCH</span>
+            <span id="inwatch-mode-chip" class="status-chip">--</span>
+          </div>
+          <div class="toolbar-group">
+            <select id="inwatch-exch-select" class="kite-select" aria-label="Exchange Filter">
+              <option value="NSE">NSE</option>
+              <option value="BSE">BSE</option>
+              <option value="NFO">NFO</option>
+              <option value="MCX">MCX</option>
+              <option value="">ALL</option>
+            </select>
+            <input id="inwatch-search-input" class="kite-input" type="text" placeholder="Search symbol/company (e.g. TCS, INFY, NIFTY)..." />
+            <button id="inwatch-search-btn" class="action-btn-sm" type="button">SEARCH</button>
+            <button id="inwatch-refresh-btn" class="action-btn-sm" type="button">REFRESH</button>
+          </div>
+        </div>
+        <div id="inwatch-warnings" class="warning-banner hidden"></div>
+        <div id="inwatch-content" class="panel-scroll">
+          <div class="placeholder-box">Loading Indian market watchlist...</div>
+        </div>
+      </section>
+
+      <!-- INDIA KITE TUI WORKSPACE 5: DRY-RUN ORDER TICKET -->
+      <section id="view-IN_ORDER" class="panel-view" data-view-panel="IN_ORDER">
+        <div class="panel-toolbar">
+          <div class="toolbar-group">
+            <span class="toolbar-title">KITE DRY-RUN ORDER TICKET // STATUTORY CHARGES &amp; MARGIN REVIEW</span>
+            <span class="dryrun-badge">DRY-RUN ONLY &bull; NEVER SUBMITS LIVE</span>
+          </div>
+          <div class="toolbar-group">
+            <span id="order-symbol-label" class="amber-chip">NSE:RELIANCE</span>
+          </div>
+        </div>
+        <div id="order-warnings" class="warning-banner hidden"></div>
+        <div id="order-content" class="panel-scroll order-grid">
+          <div class="card">
+            <div class="card-header"><span>ORDER PARAMETERS (STEP BY LOT/TICK)</span><span class="muted">Enter to Preview</span></div>
+            <div class="card-body">
+              <form id="india-order-form" class="kite-form">
+                <div class="form-row-2">
+                  <label class="field-label">EXCHANGE
+                    <select id="ord-exchange" class="kite-select">
+                      <option value="NSE">NSE</option>
+                      <option value="BSE">BSE</option>
+                      <option value="NFO">NFO</option>
+                      <option value="BFO">BFO</option>
+                      <option value="MCX">MCX</option>
+                    </select>
+                  </label>
+                  <label class="field-label">TRADINGSYMBOL
+                    <input id="ord-symbol" class="kite-input" type="text" value="RELIANCE" required />
+                  </label>
+                </div>
+
+                <div class="form-row-2">
+                  <div class="field-label">SIDE
+                    <div class="seg-group" role="group">
+                      <button type="button" class="seg-btn active-buy" data-ord-side="BUY">BUY</button>
+                      <button type="button" class="seg-btn" data-ord-side="SELL">SELL</button>
+                    </div>
+                  </div>
+                  <div class="field-label">ORDER TYPE
+                    <select id="ord-type" class="kite-select">
+                      <option value="MARKET">MARKET</option>
+                      <option value="LIMIT" selected>LIMIT</option>
+                      <option value="SL">SL</option>
+                      <option value="SL-M">SL-M</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="form-row-3">
+                  <label class="field-label">QUANTITY
+                    <input id="ord-qty" class="kite-input tabular-nums" type="number" min="1" step="1" value="10" required />
+                  </label>
+                  <label class="field-label">PRICE (&#8377;)
+                    <input id="ord-price" class="kite-input tabular-nums" type="number" min="0" step="0.05" placeholder="LTP" />
+                  </label>
+                  <label class="field-label">TRIGGER (&#8377;)
+                    <input id="ord-trigger" class="kite-input tabular-nums" type="number" min="0" step="0.05" placeholder="N/A" />
+                  </label>
+                </div>
+
+                <div class="form-row-3">
+                  <label class="field-label">PRODUCT
+                    <select id="ord-product" class="kite-select">
+                      <option value="CNC" selected>CNC</option>
+                      <option value="MIS">MIS</option>
+                      <option value="NRML">NRML</option>
+                      <option value="MTF">MTF</option>
+                    </select>
+                  </label>
+                  <label class="field-label">VALIDITY
+                    <select id="ord-validity" class="kite-select">
+                      <option value="DAY" selected>DAY</option>
+                      <option value="IOC">IOC</option>
+                      <option value="TTL">TTL</option>
+                    </select>
+                  </label>
+                  <label class="field-label">VARIETY
+                    <select id="ord-variety" class="kite-select">
+                      <option value="regular" selected>regular</option>
+                      <option value="amo">amo</option>
+                      <option value="iceberg">iceberg</option>
+                    </select>
+                  </label>
+                </div>
+
+                <div class="form-actions">
+                  <button id="ord-preview-btn" class="primary-amber-btn" type="submit">RUN DRY-RUN PREVIEW &amp; CHARGES</button>
+                  <span class="muted mono" style="font-size:11px">Nothing is sent to Zerodha Kite live.</span>
+                </div>
+              </form>
+            </div>
+          </div>
+
+          <div id="india-order-review" class="card">
+            <div class="card-header"><span>REVIEW &amp; STATUTORY CHARGES PREVIEW</span><span class="dryrun-badge">DRY-RUN</span></div>
+            <div id="india-order-review-body" class="card-body">
+              <div class="placeholder-box">Click <strong>RUN DRY-RUN PREVIEW &amp; CHARGES</strong> to inspect margin, brokerage, STT, stamp duty, and exchange fees.</div>
+            </div>
+          </div>
+        </div>
+      </section>
     </main>
 
     <!-- BOTTOM STATUS BAR -->
     <footer class="statusbar" role="contentinfo">
       <div class="status-left">
-        <span class="kbd-hint"><kbd>Ctrl+K</kbd> / <kbd>/</kbd> Command</span>
-        <span class="kbd-hint"><kbd>1</kbd>-<kbd>7</kbd> Panels</span>
+        <span class="kbd-hint"><kbd>Ctrl+K</kbd> / <kbd>/</kbd> Palette</span>
+        <span id="kbd-panels-hint" class="kbd-hint"><kbd>1</kbd>-<kbd>7</kbd> Panels</span>
+        <span class="kbd-hint"><kbd>b</kbd>/<kbd>s</kbd> Dry-Run</span>
         <span class="kbd-hint"><kbd>Esc</kbd> Blur</span>
       </div>
       <div class="status-right tabular-nums">

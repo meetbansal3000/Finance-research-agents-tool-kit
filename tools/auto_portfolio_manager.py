@@ -508,6 +508,7 @@ class AutoPilotConfig:
     allow_short_auto_deploy: bool = False
     mirror_to_alpaca: bool = True
     use_alpaca_bracket_orders: bool = True
+    dry_run_mode: bool = False
     enforce_day_trader_skill: bool = True
     allow_solid_reasoning_bypass: bool = True
     day_trader_max_risk_per_trade_pct: float = 2.0
@@ -1106,11 +1107,101 @@ def save_dynamic_watchlist(payload: Dict[str, Any], path: str = DEFAULT_DYNAMIC_
     _atomic_write_json(path, payload)
 
 
+def _is_india_market_symbol(sym: str) -> bool:
+    """Detect Indian/Zerodha Kite symbols (NSE:, BSE:, NFO:, MCX:, .NS, .BO, ^NSEI, etc.) to keep US AutoPilot isolated."""
+    s = str(sym or "").strip().upper()
+    if not s:
+        return False
+    try:
+        from tools.india_market import is_india_symbol
+        if is_india_symbol(s):
+            return True
+    except Exception:
+        pass
+    if ":" in s:
+        exch = s.split(":", 1)[0]
+        if exch in {"NSE", "BSE", "NFO", "BFO", "MCX", "CDS", "BCD", "NCO"}:
+            return True
+    return s.endswith((".NS", ".BO")) or s in {"^NSEI", "^NSEBANK", "^BSESN", "^INDIAVIX"}
+
+
+def validate_order_preflight(
+    symbol: str,
+    side: str,
+    quantity: float,
+    spot_price: float,
+    stop_loss_price: Optional[float] = None,
+    take_profit_price: Optional[float] = None,
+) -> Tuple[bool, str]:
+    """
+    Kite-CLI-inspired local pre-flight order validation before touching any broker network API.
+    Prevents Indian/Kite symbol bleed into US Alpaca, non-finite prices, and inverted bracket legs.
+    """
+    raw_sym = str(symbol or "").strip().upper()
+    if not raw_sym:
+        return False, "Order symbol is empty."
+    if _is_india_market_symbol(raw_sym):
+        return False, f"Symbol {raw_sym} belongs to Indian markets (Zerodha Kite) and is isolated from US AutoPortfolioManager."
+    norm_side = str(side or "").strip().upper()
+    if norm_side not in {"BUY", "SELL"}:
+        return False, f"Invalid order side: {side!r}."
+    try:
+        qty_val = float(quantity)
+        px_val = float(spot_price)
+    except (TypeError, ValueError):
+        return False, "Order quantity and spot price must be numeric."
+    if not (math.isfinite(qty_val) and qty_val >= 1.0):
+        return False, f"Invalid order quantity: {quantity}."
+    if not (math.isfinite(px_val) and px_val > 0.0):
+        return False, f"Invalid spot price: {spot_price}."
+
+    sl = float(stop_loss_price) if stop_loss_price is not None and float(stop_loss_price) > 0 else None
+    tp = float(take_profit_price) if take_profit_price is not None and float(take_profit_price) > 0 else None
+    if sl is not None and not math.isfinite(sl):
+        return False, "Stop-loss price must be finite."
+    if tp is not None and not math.isfinite(tp):
+        return False, "Take-profit price must be finite."
+    if norm_side == "BUY":
+        if sl is not None and sl >= px_val:
+            return False, f"BUY stop-loss ({sl:.2f}) must be below spot ({px_val:.2f})."
+        if tp is not None and tp <= px_val:
+            return False, f"BUY take-profit ({tp:.2f}) must be above spot ({px_val:.2f})."
+    else:
+        if sl is not None and sl <= px_val:
+            return False, f"SELL stop-loss ({sl:.2f}) must be above spot ({px_val:.2f})."
+        if tp is not None and tp >= px_val:
+            return False, f"SELL take-profit ({tp:.2f}) must be below spot ({px_val:.2f})."
+    return True, "OK"
+
+
+def _is_ambiguous_broker_error(msg: str) -> bool:
+    """Detect network/timeout/5xx/unknown-outcome failures where the broker may still have accepted the order."""
+    low = str(msg or "").lower()
+    tokens = (
+        "timeout",
+        "timed out",
+        "connection",
+        "reset",
+        "eof",
+        "broken pipe",
+        "500",
+        "502",
+        "503",
+        "504",
+        "bad gateway",
+        "service unavailable",
+        "outcome: unknown",
+        '"outcome": "unknown"',
+        "unknown outcome",
+    )
+    return any(tok in low for tok in tokens)
+
+
 def _is_us_tradable_symbol(sym: str) -> bool:
     s = str(sym or "").strip().upper()
-    if not s or len(s) > 6:
+    if not s or len(s) > 6 or _is_india_market_symbol(s):
         return False
-    if "." in s or "=" in s or "^" in s or "/" in s:
+    if ":" in s or "." in s or "=" in s or "^" in s or "/" in s:
         return False
     if "-" in s:
         base, suffix = s.split("-", 1)
@@ -2177,6 +2268,50 @@ class AutoPortfolioManager:
             "long_count": len(new_longs),
             "short_count": len(new_shorts),
             "pruned": pruned,
+        }
+
+    def broker_doctor(self, cfg: Optional[AutoPilotConfig] = None) -> Dict[str, Any]:
+        """
+        Kite-CLI-inspired unified health check (`doctor`) for AutoPortfolioManager.
+        Verifies US Alpaca Paper readiness, global kill switch, US market clock, dry-run mode,
+        and read-only visibility into the isolated Indian/Zerodha Kite integration (credentials redacted).
+        """
+        active_cfg = cfg or self.get_config()
+        from tools.broker_client import is_kill_switch_active
+        killed, kill_reason = is_kill_switch_active()
+
+        alpaca_info: Dict[str, Any] = {"configured": False, "ok": False, "mode": "paper"}
+        try:
+            ap = AlpacaBrokerClient(is_paper=True)
+            alpaca_info["configured"] = bool(ap.is_configured)
+            if ap.is_configured:
+                acct = ap.get_account()
+                alpaca_info["ok"] = bool(acct and float(acct.get("equity_usd") or 0.0) >= 0.0)
+                alpaca_info["equity_usd"] = float(acct.get("equity_usd") or 0.0)
+        except Exception as exc:
+            alpaca_info["error"] = str(exc)
+
+        kite_info: Dict[str, Any] = {"installed": False, "session_active": False, "isolated_from_us_autopilot": True}
+        try:
+            from tools.india_market import HybridIndiaMarketService
+            st_in = HybridIndiaMarketService().status()
+            kite_info.update({
+                "installed": bool(st_in.get("installed", st_in.get("kite_installed"))),
+                "session_active": bool(st_in.get("session_active", st_in.get("kite_session_active"))),
+                "mode": st_in.get("mode", "yfinance 24/7 Fallback"),
+                "ist_market": st_in.get("ist_market", {}),
+            })
+        except Exception as exc:
+            kite_info["error"] = str(exc)
+
+        return {
+            "ok": (not killed) and (alpaca_info.get("ok", False) or not active_cfg.mirror_to_alpaca),
+            "us_market_open": is_us_market_open(),
+            "dry_run_mode": bool(getattr(active_cfg, "dry_run_mode", False)),
+            "kill_switch": {"active": killed, "reason": kill_reason},
+            "us_broker": alpaca_info,
+            "india_kite": kite_info,
+            "routing_boundary": "US equities/options/futures -> AutoPortfolioManager + Alpaca Paper; India NSE/BSE/NFO/MCX -> HybridIndiaMarketService + KiteCLIClient (isolated).",
         }
 
     def get_config(self) -> AutoPilotConfig:
@@ -3262,6 +3397,44 @@ class AutoPortfolioManager:
 
             action_name = "OPEN_SHORT" if exec_side == "SELL" else "OPEN_LONG"
             curr_sym_lbl = "₹" if reg == "IN" else "$"
+            if reg == "US":
+                pf_ok, pf_err = validate_order_preflight(
+                    symbol=pick["ticker"],
+                    side=exec_side,
+                    quantity=qty,
+                    spot_price=px,
+                    stop_loss_price=sl_px,
+                    take_profit_price=tp_px,
+                )
+                if not pf_ok:
+                    actions_out.append({
+                        "action": "PREFLIGHT_REJECTED",
+                        "symbol": pick["ticker"],
+                        "asset_class": "Equities",
+                        "strategy_type": strat_label,
+                        "qty": qty,
+                        "price": px,
+                        "ok": False,
+                        "msg": f"Pre-flight order check rejected {pick['ticker']}: {pf_err}",
+                    })
+                    continue
+
+            if getattr(cfg, "dry_run_mode", False):
+                actions_out.append({
+                    "action": "DRY_RUN_PREVIEW",
+                    "symbol": pick["ticker"],
+                    "asset_class": "Equities",
+                    "strategy_type": strat_label,
+                    "side": exec_side,
+                    "qty": qty,
+                    "price": px,
+                    "stop_loss_price": sl_px,
+                    "take_profit_price": tp_px,
+                    "dry_run": True,
+                    "ok": True,
+                    "msg": f"DRY_RUN preview: {exec_side} {qty} {pick['ticker']} @ {curr_sym_lbl}{px:,.2f} (SL {curr_sym_lbl}{sl_px:,.2f} / TP {curr_sym_lbl}{tp_px:,.2f})",
+                })
+                continue
             ok, msg, trade_rec = self.engine.execute_trade(
                 symbol=pick["ticker"],
                 asset_class="Equities",
@@ -3771,8 +3944,25 @@ class AutoPortfolioManager:
     ) -> Tuple[bool, str, Dict[str, Any]]:
         """
         Mirror an equity entry onto Alpaca Paper with share-class symbol normalization (`BRK-B` -> `BRK.B`),
-        collision-free per-leg `run_id`, and returned broker order metadata for Meridian reconciliation.
+        collision-free per-leg `run_id`, Kite-style pre-flight validation, dry-run preview support,
+        ambiguous-outcome reconciliation (preventing duplicate orders), and returned broker metadata.
         """
+        if _is_india_market_symbol(symbol):
+            msg = f"Skipped Alpaca mirror for Indian/Kite symbol {symbol}; isolated from US AutoPortfolioManager."
+            return False, msg, {"broker_sync_status": "SKIPPED_NON_US_SYMBOL", "broker_sync_error": msg}
+        pf_ok, pf_err = validate_order_preflight(
+            symbol=symbol,
+            side=side,
+            quantity=quantity if quantity is not None else 1,
+            spot_price=spot_price,
+            stop_loss_price=stop_loss_price if float(stop_loss_price or 0.0) > 0 else None,
+            take_profit_price=take_profit_price if float(take_profit_price or 0.0) > 0 else None,
+        )
+        if not pf_ok:
+            return False, f"Pre-flight validation failed: {pf_err}", {
+                "broker_sync_status": "PREFLIGHT_REJECTED",
+                "broker_sync_error": pf_err,
+            }
         ap = broker or AlpacaBrokerClient(is_paper=True)
         if not ap.is_configured or spot_price <= 0:
             msg = "Alpaca Paper API not configured."
@@ -3784,6 +3974,24 @@ class AutoPortfolioManager:
         )
         sym = norm_fn(symbol)
         base_run_id = str(trade_uuid or "").strip()[:34] or uuid.uuid4().hex[:12]
+        if getattr(cfg, "dry_run_mode", False):
+            preview = {
+                "broker": "Alpaca Paper",
+                "symbol": sym,
+                "side": str(side or "BUY").upper(),
+                "quantity": int(quantity) if quantity is not None else None,
+                "spot_price": float(spot_price),
+                "stop_loss_price": float(stop_loss_price or 0.0),
+                "take_profit_price": float(take_profit_price or 0.0),
+                "order_class": "bracket" if cfg.use_alpaca_bracket_orders else "simple",
+                "run_id": base_run_id,
+                "dry_run": True,
+            }
+            return True, f"DRY_RUN preview for {sym} (no order sent to Alpaca).", {
+                "broker_sync_status": "DRY_RUN",
+                "dry_run": True,
+                "order_preview": preview,
+            }
         try:
             held_syms = {norm_fn(p.get("symbol") or "") for p in ap.get_positions()}
             open_syms = {norm_fn(o.get("symbol") or "") for o in ap.get_orders(status="open")}
@@ -3831,6 +4039,30 @@ class AutoPortfolioManager:
                         "broker_sync_status": "SYNCED",
                     }
                     return True, bracket_msg, meta
+                # Kite-CLI ambiguous-write rule: on timeout/connection/5xx, inspect broker state BEFORE retrying/falling back
+                if _is_ambiguous_broker_error(bracket_msg):
+                    try:
+                        post_held = {norm_fn(p.get("symbol") or "") for p in ap.get_positions()}
+                        post_open = [o for o in ap.get_orders(status="open") if norm_fn(o.get("symbol") or "") == sym]
+                        if sym in post_held or post_open:
+                            found_id = str((post_open[0].get("id") if post_open else "") or "")
+                            found_cid = str((post_open[0].get("client_order_id") if post_open else "") or "")
+                            return True, f"Reconciled ambiguous bracket outcome for {sym}; order already live on Alpaca.", {
+                                "alpaca_order_id": found_id,
+                                "alpaca_client_order_id": found_cid,
+                                "broker_sync_status": "SYNCED",
+                                "reconciled_from_ambiguous": True,
+                            }
+                    except Exception as recon_exc:
+                        err = (
+                            f"Ambiguous bracket error ({bracket_msg}) and reconciliation check failed ({recon_exc}); "
+                            "halted fallback to prevent duplicate order."
+                        )
+                        return False, err, {
+                            "broker_sync_status": "OUTCOME_UNKNOWN",
+                            "outcome": "unknown",
+                            "broker_sync_error": err,
+                        }
                 logger.warning("Alpaca bracket failed for %s (%s); falling back to market + standalone stop.", sym, bracket_msg)
 
             ok_m, msg_m, ord_m = ap.submit_order(

@@ -42,6 +42,17 @@ The system operates as an autonomous committee of specialized agents:
 - **Crypto & 24/7 Derivatives Agent (`agents/crypto_derivatives_agent.py`, `agents/crypto_derivatives_agent.md`):** Perpetual funding rates (8h carry & compound APY), cash-and-carry basis arbitrage, 24/7 liquidation cascade modeling, and margin buffer distance.
 - **Cross-Asset Risk Officer (`agents/cross_asset_risk_officer.py`, `agents/cross_asset_risk_officer.md`):** Chief Risk Officer gatekeeper computing Parametric VaR (95%/99%), Expected Shortfall ($CVaR$), black-swan crisis stress simulations (2008 GFC, 2020 Covid, 2022 Fed Rate Spikes), and centralizing the master Red Flags Registry.
 
+### 🇮🇳 Zerodha Kite CLI, Hybrid Indian Markets & AutoPortfolioManager Safety Boundaries
+- **KiteCLIClient (`tools/kite_cli_client.py`, `.agents/skills/kite/SKILL.md`):** Guarded Python wrapper around Zerodha's official `kite` CLI (`--json` mode, `stdin=DEVNULL`, never calls `auth login` or `tui`, never reads/prints `config.json` or `KITE_ACCESS_TOKEN`). Dry-run by default (`--dry-run`) on every write; live `--confirm` requires kill-switch clear + triple-lock `validate_trading_mode_guard` + `"outcome": "unknown"` non-retry handling + HMAC `ProvenanceLedger` receipts.
+- **HybridIndiaMarketService & KiteMarketProvider (`tools/india_market.py`, `terminal/providers/kite_feed.py`):** 24/7 Indian market layer (NSE/BSE/NFO/BFO/MCX/CDS) that uses live Kite depth/option chains when signed in and automatically falls back to `yfinance` (`.NS`/`.BO`) + offline instrument search when the daily ~06:00 IST Kite session is inactive.
+- **Meridian UI, Terminal & MCP Extensions (`views/india_kite_tab.py`, `dashboard.py`, `terminal/server.py`, `terminal/static/*`, `connectors/mcp_server.py`):** Dedicated **Indian Markets & Kite** Streamlit tab, 6 read-only/dry-run MCP tools (`kite_doctor_status`, `india_market_quote`, `kite_search_instruments`, `kite_portfolio_snapshot`, `kite_option_chain`, `kite_order_dry_run`), and Meridian Terminal `US / ALPACA` vs `IN / KITE` toggle with `1`–`5` workspace shortcuts, `Ctrl+K`/`/` command palette, 5-level depth ladder, and strictly dry-run `/api/india/order-preview`.
+- **US AutoPortfolioManager Isolation & Kite-Derived Safety Upgrades (`tools/auto_portfolio_manager.py`):**
+  1. **Strict Market Isolation:** `_is_us_tradable_symbol()` and `_mirror_open_to_alpaca_with_meta()` explicitly reject Indian/Kite symbols (`NSE:*`, `BSE:*`, `NFO:*`, `*.NS`, `*.BO`, `^NSEI`) so US AutoPilot and Alpaca Paper never get confused or stuck on Indian tickers.
+  2. **Pre-Flight Local Validation (`validate_order_preflight`):** Validates symbol boundary, positive integer quantity, finite prices, and bracket SL/TP ordering locally before touching any broker API.
+  3. **Dry-Run Preview Mode (`AutoPilotConfig.dry_run_mode`):** Runs full screening, risk checks, and pre-flight validation and logs structured `DRY_RUN_PREVIEW` payloads without submitting orders.
+  4. **Ambiguous-Outcome Reconciliation (`_is_ambiguous_broker_error`):** If an Alpaca bracket call fails with timeout/connection/5xx, AutoPortfolioManager re-checks `get_positions()` and `get_orders(status="open")` BEFORE falling back to a standalone market order, preventing duplicate live/paper fills.
+  5. **Unified Health Check (`AutoPortfolioManager.broker_doctor()`):** Reports US Alpaca Paper health, kill-switch state, US market clock, `dry_run_mode`, and read-only India/Kite status in one redacted payload.
+
 ---
 
 ## 3. NVIDIA Optimization & Simulation Suite

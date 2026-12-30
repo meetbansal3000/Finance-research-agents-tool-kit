@@ -49,6 +49,9 @@ try:
 except ImportError:  # pragma: no cover - optional until Phase 10A lands
     PaperShadowEvaluator = None  # type: ignore[assignment]
 
+KiteCLIClient: Any = None
+HybridIndiaMarketService: Any = None
+
 _ORIG_DEPS: Dict[str, Any] = {
     "SQLiteTTLCache": SQLiteTTLCache,
     "get_terminal_config": get_terminal_config,
@@ -60,6 +63,8 @@ _ORIG_DEPS: Dict[str, Any] = {
     "ResearchBridge": ResearchBridge,
     "evaluate_promotion_scorecard": evaluate_promotion_scorecard,
     "PaperShadowEvaluator": PaperShadowEvaluator,
+    "KiteCLIClient": KiteCLIClient,
+    "HybridIndiaMarketService": HybridIndiaMarketService,
 }
 
 READ_ONLY_MERIDIAN_TOOLS = (
@@ -69,6 +74,11 @@ READ_ONLY_MERIDIAN_TOOLS = (
     "meridian_get_macro_snapshot",
     "meridian_get_research_signal",
     "meridian_get_promotion_scorecard",
+    "kite_doctor_status",
+    "india_market_quote",
+    "kite_search_instruments",
+    "kite_portfolio_snapshot",
+    "kite_option_chain",
 )
 
 
@@ -579,6 +589,164 @@ MCP_TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {}
+        }
+    },
+    {
+        "name": "kite_doctor_status",
+        "description": "Strictly read-only health check of the Zerodha Kite CLI installation, session state, active market mode (Live Kite vs 24/7 Fallback), and IST market clock. Credentials and config paths are strictly redacted.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "no_live": {
+                    "type": "boolean",
+                    "description": "If true, skip live /user/margins ping and check local session presence only (default: false).",
+                    "default": False
+                }
+            }
+        }
+    },
+    {
+        "name": "india_market_quote",
+        "description": "Strictly read-only 24/7 Indian equity/index quote in INR via HybridIndiaMarketService (uses live Zerodha Kite when authenticated, else automatic yfinance NSE/BSE fallback).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "symbol": {
+                    "type": "string",
+                    "description": "Indian ticker symbol (e.g. 'NSE:RELIANCE', 'TCS.NS', 'NSE:NIFTY 50', 'RELIANCE')"
+                }
+            },
+            "required": ["symbol"]
+        }
+    },
+    {
+        "name": "kite_search_instruments",
+        "description": "Strictly read-only offline search of Indian NSE/BSE/NFO/BFO/MCX instruments using the local Kite instrument cache with built-in blue-chip NSE catalog fallback.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Search query (company name or tradingsymbol, e.g. 'TCS', 'INFY', 'NIFTY')"
+                },
+                "exchange": {
+                    "type": "string",
+                    "description": "Optional exchange filter ('NSE', 'BSE', 'NFO', 'BFO', 'MCX'; omit or null for all)",
+                    "default": "NSE"
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of matching instruments to return (1-100, default: 20)",
+                    "default": 20
+                }
+            },
+            "required": ["query"]
+        }
+    },
+    {
+        "name": "kite_portfolio_snapshot",
+        "description": "Strictly read-only Zerodha Kite portfolio snapshot in INR: equity/MTF holdings, net/day positions, equity/commodity margins, and mutual fund holdings/SIPs. Degrades gracefully when session is missing or expired.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_mtf_only": {
+                    "type": "boolean",
+                    "description": "Filter holdings to MTF-funded positions only (default: false)",
+                    "default": False
+                },
+                "include_mf": {
+                    "type": "boolean",
+                    "description": "Include Mutual Fund holdings and active SIPs (default: true)",
+                    "default": True
+                }
+            }
+        }
+    },
+    {
+        "name": "kite_option_chain",
+        "description": "Strictly read-only NFO/BFO Indian index & equity option chain with Put-Call Ratio (PCR), strikes, bid/ask, LTP, and open interest around ATM spot.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "underlying": {
+                    "type": "string",
+                    "description": "Option underlying symbol (e.g. 'NIFTY', 'BANKNIFTY', 'FINNIFTY', 'SENSEX')",
+                    "default": "NIFTY"
+                },
+                "expiry": {
+                    "type": "string",
+                    "description": "Optional expiry date (YYYY-MM-DD); defaults to nearest expiry"
+                },
+                "strikes": {
+                    "type": "integer",
+                    "description": "Number of strikes above and below ATM to include (1-30, default: 10)",
+                    "default": 10
+                }
+            },
+            "required": ["underlying"]
+        }
+    },
+    {
+        "name": "kite_order_dry_run",
+        "description": "Strictly DRY-RUN ONLY Zerodha Kite order preview, required margin check, and Indian statutory charge calculator (STT, stamp duty, SEBI, exchange fees, GST). NEVER passes --confirm or submits a live order.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "exchange": {
+                    "type": "string",
+                    "enum": ["NSE", "BSE", "NFO", "BFO", "MCX", "CDS"],
+                    "description": "Indian exchange segment",
+                    "default": "NSE"
+                },
+                "tradingsymbol": {
+                    "type": "string",
+                    "description": "Exchange tradingsymbol (e.g. 'INFY', 'RELIANCE', 'TCS')"
+                },
+                "transaction_type": {
+                    "type": "string",
+                    "enum": ["BUY", "SELL"],
+                    "description": "Order transaction side"
+                },
+                "order_type": {
+                    "type": "string",
+                    "enum": ["MARKET", "LIMIT", "SL", "SL-M"],
+                    "description": "Order type",
+                    "default": "LIMIT"
+                },
+                "quantity": {
+                    "type": "integer",
+                    "description": "Order quantity (shares/units)"
+                },
+                "product": {
+                    "type": "string",
+                    "enum": ["CNC", "MIS", "NRML"],
+                    "description": "Product code (default: 'CNC')",
+                    "default": "CNC"
+                },
+                "price": {
+                    "type": "number",
+                    "description": "Limit price in INR (required for LIMIT/SL)"
+                },
+                "trigger_price": {
+                    "type": "number",
+                    "description": "Trigger price in INR (for SL/SL-M)"
+                },
+                "validity": {
+                    "type": "string",
+                    "description": "Order validity ('DAY' or 'IOC', default: 'DAY')",
+                    "default": "DAY"
+                },
+                "variety": {
+                    "type": "string",
+                    "description": "Order variety ('regular' or 'amo', default: 'regular')",
+                    "default": "regular"
+                },
+                "tag": {
+                    "type": "string",
+                    "description": "Optional order tag"
+                }
+            },
+            "required": ["exchange", "tradingsymbol", "transaction_type", "order_type", "quantity"]
         }
     }
 ]
@@ -1594,6 +1762,455 @@ def handle_meridian_get_promotion_scorecard(
     return scorecard
 
 
+def _get_kite_client_instance() -> Any:
+    """Resolve KiteCLIClient lazily (honoring module-level overrides for tests)."""
+    cls = _resolve_dep("KiteCLIClient", "tools.kite_cli_client", "KiteCLIClient")
+    return cls()
+
+
+def _get_india_market_service_instance(kite_client: Any = None) -> Any:
+    """Resolve HybridIndiaMarketService lazily (honoring module-level overrides for tests)."""
+    cls = _resolve_dep("HybridIndiaMarketService", "tools.india_market", "HybridIndiaMarketService")
+    return cls(kite_client=kite_client)
+
+
+def _is_kite_session_error(exc: Exception) -> bool:
+    err_type = str(getattr(exc, "error_type", "") or "").lower()
+    msg = str(exc or "").lower()
+    return (
+        "missingsession" in err_type
+        or "session" in err_type
+        or "missing session" in msg
+        or "session expired" in msg
+        or "kite auth login" in msg
+    )
+
+
+def handle_kite_doctor_status(no_live: bool = False) -> Dict[str, Any]:
+    """Strictly read-only Kite CLI installation + redacted session check + IST market clock."""
+    try:
+        client = _get_kite_client_instance()
+        installed = bool(client.is_installed())
+        version = client.version() if installed else None
+        doc: Dict[str, Any] = {}
+        if installed:
+            raw_doc = client.doctor(no_live=bool(no_live))
+            if isinstance(raw_doc, dict):
+                doc = raw_doc
+
+        svc = _get_india_market_service_instance(kite_client=client)
+        svc_status = svc.status() if hasattr(svc, "status") else {}
+        if not isinstance(svc_status, dict):
+            svc_status = {}
+
+        session_active = bool(
+            svc_status.get("session_active")
+            if "session_active" in svc_status
+            else doc.get("ok")
+        )
+        ist_market = svc_status.get("ist_market")
+        if not isinstance(ist_market, dict):
+            try:
+                ind_mod = importlib.import_module("tools.india_market")
+                ist_market = ind_mod.is_india_market_open()
+            except Exception:
+                ist_market = {"is_open": False, "session": "UNKNOWN", "ist_time": ""}
+
+        raw_auth = doc.get("auth") if isinstance(doc.get("auth"), dict) else {}
+        redacted_auth = {
+            "user_id_present": bool((raw_auth.get("user_id") or {}).get("present")),
+            "access_token_present": bool((raw_auth.get("access_token") or {}).get("present")),
+            "redacted": True,
+        }
+
+        return _to_jsonable(
+            {
+                "installed": installed,
+                "version": version or doc.get("version"),
+                "session_active": session_active,
+                "mode": "Live Kite" if session_active else "24/7 Public NSE/BSE Fallback",
+                "ist_market": ist_market,
+                "auth": redacted_auth,
+                "api": doc.get("api") if isinstance(doc.get("api"), dict) else {},
+                "setup": list(doc.get("setup") or []),
+                "credentials_redacted": True,
+                "login_hint": "" if session_active else "Run `kite auth login` in your terminal.",
+                "read_only": True,
+            }
+        )
+    except Exception as exc:
+        return {
+            "installed": False,
+            "version": None,
+            "session_active": False,
+            "mode": "24/7 Public NSE/BSE Fallback",
+            "ist_market": {"is_open": False, "session": "UNKNOWN", "ist_time": ""},
+            "auth": {"user_id_present": False, "access_token_present": False, "redacted": True},
+            "api": {},
+            "setup": [],
+            "credentials_redacted": True,
+            "login_hint": "Run `kite auth login` in your terminal.",
+            "warnings": [f"Kite doctor status check failed: {exc}"],
+            "read_only": True,
+        }
+
+
+def handle_india_market_quote(symbol: str) -> Dict[str, Any]:
+    """Strictly read-only hybrid Indian market quote in INR (Live Kite -> yfinance fallback)."""
+    clean_sym = (symbol or "").strip()
+    if not clean_sym:
+        return {
+            "ok": False,
+            "symbol": "",
+            "currency": "INR",
+            "warnings": ["Symbol must not be empty."],
+            "read_only": True,
+        }
+    try:
+        client = _get_kite_client_instance()
+        svc = _get_india_market_service_instance(kite_client=client)
+        quote = svc.get_quote(clean_sym)
+        out = _to_jsonable(quote) if isinstance(quote, dict) else {"raw": _to_jsonable(quote)}
+        out.setdefault("currency", "INR")
+        out["ok"] = out.get("last_price") is not None
+        out["read_only"] = True
+        return out
+    except Exception as exc:
+        return {
+            "ok": False,
+            "symbol": clean_sym,
+            "currency": "INR",
+            "last_price": None,
+            "source": "error",
+            "warnings": [f"Indian market quote unavailable for {clean_sym}: {exc}"],
+            "read_only": True,
+        }
+
+
+def handle_kite_search_instruments(
+    query: str,
+    exchange: Optional[str] = "NSE",
+    limit: int = 20,
+) -> Dict[str, Any]:
+    """Strictly read-only offline instrument search via HybridIndiaMarketService."""
+    clean_q = (query or "").strip()
+    try:
+        safe_limit = max(1, min(int(limit), 100))
+    except (TypeError, ValueError):
+        safe_limit = 20
+    clean_exch = exchange.strip().upper() if isinstance(exchange, str) and exchange.strip() else None
+
+    if not clean_q:
+        return {
+            "query": "",
+            "exchange": clean_exch,
+            "count": 0,
+            "matches": [],
+            "warnings": ["Query must not be empty."],
+            "read_only": True,
+        }
+    try:
+        client = _get_kite_client_instance()
+        svc = _get_india_market_service_instance(kite_client=client)
+        matches = svc.search_instruments(clean_q, exchange=clean_exch, limit=safe_limit) or []
+        json_matches = _to_jsonable(list(matches))
+        return {
+            "query": clean_q,
+            "exchange": clean_exch,
+            "count": len(json_matches),
+            "matches": json_matches,
+            "read_only": True,
+        }
+    except Exception as exc:
+        return {
+            "query": clean_q,
+            "exchange": clean_exch,
+            "count": 0,
+            "matches": [],
+            "warnings": [f"Instrument search unavailable: {exc}"],
+            "read_only": True,
+        }
+
+
+def handle_kite_portfolio_snapshot(
+    include_mtf_only: bool = False,
+    include_mf: bool = True,
+) -> Dict[str, Any]:
+    """Strictly read-only Zerodha Kite holdings, positions, margins, and mutual funds snapshot."""
+    warnings: List[str] = []
+    try:
+        client = _get_kite_client_instance()
+        if not client.is_installed():
+            return {
+                "ok": False,
+                "installed": False,
+                "session_active": False,
+                "needs_login": True,
+                "hint": "Kite CLI is not installed. Install kite CLI and run `kite auth login`.",
+                "currency": "INR",
+                "holdings": [],
+                "positions": {"net": [], "day": []},
+                "margins": {},
+                "mf_holdings": [],
+                "mf_sips": [],
+                "warnings": ["Kite CLI binary not installed."],
+                "read_only": True,
+            }
+
+        holdings: List[Any] = []
+        positions: Dict[str, Any] = {"net": [], "day": []}
+        margins: Dict[str, Any] = {}
+        mf_holdings: List[Any] = []
+        mf_sips: List[Any] = []
+        needs_login = False
+
+        try:
+            holdings = client.get_holdings(mtf_only=bool(include_mtf_only)) or []
+        except Exception as exc:
+            if _is_kite_session_error(exc):
+                needs_login = True
+            warnings.append(f"holdings: {exc}")
+
+        if not needs_login:
+            try:
+                if hasattr(client, "get_positions_raw"):
+                    raw_pos = client.get_positions_raw() or {}
+                    positions = raw_pos if isinstance(raw_pos, dict) else {"net": list(raw_pos), "day": []}
+                else:
+                    positions = {"net": client.get_positions() or [], "day": []}
+            except Exception as exc:
+                if _is_kite_session_error(exc):
+                    needs_login = True
+                warnings.append(f"positions: {exc}")
+
+            try:
+                margins = client.get_margins() or {}
+            except Exception as exc:
+                if _is_kite_session_error(exc):
+                    needs_login = True
+                warnings.append(f"margins: {exc}")
+
+            if include_mf:
+                try:
+                    mf_holdings = client.get_mf_holdings() or []
+                except Exception as exc:
+                    warnings.append(f"mf_holdings: {exc}")
+                try:
+                    mf_sips = client.get_mf_sips() or []
+                except Exception as exc:
+                    warnings.append(f"mf_sips: {exc}")
+
+        if needs_login:
+            return {
+                "ok": False,
+                "installed": True,
+                "session_active": False,
+                "needs_login": True,
+                "hint": "Run `kite auth login` in your terminal to inspect Zerodha portfolio, margins, and mutual funds.",
+                "currency": "INR",
+                "holdings": [],
+                "positions": {"net": [], "day": []},
+                "margins": {},
+                "mf_holdings": [],
+                "mf_sips": [],
+                "warnings": warnings,
+                "read_only": True,
+            }
+
+        return _to_jsonable(
+            {
+                "ok": True,
+                "installed": True,
+                "session_active": True,
+                "needs_login": False,
+                "currency": "INR",
+                "holdings": holdings,
+                "positions": positions,
+                "margins": margins,
+                "mf_holdings": mf_holdings,
+                "mf_sips": mf_sips,
+                "warnings": warnings,
+                "read_only": True,
+            }
+        )
+    except Exception as exc:
+        return {
+            "ok": False,
+            "installed": False,
+            "session_active": False,
+            "needs_login": True,
+            "hint": "Run `kite auth login` in your terminal.",
+            "currency": "INR",
+            "holdings": [],
+            "positions": {"net": [], "day": []},
+            "margins": {},
+            "mf_holdings": [],
+            "mf_sips": [],
+            "warnings": [f"Kite portfolio snapshot unavailable: {exc}"],
+            "read_only": True,
+        }
+
+
+def handle_kite_option_chain(
+    underlying: str = "NIFTY",
+    expiry: Optional[str] = None,
+    strikes: int = 10,
+) -> Dict[str, Any]:
+    """Strictly read-only NFO/BFO option chain + PCR via HybridIndiaMarketService."""
+    clean_und = (underlying or "NIFTY").strip().upper()
+    try:
+        safe_strikes = max(1, min(int(strikes), 30))
+    except (TypeError, ValueError):
+        safe_strikes = 10
+    clean_exp = expiry.strip() if isinstance(expiry, str) and expiry.strip() else None
+
+    try:
+        client = _get_kite_client_instance()
+        svc = _get_india_market_service_instance(kite_client=client)
+        chain = svc.get_option_chain(
+            underlying=clean_und,
+            expiry=clean_exp,
+            strikes=safe_strikes,
+        )
+        out = _to_jsonable(chain) if isinstance(chain, dict) else {"raw": _to_jsonable(chain)}
+        if "ok" not in out:
+            out["ok"] = not bool(out.get("needs_login"))
+        out["read_only"] = True
+        return out
+    except Exception as exc:
+        return {
+            "ok": False,
+            "needs_login": _is_kite_session_error(exc),
+            "underlying": clean_und,
+            "hint": "Run `kite auth login` in your terminal for live NFO/BFO option chains.",
+            "warnings": [f"Option chain unavailable for {clean_und}: {exc}"],
+            "read_only": True,
+        }
+
+
+def handle_kite_order_dry_run(
+    exchange: str,
+    tradingsymbol: str,
+    transaction_type: str,
+    order_type: str,
+    quantity: int,
+    product: str = "CNC",
+    price: Optional[float] = None,
+    trigger_price: Optional[float] = None,
+    validity: str = "DAY",
+    variety: str = "regular",
+    tag: Optional[str] = None,
+    confirm: bool = False,
+) -> Dict[str, Any]:
+    """
+    Strictly DRY-RUN ONLY Zerodha Kite order preview + margin + statutory charge estimation.
+    NEVER invokes submit_order or passes --confirm.
+    """
+    if confirm:
+        return {
+            "ok": False,
+            "dry_run_only": True,
+            "confirmed": False,
+            "error": "Live order execution (--confirm) is strictly forbidden on kite_order_dry_run.",
+        }
+
+    clean_exch = str(exchange or "NSE").strip().upper()
+    clean_sym = str(tradingsymbol or "").strip().upper()
+    clean_tx = str(transaction_type or "BUY").strip().upper()
+    clean_ot = str(order_type or "LIMIT").strip().upper()
+    clean_prod = str(product or "CNC").strip().upper()
+    clean_qty = max(1, int(quantity))
+    clean_var = str(variety or "regular").strip().lower()
+
+    if not clean_sym:
+        return {
+            "ok": False,
+            "dry_run_only": True,
+            "confirmed": False,
+            "error": "tradingsymbol must not be empty.",
+        }
+
+    warnings: List[str] = []
+    preview: Optional[Dict[str, Any]] = None
+    margins: Any = None
+    charges: Any = None
+    needs_login = False
+
+    order_spec: Dict[str, Any] = {
+        "exchange": clean_exch,
+        "tradingsymbol": clean_sym,
+        "transaction_type": clean_tx,
+        "variety": clean_var,
+        "product": clean_prod,
+        "order_type": clean_ot,
+        "quantity": clean_qty,
+        "price": float(price or 0.0),
+        "trigger_price": float(trigger_price or 0.0),
+    }
+
+    try:
+        client = _get_kite_client_instance()
+        try:
+            preview = client.preview_order(
+                exchange=clean_exch,
+                tradingsymbol=clean_sym,
+                transaction_type=clean_tx,
+                order_type=clean_ot,
+                quantity=clean_qty,
+                product=clean_prod,
+                price=float(price) if price is not None and float(price) > 0 else None,
+                trigger_price=float(trigger_price) if trigger_price is not None and float(trigger_price) > 0 else None,
+                validity=validity,
+                variety=clean_var,
+                tag=tag,
+            )
+        except Exception as exc:
+            if _is_kite_session_error(exc):
+                needs_login = True
+            warnings.append(f"preview_order: {exc}")
+
+        try:
+            margins = client.calculate_order_margins([order_spec])
+        except Exception as exc:
+            if _is_kite_session_error(exc):
+                needs_login = True
+            warnings.append(f"calculate_order_margins: {exc}")
+
+        try:
+            charges = client.calculate_order_charges([order_spec])
+        except Exception as exc:
+            if _is_kite_session_error(exc):
+                needs_login = True
+            warnings.append(f"calculate_order_charges: {exc}")
+
+        return _to_jsonable(
+            {
+                "ok": preview is not None,
+                "dry_run_only": True,
+                "confirmed": False,
+                "needs_login": needs_login,
+                "hint": "Run `kite auth login` in your terminal for live margin/charge simulation." if needs_login else "",
+                "order_spec": order_spec,
+                "preview": preview,
+                "margins": margins,
+                "charges": charges,
+                "warnings": warnings,
+            }
+        )
+    except Exception as exc:
+        return {
+            "ok": False,
+            "dry_run_only": True,
+            "confirmed": False,
+            "needs_login": _is_kite_session_error(exc),
+            "order_spec": order_spec,
+            "preview": None,
+            "margins": None,
+            "charges": None,
+            "warnings": [f"Dry-run preview failed: {exc}"],
+        }
+
+
 def dispatch_tool(
     tool_name: str,
     arguments: Dict[str, Any],
@@ -1732,6 +2349,46 @@ def dispatch_tool(
         return handle_meridian_get_promotion_scorecard(
             journal_dir=arguments.get("journal_dir"),
             reports_dir=arguments.get("reports_dir"),
+        )
+    elif tool_name == "kite_doctor_status":
+        return handle_kite_doctor_status(
+            no_live=bool(arguments.get("no_live", False)),
+        )
+    elif tool_name == "india_market_quote":
+        return handle_india_market_quote(
+            symbol=str(arguments.get("symbol", "")),
+        )
+    elif tool_name == "kite_search_instruments":
+        return handle_kite_search_instruments(
+            query=str(arguments.get("query", "")),
+            exchange=arguments.get("exchange", "NSE"),
+            limit=int(arguments.get("limit", 20)),
+        )
+    elif tool_name == "kite_portfolio_snapshot":
+        return handle_kite_portfolio_snapshot(
+            include_mtf_only=bool(arguments.get("include_mtf_only", False)),
+            include_mf=bool(arguments.get("include_mf", True)),
+        )
+    elif tool_name == "kite_option_chain":
+        return handle_kite_option_chain(
+            underlying=str(arguments.get("underlying", "NIFTY")),
+            expiry=arguments.get("expiry"),
+            strikes=int(arguments.get("strikes", 10)),
+        )
+    elif tool_name == "kite_order_dry_run":
+        return handle_kite_order_dry_run(
+            exchange=str(arguments.get("exchange", "NSE")),
+            tradingsymbol=str(arguments.get("tradingsymbol", "")),
+            transaction_type=str(arguments.get("transaction_type", "BUY")),
+            order_type=str(arguments.get("order_type", "LIMIT")),
+            quantity=int(arguments.get("quantity", 1)),
+            product=str(arguments.get("product", "CNC")),
+            price=float(arguments["price"]) if arguments.get("price") is not None else None,
+            trigger_price=float(arguments["trigger_price"]) if arguments.get("trigger_price") is not None else None,
+            validity=str(arguments.get("validity", "DAY")),
+            variety=str(arguments.get("variety", "regular")),
+            tag=arguments.get("tag"),
+            confirm=bool(arguments.get("confirm", False)),
         )
     else:
         raise ValueError(f"Unknown tool '{tool_name}'")
