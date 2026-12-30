@@ -816,3 +816,84 @@ def test_multi_source_news_provider_google_and_yahoo_rss(tmp_path):
     asyncio.run(_run())
     assert len(calls) == 2
 
+
+def test_massive_provider_bars_volumes_news_dividends_and_403(tmp_path: Path):
+    """MassiveProvider fetches consolidated bars, volumes, news, and dividends with SQLite caching."""
+    from terminal.providers.massive_feed import MassiveProvider
+
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        assert request.headers.get("authorization") == "Bearer massive-test-key"
+        if "/v2/aggs/ticker/AAPL/range/" in request.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "status": "OK",
+                    "results": [
+                        {"t": 1798520400000, "o": 344.0, "h": 345.0, "l": 341.0, "c": 343.76, "v": 22997829.0}
+                    ],
+                },
+            )
+        if "/v2/reference/news" in request.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "status": "OK",
+                    "results": [
+                        {
+                            "id": "m-1",
+                            "title": "Apple consolidated volume headline",
+                            "description": "Strong close.",
+                            "article_url": "https://example.local/m-1",
+                            "published_utc": "2026-12-29T20:00:00Z",
+                            "tickers": ["AAPL"],
+                            "publisher": {"name": "GlobeNewswire"},
+                        }
+                    ],
+                },
+            )
+        if "/v3/reference/dividends" in request.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "status": "OK",
+                    "results": [{"ticker": "AAPL", "ex_dividend_date": "2026-11-12", "cash_amount": 0.27}],
+                },
+            )
+        if "/v2/aggs/ticker/FORBIDDEN/" in request.url.path:
+            return httpx.Response(403, json={"status": "NOT_AUTHORIZED"})
+        return httpx.Response(404, json={})
+
+    async def _run():
+        cfg = _make_config(tmp_path)
+        cfg.massive_api_key = "massive-test-key"
+        cache = SQLiteTTLCache(cfg.cache_db)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            prov = MassiveProvider(config=cfg, cache=cache, client=client)
+            bars_res = await prov.get_bars("AAPL", timeframe="1D", limit=50)
+            assert bars_res["source"] == "massive"
+            assert len(bars_res["bars"]) == 1
+            assert bars_res["bars"][0].close == 343.76
+            assert bars_res["bars"][0].volume == 22997829.0
+
+            vols = await prov.get_consolidated_volumes("AAPL", timeframe="1D", limit=50)
+            assert vols["2026-12-29"] == 22997829.0  # served from cached bars
+
+            news_res = await prov.get_news("AAPL", limit=5)
+            assert len(news_res["items"]) == 1
+            assert news_res["items"][0].source == "Massive (GlobeNewswire)"
+
+            div_res = await prov.get_dividends("AAPL", limit=4)
+            assert div_res["enabled"] is True
+            assert div_res["dividends"][0]["cash_amount"] == 0.27
+
+            denied = await prov.get_bars("FORBIDDEN", timeframe="1D", limit=10)
+            assert denied["bars"] == []
+            assert denied["warnings"]
+        cache.close()
+
+    asyncio.run(_run())
+    assert len(calls) == 4  # 1 aggs, 1 news, 1 dividends, 1 forbidden (volumes hit cache)
+

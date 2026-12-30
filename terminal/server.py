@@ -22,6 +22,7 @@ from terminal.providers.alpaca_feed import AlpacaMarketProvider
 from terminal.providers.edgar_provider import EdgarProvider
 from terminal.providers.finnhub_feed import FinnhubProvider
 from terminal.providers.fred_provider import FredProvider
+from terminal.providers.massive_feed import MassiveProvider
 from terminal.providers.multi_news import MultiSourceNewsProvider
 from terminal.research_bridge import ResearchBridge
 
@@ -62,6 +63,7 @@ def create_app(
     fred_provider: Optional[FredProvider] = None,
     alpaca_provider: Optional[AlpacaMarketProvider] = None,
     multi_news_provider: Optional[MultiSourceNewsProvider] = None,
+    massive_provider: Optional[MassiveProvider] = None,
     static_dir: Optional[Path] = None,
 ) -> FastAPI:
     """Create and configure the Meridian Terminal FastAPI application."""
@@ -73,6 +75,9 @@ def create_app(
     finnhub = finnhub_provider or FinnhubProvider(config=cfg, cache=shared_cache)
     edgar = edgar_provider or EdgarProvider(config=cfg, cache=shared_cache)
     fred = fred_provider or FredProvider(config=cfg, cache=shared_cache)
+    massive: Optional[MassiveProvider] = massive_provider
+    if massive is None and alpaca_provider is None and getattr(cfg, "has_massive_key", False):
+        massive = MassiveProvider(config=cfg, cache=shared_cache)
     multi_news: Optional[MultiSourceNewsProvider] = multi_news_provider
     if multi_news is None and alpaca_provider is None and finnhub_provider is None:
         multi_news = MultiSourceNewsProvider(config=cfg, cache=shared_cache)
@@ -81,6 +86,7 @@ def create_app(
         config=cfg,
         cache=shared_cache,
         alpaca_provider=alpaca,
+        massive_provider=massive,
     )
     portfolio_path = Path(cfg.portfolio_file) if getattr(cfg, "portfolio_file", None) else None
     desk = desk_bridge or DeskBridge(portfolio_file=portfolio_path)
@@ -99,7 +105,7 @@ def create_app(
             yield
         finally:
             await hub.stop()
-            for prov in (finnhub, edgar, fred, multi_news):
+            for prov in (finnhub, edgar, fred, massive, multi_news):
                 if prov is None:
                     continue
                 close_fn = getattr(prov, "aclose", None) or getattr(prov, "close", None)
@@ -243,11 +249,17 @@ def create_app(
         ]
         if multi_news is not None:
             tasks.append(_call_maybe_async(multi_news.get_rss_news, sym, limit=limit))
+        if massive is not None:
+            tasks.append(_call_maybe_async(massive.get_news, sym, limit=limit))
 
         results = await asyncio.gather(*tasks, return_exceptions=True)
         alpaca_res = results[0]
         finnhub_res = results[1]
-        rss_res = results[2] if len(results) > 2 else None
+        idx = 2
+        rss_res = results[idx] if multi_news is not None and len(results) > idx else None
+        if multi_news is not None:
+            idx += 1
+        massive_res = results[idx] if massive is not None and len(results) > idx else None
 
         alpaca_items: List[Dict[str, Any]] = []
         if isinstance(alpaca_res, Exception):
@@ -278,6 +290,13 @@ def create_app(
             rss_sources_used = list(rss_res.get("sources_used", []))
             warnings.extend(rss_res.get("warnings", []))
 
+        massive_items: List[Dict[str, Any]] = []
+        if isinstance(massive_res, Exception):
+            warnings.append(f"Massive news unavailable: {massive_res}")
+        elif isinstance(massive_res, dict):
+            massive_items = _to_jsonable(massive_res.get("items", []))
+            warnings.extend(massive_res.get("warnings", []))
+
         finnhub_items = _to_jsonable(bundle.get("news", []))
         tagged_alpaca: List[Dict[str, Any]] = []
         for item in alpaca_items:
@@ -297,10 +316,16 @@ def create_app(
                 tagged = dict(item)
                 tagged.setdefault("provider", tagged.get("source") or "RSS")
                 tagged_rss.append(tagged)
+        tagged_massive: List[Dict[str, Any]] = []
+        for item in massive_items:
+            if isinstance(item, dict):
+                tagged = dict(item)
+                tagged.setdefault("provider", "Massive")
+                tagged_massive.append(tagged)
 
         seen_keys: set[str] = set()
         merged_news: List[Dict[str, Any]] = []
-        for item in [*tagged_alpaca, *tagged_finnhub, *tagged_rss]:
+        for item in [*tagged_alpaca, *tagged_finnhub, *tagged_massive, *tagged_rss]:
             norm_title = " ".join(str(item.get("headline") or item.get("title") or "").lower().split())
             item_url = str(item.get("url") or "").strip()
             item_id = str(item.get("id") or "").strip()
@@ -327,10 +352,13 @@ def create_app(
             sources_used.append("Alpaca News")
         if tagged_finnhub:
             sources_used.append("Finnhub")
+        if tagged_massive:
+            sources_used.append("Massive")
         for rs in rss_sources_used:
             if rs not in sources_used:
                 sources_used.append(rs)
 
+        massive_enabled = bool(massive is not None and getattr(cfg, "has_massive_key", False))
         eps_list = bundle.get("eps_surprises", bundle.get("earnings_surprises", []))
         return {
             "symbol": sym,
@@ -341,15 +369,34 @@ def create_app(
             "recommendations": bundle.get("recommendations", []),
             "alpaca_enabled": alpaca_enabled,
             "finnhub_enabled": finnhub_enabled,
+            "massive_enabled": massive_enabled,
             "sources_used": sources_used,
             "providers": {
                 "alpaca": alpaca_enabled,
                 "finnhub": finnhub_enabled,
+                "massive": massive_enabled,
                 "google_news": "Google News" in rss_sources_used,
                 "yahoo_finance": "Yahoo Finance" in rss_sources_used,
             },
             "warnings": warnings,
         }
+
+    @fastapi_app.get("/api/dividends/{symbol:path}")
+    async def api_dividends(
+        symbol: str,
+        limit: int = Query(default=12, ge=1, le=100),
+    ) -> Any:
+        sym = normalize_symbol(symbol)
+        if massive is None:
+            return {
+                "symbol": sym,
+                "dividends": [],
+                "warnings": ["Massive API key not configured (MASSIVE_API_KEY)"],
+                "enabled": False,
+                "source": "massive",
+            }
+        result = await _call_maybe_async(massive.get_dividends, sym, limit=limit)
+        return _to_jsonable(result)
 
     @fastapi_app.get("/api/macro")
     async def api_macro() -> Any:

@@ -288,6 +288,7 @@ class MarketHub:
         cache: Optional[SQLiteTTLCache] = None,
         alpaca_provider: Optional[AlpacaMarketProvider] = None,
         stream_client: Optional[AlpacaStreamClient] = None,
+        massive_provider: Optional[Any] = None,
         sim_interval: float = 0.1,
     ) -> None:
         self.config = config or get_config()
@@ -298,6 +299,7 @@ class MarketHub:
             config=self.config,
             cache=self.cache,
         )
+        self.massive_provider = massive_provider
         self.stream_client = stream_client
         self.aggregator = LiveBarAggregator()
         self._sim_interval = max(0.02, float(sim_interval))
@@ -795,7 +797,14 @@ class MarketHub:
 
         async def _warm() -> None:
             try:
-                vols = await asyncio.to_thread(_fetch_yf_consolidated_volumes, symbol, timeframe)
+                vols: Dict[str, float] = {}
+                if self.massive_provider is not None and getattr(self.config, "has_massive_key", False):
+                    try:
+                        vols = await self.massive_provider.get_consolidated_volumes(symbol, timeframe=timeframe)
+                    except Exception as exc:
+                        logger.debug("Massive consolidated volume fetch failed for %s (%s): %s", symbol, timeframe, exc)
+                if not vols:
+                    vols = await asyncio.to_thread(_fetch_yf_consolidated_volumes, symbol, timeframe)
                 ttl = 300 if timeframe == "1D" else 3600
                 self.cache.set(cache_key, vols if vols else {"__empty__": 0.0}, ttl_seconds=ttl if vols else 120)
             except Exception as exc:

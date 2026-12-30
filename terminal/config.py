@@ -87,6 +87,7 @@ class TerminalConfig:
     alpaca_secret_key: str = ""
     finnhub_api_key: str = ""
     fred_api_key: str = ""
+    massive_api_key: str = ""
 
     sim_mode: bool = False
     portfolio_file: Optional[Path] = None
@@ -97,6 +98,7 @@ class TerminalConfig:
     fred_ttl: int = 43200
     news_ttl: int = 120
     finnhub_ttl: int = 300
+    massive_ttl: int = 300
 
     # Rate limits (requests per minute / burst capacity)
     alpaca_rpm: int = 180
@@ -107,10 +109,13 @@ class TerminalConfig:
     edgar_burst: int = 4
     fred_rpm: int = 60
     fred_burst: int = 10
+    massive_rpm: int = 5
+    massive_burst: int = 5
 
     # Upstream endpoints
     alpaca_data_base_url: str = "https://data.alpaca.markets"
     alpaca_stream_base_url: str = "wss://stream.data.alpaca.markets"
+    massive_base_url: str = "https://api.massive.com"
     deep_researcher_url: str = DEFAULT_DEEP_RESEARCHER_URL
     deep_researcher_timeout: float = DEFAULT_DEEP_RESEARCHER_TIMEOUT
 
@@ -126,6 +131,10 @@ class TerminalConfig:
     def has_fred_key(self) -> bool:
         return bool(self.fred_api_key)
 
+    @property
+    def has_massive_key(self) -> bool:
+        return bool(self.massive_api_key)
+
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)
         data["repo_root"] = str(self.repo_root)
@@ -136,6 +145,7 @@ class TerminalConfig:
         data["alpaca_secret_key"] = "***" if self.alpaca_secret_key else ""
         data["finnhub_api_key"] = "***" if self.finnhub_api_key else ""
         data["fred_api_key"] = "***" if self.fred_api_key else ""
+        data["massive_api_key"] = "***" if self.massive_api_key else ""
         return data
 
 
@@ -166,6 +176,7 @@ def get_config() -> TerminalConfig:
     alpaca_secret_key = (os.getenv("ALPACA_SECRET_KEY") or os.getenv("APCA_API_SECRET_KEY") or "").strip()
     finnhub_api_key = (os.getenv("FINNHUB_API_KEY") or "").strip()
     fred_api_key = (os.getenv("FRED_API_KEY") or "").strip()
+    massive_api_key = (os.getenv("MASSIVE_API_KEY") or "").strip()
     sim_mode = _parse_bool(os.getenv("MERIDIAN_TERMINAL_SIM"), default=False)
 
     raw_portfolio = (os.getenv("MERIDIAN_PORTFOLIO_FILE") or "").strip()
@@ -195,6 +206,7 @@ def get_config() -> TerminalConfig:
         alpaca_secret_key=alpaca_secret_key,
         finnhub_api_key=finnhub_api_key,
         fred_api_key=fred_api_key,
+        massive_api_key=massive_api_key,
         sim_mode=sim_mode,
         portfolio_file=portfolio_file,
         edgar_statements_ttl=_parse_int(os.getenv("TERMINAL_EDGAR_STATEMENTS_TTL"), 86400),
@@ -202,6 +214,7 @@ def get_config() -> TerminalConfig:
         fred_ttl=_parse_int(os.getenv("TERMINAL_FRED_TTL"), 43200),
         news_ttl=_parse_int(os.getenv("TERMINAL_NEWS_TTL"), 120),
         finnhub_ttl=_parse_int(os.getenv("TERMINAL_FINNHUB_TTL"), 300),
+        massive_ttl=_parse_int(os.getenv("TERMINAL_MASSIVE_TTL"), 300),
         alpaca_rpm=_parse_int(os.getenv("TERMINAL_ALPACA_RPM"), 180),
         alpaca_burst=_parse_int(os.getenv("TERMINAL_ALPACA_BURST"), 20),
         finnhub_rpm=_parse_int(os.getenv("TERMINAL_FINNHUB_RPM"), 55),
@@ -210,10 +223,13 @@ def get_config() -> TerminalConfig:
         edgar_burst=_parse_int(os.getenv("TERMINAL_EDGAR_BURST"), 4),
         fred_rpm=_parse_int(os.getenv("TERMINAL_FRED_RPM"), 60),
         fred_burst=_parse_int(os.getenv("TERMINAL_FRED_BURST"), 10),
+        massive_rpm=_parse_int(os.getenv("TERMINAL_MASSIVE_RPM"), 5),
+        massive_burst=_parse_int(os.getenv("TERMINAL_MASSIVE_BURST"), 5),
         alpaca_data_base_url=(os.getenv("ALPACA_DATA_BASE_URL") or "https://data.alpaca.markets").strip().rstrip("/"),
         alpaca_stream_base_url=(
             os.getenv("ALPACA_STREAM_BASE_URL") or "wss://stream.data.alpaca.markets"
         ).strip().rstrip("/"),
+        massive_base_url=(os.getenv("MASSIVE_BASE_URL") or "https://api.massive.com").strip().rstrip("/"),
         deep_researcher_url=deep_researcher_url,
         deep_researcher_timeout=deep_researcher_timeout,
     )

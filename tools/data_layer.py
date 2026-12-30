@@ -283,6 +283,7 @@ class TokenBucketRateLimiter:
             "yfinance": 0.15,
             "SEC_EDGAR": 0.10,
             "Finnhub": 1.05,
+            "Massive": 0.25,
             "FMP": 12.0,
             "Alpha_Vantage": 15.0
         }
@@ -514,6 +515,7 @@ class DataLayer:
         self.ua = os.getenv("SEC_EDGAR_USER_AGENT", "ResearchAnalyst research@example.com")
         self.fmp_key = os.getenv("FMP_API_KEY")
         self.finnhub_key = os.getenv("FINNHUB_API_KEY")
+        self.massive_key = os.getenv("MASSIVE_API_KEY")
         self.alpha_key = os.getenv("ALPHA_VANTAGE_API_KEY")
         self.fred_key = os.getenv("FRED_API_KEY")
 
@@ -574,7 +576,21 @@ class DataLayer:
             except Exception as e:
                 errors.append(f"Finnhub failed: {e}")
 
-        # Step 3: FMP (Backup 2)
+        # Step 2.5: Massive Consolidated Prev Close (Backup 2)
+        if self.massive_key and "." not in ticker:
+            try:
+                self.limiter.wait_if_needed("Massive")
+                res = self._fetch_massive_quote(ticker)
+                if res and res.get("price") is not None:
+                    self.cache.set(cache_key, res, self.ttl_quotes)
+                    l_id = None
+                    if ledger:
+                        l_id = self._record_quote_in_ledger(ledger, ticker, res, source="Massive Consolidated Prev Close API")
+                    return {**res, "cached": False, "cached_at": res.get("timestamp"), "cache_age_seconds": 0.0, "ledger_id": l_id}
+            except Exception as e:
+                errors.append(f"Massive failed: {e}")
+
+        # Step 3: FMP (Backup 3)
         if self.fmp_key:
             try:
                 self.limiter.wait_if_needed("FMP")
@@ -615,6 +631,8 @@ class DataLayer:
             return "Yahoo Finance Market Quote"
         if "finnhub" in low:
             return "Finnhub Quote API"
+        if "massive" in low:
+            return "Massive Consolidated Prev Close API"
         if "fmp" in low:
             return "Financial Modeling Prep Quote API"
         if "alpha vantage" in low:
@@ -754,6 +772,36 @@ class DataLayer:
             "market_cap": None,
             "source": "Finnhub",
             "timestamp": datetime.datetime.now().isoformat()
+        }
+
+    def _fetch_massive_quote(self, ticker: str) -> Dict[str, Any]:
+        """Fetch previous consolidated close bar from Massive `/v2/aggs/ticker/{sym}/prev`."""
+        clean_sym = ticker.strip().upper().replace(".", "-")
+        url = f"https://api.massive.com/v2/aggs/ticker/{clean_sym}/prev"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Authorization": f"Bearer {self.massive_key}",
+                "Accept": "application/json",
+                "User-Agent": self.ua,
+            },
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        results = data.get("results") or []
+        if not results or not isinstance(results[0], dict):
+            raise ValueError(f"Massive returned no prev-close bar for {clean_sym}")
+        p = results[0].get("c")
+        if p is None or float(p) <= 0.0:
+            raise ValueError(f"Massive returned invalid close price for {clean_sym}")
+        return {
+            "ticker": ticker,
+            "price": float(p),
+            "currency": "USD",
+            "shares_outstanding": None,
+            "market_cap": None,
+            "source": "Massive",
+            "timestamp": datetime.datetime.now().isoformat(),
         }
 
     def _fetch_fmp_quote(self, ticker: str) -> Dict[str, Any]:

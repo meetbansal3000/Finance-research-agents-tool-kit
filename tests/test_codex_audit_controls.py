@@ -422,3 +422,37 @@ def test_ledger_thread_safe_recording_and_atomic_sidecar(tmp_path, monkeypatch):
     assert len(loaded.entries) == 24
     assert all(loaded.verify_entry_integrity(lid) for lid in ids)
     assert os.path.isfile(sidecar)
+
+
+def test_data_layer_massive_prev_close_fallback(tmp_path, monkeypatch):
+    """DataLayer.get_quote falls back to Massive prev-close when primary sources fail."""
+    dl = DataLayer()
+    dl.cache = DiskCache(cache_dir=str(tmp_path / "massive_dl_cache"))
+    dl.limiter = TokenBucketRateLimiter(cache_dir=dl.cache.cache_dir)
+    dl.limiter.min_intervals["Massive"] = 0.0
+    dl.finnhub_key = None
+    dl.fmp_key = None
+    dl.alpha_key = None
+    dl.massive_key = "test-massive-key"
+
+    monkeypatch.setattr(dl, "_fetch_yfinance_quote", lambda sym: (_ for _ in ()).throw(RuntimeError("yf down")))
+    monkeypatch.setattr(
+        dl,
+        "_fetch_massive_quote",
+        lambda sym: {
+            "ticker": sym,
+            "price": 343.76,
+            "currency": "USD",
+            "shares_outstanding": None,
+            "market_cap": None,
+            "source": "Massive",
+            "timestamp": "2026-12-29T20:00:00",
+        },
+    )
+
+    ledger = ProvenanceLedger(run_id="massive_fallback")
+    q = dl.get_quote("AAPL", ledger=ledger)
+    assert q["price"] == 343.76
+    assert q["source"] == "Massive"
+    assert q["ledger_id"] is not None
+    assert dl._ledger_source_label("Massive") == "Massive Consolidated Prev Close API"
