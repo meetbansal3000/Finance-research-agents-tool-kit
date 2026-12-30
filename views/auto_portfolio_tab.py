@@ -27,9 +27,7 @@ from tools.auto_portfolio_manager import (
     AutoPortfolioManager,
     clear_chart_cache,
     get_auto_pilot_paths,
-    is_indian_market_open,
     is_market_open,
-    is_us_market_open,
     load_fast_daemon_status,
     read_recent_auto_logs,
 )

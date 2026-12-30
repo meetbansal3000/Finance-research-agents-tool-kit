@@ -8,8 +8,6 @@ import httpx
 
 from terminal.providers.multi_news import MultiSourceNewsProvider
 from tools.google_news_scraper import (
-    Article,
-    GoogleNewsScraper,
     classify_catalysts,
     extract_tickers_from_text,
     get_cached_market_news_intel,
