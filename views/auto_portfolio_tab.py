@@ -26,6 +26,9 @@ from tools.auto_portfolio_manager import (
     AutoPilotConfig,
     AutoPortfolioManager,
     clear_chart_cache,
+    get_auto_pilot_paths,
+    is_indian_market_open,
+    is_market_open,
     is_us_market_open,
     load_fast_daemon_status,
     read_recent_auto_logs,
@@ -63,12 +66,14 @@ def _is_pid_alive(pid: Optional[int]) -> bool:
         return False
 
 
-def _start_fast_daemon() -> Tuple[bool, str]:
+def _start_fast_daemon(market_region: str = "US") -> Tuple[bool, str]:
+    reg = (market_region or "US").strip().upper()
+    stop_flag = get_auto_pilot_paths(reg)["daemon_stop_flag_path"]
     if not os.path.isfile(_DAEMON_SCRIPT):
         return False, f"Daemon script missing: {_DAEMON_SCRIPT}"
-    if os.path.isfile(_DAEMON_STOP_FLAG):
+    if os.path.isfile(stop_flag):
         try:
-            os.remove(_DAEMON_STOP_FLAG)
+            os.remove(stop_flag)
         except Exception:
             pass
     if os.name == "nt":
@@ -88,18 +93,20 @@ def _start_fast_daemon() -> Tuple[bool, str]:
     else:
         kwargs["start_new_session"] = True
     proc = subprocess.Popen(
-        [py_exe, _DAEMON_SCRIPT],
+        [py_exe, _DAEMON_SCRIPT, "--region", reg],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         **kwargs,
     )
-    return True, f"Started Fast Risk Daemon (PID {proc.pid})"
+    return True, f"Started {reg} Fast Risk Daemon (PID {proc.pid})"
 
 
-def _stop_fast_daemon() -> None:
-    os.makedirs(os.path.dirname(_DAEMON_STOP_FLAG), exist_ok=True)
-    with open(_DAEMON_STOP_FLAG, "w", encoding="utf-8") as f:
+def _stop_fast_daemon(market_region: str = "US") -> None:
+    reg = (market_region or "US").strip().upper()
+    stop_flag = get_auto_pilot_paths(reg)["daemon_stop_flag_path"]
+    os.makedirs(os.path.dirname(stop_flag), exist_ok=True)
+    with open(stop_flag, "w", encoding="utf-8") as f:
         f.write("stop\n")
 
 
@@ -359,7 +366,7 @@ def _build_position_chart(
         xaxis_rangeslider_visible=False,
         legend=dict(orientation="h", yanchor="top", y=-0.12, x=0.5, xanchor="center"),
     )
-    fig.update_yaxes(title_text="Price ($)", row=1, col=1)
+    fig.update_yaxes(title_text="Price", row=1, col=1)
     fig.update_yaxes(title_text="RSI", range=[10, 95], row=2, col=1)
     return fig
 
@@ -376,6 +383,8 @@ def _render_live_monitor_body(
     should_run_auto = bool((cfg.enabled and not daemon_alive) or force_manual_cycle)
     cooldown = 0.0 if (force_manual_cycle or force_fast_tick) else max(10.0, float(cfg.refresh_seconds) * 0.75)
 
+    market_region = (getattr(mgr, "market_region", None) or getattr(cfg, "market_region", "US") or "US").strip().upper()
+    curr_sym = "₹" if market_region == "IN" else "$"
     if force_fast_tick:
         res = mgr.run_fast_tick(
             execute_trades=True,
@@ -384,9 +393,9 @@ def _render_live_monitor_body(
     elif daemon_alive and not force_manual_cycle:
         # Daemon is already running the 1-2s risk loop; read disk state & cached charts cleanly
         pf_state = pe.load_portfolio()
-        d_stat = load_fast_daemon_status()
+        d_stat = load_fast_daemon_status(status_path=get_auto_pilot_paths(market_region)["daemon_status_path"])
         res = {
-            "market_open": d_stat.get("market_open", is_us_market_open()),
+            "market_open": d_stat.get("market_open", is_market_open(market_region)),
             "latency_ms": d_stat.get("last_latency_ms", 0.0),
             "total_equity": pf_state.get("total_equity", 0.0),
             "cash_balance": pf_state.get("cash_balance", 0.0),
@@ -443,7 +452,7 @@ def _render_live_monitor_body(
             "ai_committee": ai_comm,
         }
 
-    market_open = bool(res.get("market_open", is_us_market_open()))
+    market_open = bool(res.get("market_open", is_market_open(market_region)))
     latency_ms = float(res.get("latency_ms", 0.0) or 0.0)
     actions_taken = list(res.get("actions_taken") or [])
     evaluations = list(res.get("evaluations") or [])
@@ -459,26 +468,37 @@ def _render_live_monitor_body(
     dts_lbl = "ENFORCED" if getattr(cfg, "enforce_day_trader_skill", True) else "OFF"
     gs_lbl = "LOCAL TS" if GsQuantBridge().is_available() else "OFFLINE"
     mode_txt = "LIVE AUTO-PILOT ON" if cfg.enabled else "MONITOR ONLY (Auto-Exec Off)"
-    mkt_txt = "US MARKET OPEN" if market_open else ("AFTER-HOURS PAPER ON" if cfg.allow_after_hours_paper else "US MARKET CLOSED")
-    ap_snap_banner = get_alpaca_desk_snapshot()
-    if ap_snap_banner.get("connected"):
-        ap_acct_b = ap_snap_banner.get("account") or {}
-        alpaca_banner_html = (
-            f"🦙 <b>Alpaca Paper:</b> <code style=\"color:#10B981;\">"
-            f"${float(ap_acct_b.get('equity_usd') or 0.0):,.2f} ({html.escape(str(ap_acct_b.get('status') or 'ACTIVE'))})"
-            f"</code>"
-        )
-    elif ap_snap_banner.get("configured"):
-        ap_st_b = html.escape(str((ap_snap_banner.get("account") or {}).get("status") or "OFFLINE"))
-        alpaca_banner_html = f"🦙 <b>Alpaca Paper:</b> <code style=\"color:#F59E0B;\">{ap_st_b}</code>"
+    mkt_prefix = "INDIAN NSE/BSE" if market_region == "IN" else "US MARKET"
+    mkt_txt = f"{mkt_prefix} OPEN" if market_open else ("AFTER-HOURS PAPER ON" if cfg.allow_after_hours_paper else f"{mkt_prefix} CLOSED")
+    if market_region == "IN":
+        from tools.kite_client import KiteClient
+        kc_doc = KiteClient().get_doctor()
+        if kc_doc.get("authenticated"):
+            broker_banner_html = f"🪔 <b>Kite CLI:</b> <code style=\"color:#10B981;\">v{html.escape(str(kc_doc.get('version') or '0.3.1'))} CONNECTED</code>"
+        elif kc_doc.get("installed"):
+            broker_banner_html = "🪔 <b>Kite CLI:</b> <code style=\"color:#F59E0B;\">LOGIN REQUIRED (`kite auth login`)</code>"
+        else:
+            broker_banner_html = "🪔 <b>Kite CLI:</b> <code style=\"color:#94A3B8;\">NOT INSTALLED</code>"
     else:
-        alpaca_banner_html = "🦙 <b>Alpaca Paper:</b> <code style=\"color:#94A3B8;\">NOT CONFIGURED</code>"
+        ap_snap_banner = get_alpaca_desk_snapshot()
+        if ap_snap_banner.get("connected"):
+            ap_acct_b = ap_snap_banner.get("account") or {}
+            broker_banner_html = (
+                f"🦙 <b>Alpaca Paper:</b> <code style=\"color:#10B981;\">"
+                f"${float(ap_acct_b.get('equity_usd') or 0.0):,.2f} ({html.escape(str(ap_acct_b.get('status') or 'ACTIVE'))})"
+                f"</code>"
+            )
+        elif ap_snap_banner.get("configured"):
+            ap_st_b = html.escape(str((ap_snap_banner.get("account") or {}).get("status") or "OFFLINE"))
+            broker_banner_html = f"🦙 <b>Alpaca Paper:</b> <code style=\"color:#F59E0B;\">{ap_st_b}</code>"
+        else:
+            broker_banner_html = "🦙 <b>Alpaca Paper:</b> <code style=\"color:#94A3B8;\">NOT CONFIGURED</code>"
     st.markdown(
         f"""
         <div style="background:rgba(15,23,42,0.85); border:1px solid rgba(16,185,129,0.35); border-radius:8px; padding:8px 14px; margin-bottom:10px; display:flex; justify-content:space-between; flex-wrap:wrap; gap:10px; font-size:0.80rem;">
             <span>🤖 <b>{mode_txt}</b> · <code>{mkt_txt}</code> · 📘 <b>Day-Trader Skill:</b> <code style="color:#F59E0B;">{dts_lbl}</code> · 📐 <b>gs-quant:</b> <code style="color:#A78BFA;">{gs_lbl}</code></span>
             <span>⚡ <b>Cycle:</b> <code style="color:#10B981;">{latency_ms:,.0f} ms</code> · 🎲 <b>MC Kernel:</b> <code style="color:#38BDF8;">{mc_ms:.2f} ms ({cfg.mc_paths:,} paths)</code> · <b>TF:</b> <code>{cfg.chart_interval}</code></span>
-            <span>📊 <b>Equity:</b> <code>${float(res.get('total_equity', 0.0)):,.2f}</code> · <b>Cash:</b> <code>${float(res.get('cash_balance', 0.0)):,.2f}</code> · <b>Unrealized:</b> <code>${float(res.get('unrealized_pnl', 0.0)):+,.2f}</code> · {alpaca_banner_html}</span>
+            <span>📊 <b>Equity:</b> <code>{curr_sym}{float(res.get('total_equity', 0.0)):,.2f}</code> · <b>Cash:</b> <code>{curr_sym}{float(res.get('cash_balance', 0.0)):,.2f}</code> · <b>Unrealized:</b> <code>{curr_sym}{float(res.get('unrealized_pnl', 0.0)):+,.2f}</code> · {broker_banner_html}</span>
         </div>
         """,
         unsafe_allow_html=True,
@@ -535,9 +555,9 @@ def _render_live_monitor_body(
                 "Symbol": ev["display_symbol"],
                 "Class": ev["asset_class"],
                 "Side": ev["side"],
-                "Entry": f"${ev['entry_price']:,.2f}",
-                "Live": f"${ev['current_price']:,.2f}",
-                "P&L ($)": f"{ev['unrealized_pnl']:+,.2f}",
+                "Entry": f"{curr_sym}{ev['entry_price']:,.2f}",
+                "Live": f"{curr_sym}{ev['current_price']:,.2f}",
+                f"P&L ({curr_sym})": f"{ev['unrealized_pnl']:+,.2f}",
                 "P&L (%)": f"{ev['unrealized_pnl_pct']:+.2f}%",
                 "Peak (%)": f"{ev['peak_pnl_pct']:+.2f}%",
                 "To Stop": f"{ev['dist_to_stop_pct']:+.1f}%",
@@ -649,9 +669,9 @@ def _render_live_monitor_body(
                 "Ticker": op["ticker"],
                 "Bias": op["bias"],
                 "Held": "Yes" if op["already_open"] else "No",
-                "Spot": f"${op['spot_price']:,.2f}",
+                "Spot": f"{curr_sym}{op['spot_price']:,.2f}",
                 "MC Win%": f"{float(op.get('mc_prob_profit_pct', op['pop_cf_pct'])):.1f}%",
-                "MC Exp EV": f"${float(op.get('mc_expected_pnl_usd', op['expected_pnl_usd'])):+,.0f}",
+                "MC Exp EV": f"{curr_sym}{float(op.get('mc_expected_pnl_usd', op['expected_pnl_usd'])):+,.0f}",
                 "MC CVaR95": f"{float(op.get('mc_cvar_95_pct', -op['cf_var_99_pct'])):.1f}%",
                 "MC Sharpe": f"{float(op.get('mc_sharpe_est', 0.0)):.2f}",
                 "GS Sharpe": f"{float(op.get('gs_sharpe', 0.0)):.2f}",
@@ -667,18 +687,23 @@ def _render_live_monitor_body(
             })
         st.dataframe(pd.DataFrame(opp_rows), width="stretch", hide_index=True)
 
-        with st.expander("📰 Google News Discovery & AI Committee Due Diligence Feed", expanded=False):
+        news_exp_title = (
+            "📰 Indian Financial News Channels (ET, Moneycontrol, LiveMint, BS, Google News IN)"
+            if market_region == "IN"
+            else "📰 Google News Discovery & AI Committee Due Diligence Feed"
+        )
+        with st.expander(news_exp_title, expanded=False):
             try:
                 from tools.google_news_scraper import get_cached_market_news_intel
-                news_intel = get_cached_market_news_intel(ttl_seconds=900.0)
-                arts = (news_intel.get("articles") or [])[:12]
+                news_intel = get_cached_market_news_intel(ttl_seconds=900.0, region=market_region)
+                arts = (news_intel.get("articles") or [])[:15]
                 disc_t = news_intel.get("discovered_tickers") or []
                 if disc_t:
                     st.caption(f"Discovered Tickers (subject to MC + Technical + AI Committee DD): `{', '.join(disc_t[:15])}`")
                 if arts:
                     n_rows = [
                         {
-                            "Topic": a.get("topic", "BUSINESS"),
+                            "Channel / Topic": a.get("topic", "BUSINESS"),
                             "Tickers": ", ".join(a.get("tickers") or []) or "—",
                             "Sentiment": f"{float(a.get('sentiment_score', 0.0)):+.2f}",
                             "Catalysts": ", ".join(a.get("catalysts") or []) or "—",
@@ -689,7 +714,7 @@ def _render_live_monitor_body(
                     ]
                     st.dataframe(pd.DataFrame(n_rows), width="stretch", hide_index=True)
                 else:
-                    st.info("No cached Google News articles yet. Run a Full Cycle to refresh.")
+                    st.info("No cached news articles yet. Run a Full Cycle to scrape live channels.")
             except Exception as exc:
                 st.warning(f"News feed unavailable: {exc}")
 
@@ -712,12 +737,12 @@ def _render_live_monitor_body(
             pick_obj = next((op for op in approved_candidates if op["ticker"] == chosen_sym), approved_candidates[0])
             with q_col2:
                 deploy_usd = st.number_input(
-                    "Allocation ($)",
+                    f"Allocation ({curr_sym})",
                     min_value=1000.0,
-                    max_value=250000.0,
-                    value=float(min(50000.0, max(5000.0, float(res.get("cash_balance", 50000.0)) * 0.5))),
+                    max_value=2500000.0 if market_region == "IN" else 250000.0,
+                    value=float(min(100000.0 if market_region == "IN" else 50000.0, max(5000.0, float(res.get("cash_balance", 50000.0)) * 0.25))),
                     step=1000.0,
-                    key="ap_deploy_usd",
+                    key=f"ap_deploy_usd_{market_region}",
                 )
             with q_col3:
                 st.write("")
@@ -747,13 +772,20 @@ def _render_live_monitor_body(
                             st.error(msg_b)
 
 
-def render_auto_portfolio_monitor() -> None:
+def render_auto_portfolio_monitor(market_region: Optional[str] = None) -> None:
     """Render the Integrated Auto-Pilot & Chart Monitor section inside My Portfolio & Positions."""
-    pe = get_paper_trading_engine()
-    mgr = AutoPortfolioManager(engine=pe)
+    eff_region = (market_region or st.session_state.get("active_market_region") or "US").strip().upper()
+    if eff_region not in ("US", "IN"):
+        eff_region = "US"
+    pe = get_paper_trading_engine(market_region=eff_region)
+    mgr = AutoPortfolioManager(engine=pe, market_region=eff_region)
     cfg = mgr.get_config()
+    curr_sym = "₹" if eff_region == "IN" else "$"
+    kp = f"_{eff_region}" if eff_region == "IN" else ""
 
-    d_stat = load_fast_daemon_status()
+    reg_paths = get_auto_pilot_paths(eff_region)
+    daemon_status_path = reg_paths["daemon_status_path"]
+    d_stat = load_fast_daemon_status(status_path=daemon_status_path)
     daemon_alive = bool(d_stat.get("running")) and _is_pid_alive(d_stat.get("pid"))
 
     with st.container(border=True):
@@ -761,44 +793,46 @@ def render_auto_portfolio_monitor() -> None:
         d1, d2, d3 = st.columns([3.2, 1.3, 1.3])
         with d1:
             if daemon_alive:
-                d_stream_info = resolve_alpaca_stream_status(
-                    get_alpaca_stream().get_status(),
-                    d_stat,
-                    daemon_alive=daemon_alive,
-                )
-                d_stream_txt = "🟢 LIVE" if d_stream_info["live"] else "⚪ STANDBY"
+                if eff_region == "US":
+                    d_stream_info = resolve_alpaca_stream_status(
+                        get_alpaca_stream().get_status(),
+                        d_stat,
+                        daemon_alive=daemon_alive,
+                    )
+                    d_feed_txt = f"IEX Stream: **{'🟢 LIVE' if d_stream_info['live'] else '⚪ STANDBY'}**"
+                else:
+                    d_feed_txt = "NSE Feed: **🪔 Kite / Yahoo Live**"
                 st.markdown(
-                    f"🟢 **Fast Risk Daemon ACTIVE** (`PID {d_stat.get('pid')}` · "
+                    f"🟢 **{eff_region} Fast Risk Daemon ACTIVE** (`PID {d_stat.get('pid')}` · "
                     f"`{d_stat.get('fast_tick_seconds', cfg.fast_tick_seconds)}s` tick · "
                     f"Last: `{float(d_stat.get('last_latency_ms', 0.0)):,.0f} ms` · "
-                    f"Ticks: `{d_stat.get('ticks', 0)}` · "
-                    f"IEX Stream: **{d_stream_txt}**)"
+                    f"Ticks: `{d_stat.get('ticks', 0)}` · {d_feed_txt})"
                 )
             else:
-                st.markdown("⚪ **Fast Risk Daemon STOPPED** — start it to enforce stops & trailing locks every 2s even when the browser is closed.")
+                st.markdown(f"⚪ **{eff_region} Fast Risk Daemon STOPPED** — start it to enforce stops & trailing locks every 2s even when the browser is closed.")
         with d2:
             if not daemon_alive:
-                if st.button("🚀 Start Fast Daemon", key="ap_btn_start_daemon", type="primary", width="stretch"):
-                    ok_d, msg_d = _start_fast_daemon()
+                if st.button("🚀 Start Fast Daemon", key=f"ap_btn_start_daemon_{eff_region}", type="primary", width="stretch"):
+                    ok_d, msg_d = _start_fast_daemon(market_region=eff_region)
                     if ok_d:
                         st.toast(msg_d, icon="🟢")
                         st.rerun()
                     else:
                         st.error(msg_d)
             else:
-                if st.button("⏹ Stop Daemon", key="ap_btn_stop_daemon", width="stretch"):
-                    _stop_fast_daemon()
-                    st.toast("Stopping Fast Risk Daemon...", icon="🟡")
+                if st.button("⏹ Stop Daemon", key=f"ap_btn_stop_daemon_{eff_region}", width="stretch"):
+                    _stop_fast_daemon(market_region=eff_region)
+                    st.toast(f"Stopping {eff_region} Fast Risk Daemon...", icon="🟡")
                     st.rerun()
         with d3:
-            fast_tick_clicked = st.button("⚡ Fast Tick (<1s)", key="ap_btn_fast_tick", width="stretch")
+            fast_tick_clicked = st.button("⚡ Fast Tick (<1s)", key=f"ap_btn_fast_tick_{eff_region}", width="stretch")
 
         c1, c2, c3, c4, c5 = st.columns([1.3, 1.1, 1.1, 1.2, 1.3])
         with c1:
             enabled_val = st.toggle(
                 "🤖 Enable Auto-Pilot",
                 value=cfg.enabled,
-                key="ap_cfg_enabled",
+                key=f"ap_cfg_enabled{kp}",
                 help="Continuously monitor live prices/charts and execute stops, profit-locks, and approved setups.",
             )
         with c2:
@@ -807,91 +841,112 @@ def render_auto_portfolio_monitor() -> None:
                 options=[15, 20, 30, 60],
                 index=[15, 20, 30, 60].index(cfg.refresh_seconds) if cfg.refresh_seconds in (15, 20, 30, 60) else 1,
                 format_func=lambda s: f"Every {s}s",
-                key="ap_cfg_refresh",
+                key=f"ap_cfg_refresh{kp}",
             )
         with c3:
             interval_val = st.selectbox(
                 "Chart Interval",
                 options=["5m", "15m", "1h", "1d"],
                 index=["5m", "15m", "1h", "1d"].index(cfg.chart_interval) if cfg.chart_interval in ("5m", "15m", "1h", "1d") else 1,
-                key="ap_cfg_interval",
+                key=f"ap_cfg_interval{kp}",
             )
         with c4:
             auto_deploy_val = st.toggle(
                 "Auto-Deploy Cash",
                 value=cfg.auto_deploy_cash,
-                key="ap_cfg_deploy",
+                key=f"ap_cfg_deploy{kp}",
             )
         with c5:
             st.write("")
-            run_now_clicked = st.button("⚡ Run Full Cycle", key="ap_btn_run_now", type="primary", width="stretch")
+            run_now_clicked = st.button("⚡ Run Full Cycle", key=f"ap_btn_run_now{kp}", type="primary", width="stretch")
+
+        if eff_region == "IN":
+            from tools.indian_market_intel import INDIA_STRATEGY_PRESETS
+            pr_col1, pr_col2 = st.columns([3.0, 1.2])
+            with pr_col1:
+                preset_key = st.selectbox(
+                    "🇮🇳 Indian Market Strategy Preset",
+                    options=list(INDIA_STRATEGY_PRESETS.keys()),
+                    format_func=lambda k: INDIA_STRATEGY_PRESETS[k]["label"],
+                    key="ap_in_preset_sel",
+                    help="Quickly apply NSE-calibrated stop-loss, trailing lock, timeframe, and INR reserve defaults.",
+                )
+            with pr_col2:
+                st.write("")
+                if st.button("Apply Preset", key="ap_in_apply_preset", width="stretch"):
+                    upd = {**cfg.to_dict(), **INDIA_STRATEGY_PRESETS[preset_key]["overrides"]}
+                    mgr.update_config(AutoPilotConfig.from_dict(upd))
+                    clear_chart_cache()
+                    st.toast(f"Applied {INDIA_STRATEGY_PRESETS[preset_key]['label']}", icon="🇮🇳")
+                    st.rerun()
 
         with st.expander("⚙️ Risk, Profit-Lock, Daemon Cadence & After-Hours Settings", expanded=False):
             r1, r2, r3, r4 = st.columns(4)
             with r1:
-                stop_pct = st.number_input("Equity Stop-Loss (%)", 2.0, 40.0, float(cfg.equity_stop_loss_pct), 0.5, key="ap_r_stop")
-                trail_act = st.number_input("Trailing Lock Trigger (%)", 3.0, 50.0, float(cfg.trailing_activation_pct), 1.0, key="ap_r_tact")
+                stop_pct = st.number_input("Equity Stop-Loss (%)", 2.0, 40.0, float(cfg.equity_stop_loss_pct), 0.5, key=f"ap_r_stop{kp}")
+                trail_act = st.number_input("Trailing Lock Trigger (%)", 3.0, 50.0, float(cfg.trailing_activation_pct), 1.0, key=f"ap_r_tact{kp}")
                 fast_tick_sec = st.selectbox(
                     "Daemon Fast Tick (s)",
                     options=[1, 2, 3, 5],
                     index=[1, 2, 3, 5].index(cfg.fast_tick_seconds) if cfg.fast_tick_seconds in (1, 2, 3, 5) else 1,
-                    key="ap_r_ftick",
+                    key=f"ap_r_ftick{kp}",
                 )
             with r2:
-                tp_pct = st.number_input("Equity Take-Profit (%)", 5.0, 150.0, float(cfg.equity_take_profit_pct), 1.0, key="ap_r_tp")
-                trail_dd = st.number_input("Trailing Pullback (%)", 1.0, 20.0, float(cfg.trailing_drawdown_pct), 0.5, key="ap_r_tdd")
+                tp_pct = st.number_input("Equity Take-Profit (%)", 5.0, 150.0, float(cfg.equity_take_profit_pct), 1.0, key=f"ap_r_tp{kp}")
+                trail_dd = st.number_input("Trailing Pullback (%)", 1.0, 20.0, float(cfg.trailing_drawdown_pct), 0.5, key=f"ap_r_tdd{kp}")
                 slow_scan_sec = st.selectbox(
                     "Daemon Full Scan (s)",
                     options=[30, 60, 120],
                     index=[30, 60, 120].index(cfg.slow_scan_seconds) if cfg.slow_scan_seconds in (30, 60, 120) else 1,
-                    key="ap_r_sscan",
+                    key=f"ap_r_sscan{kp}",
                 )
             with r3:
-                rsi_lock = st.number_input("Overbought RSI Lock", 65.0, 95.0, float(cfg.overbought_rsi), 1.0, key="ap_r_rsi")
-                cash_res = st.number_input("Cash Reserve ($)", 0.0, 500000.0, float(cfg.cash_reserve_usd), 5000.0, key="ap_r_res")
+                rsi_lock = st.number_input("Overbought RSI Lock", 65.0, 95.0, float(cfg.overbought_rsi), 1.0, key=f"ap_r_rsi{kp}")
+                cash_res = st.number_input(f"Cash Reserve ({curr_sym})", 0.0, 5000000.0 if eff_region == "IN" else 500000.0, float(cfg.cash_reserve_usd), 5000.0, key=f"ap_r_res{kp}")
             with r4:
-                after_hrs = st.toggle("Allow Paper Exec After-Hours", value=cfg.allow_after_hours_paper, key="ap_r_afterhrs")
-                trail_on = st.toggle("Enable Trailing Profit Lock", value=cfg.enable_trailing_stop, key="ap_r_trail")
-                brk_exit = st.toggle("Auto-Exit on Chart Breakdown", value=cfg.enable_chart_breakdown_exit, key="ap_r_brk")
-                ai_gate = st.toggle("Enable AI Committee Gate", value=cfg.enable_ai_committee_gate, key="ap_r_aigate")
-                news_disc_on = st.toggle("📰 Google News Discovery (Oxylabs)", value=getattr(cfg, "enable_news_discovery", True), key="ap_r_news_disc")
-                news_dd_on = st.toggle("🔍 News Due Diligence Gate", value=getattr(cfg, "enable_news_due_diligence", True), key="ap_r_news_dd")
+                after_hrs = st.toggle("Allow Paper Exec After-Hours", value=cfg.allow_after_hours_paper, key=f"ap_r_afterhrs{kp}")
+                trail_on = st.toggle("Enable Trailing Profit Lock", value=cfg.enable_trailing_stop, key=f"ap_r_trail{kp}")
+                brk_exit = st.toggle("Auto-Exit on Chart Breakdown", value=cfg.enable_chart_breakdown_exit, key=f"ap_r_brk{kp}")
+                ai_gate = st.toggle("Enable AI Committee Gate", value=cfg.enable_ai_committee_gate, key=f"ap_r_aigate{kp}")
+                news_disc_on = st.toggle("📰 News Discovery (RSS + Google News)", value=getattr(cfg, "enable_news_discovery", True), key=f"ap_r_news_disc{kp}")
+                news_dd_on = st.toggle("🔍 News Due Diligence Gate", value=getattr(cfg, "enable_news_due_diligence", True), key=f"ap_r_news_dd{kp}")
             st.markdown("---")
             mc_c1, mc_c2, mc_c3, mc_c4 = st.columns(4)
             with mc_c1:
-                mc_engine_on = st.toggle("🎲 Zero-Latency MC Decisions", value=cfg.enable_mc_decision_engine, key="ap_r_mc_on")
+                mc_engine_on = st.toggle("🎲 Zero-Latency MC Decisions", value=cfg.enable_mc_decision_engine, key=f"ap_r_mc_on{kp}")
             with mc_c2:
-                mc_fast_invest = st.toggle("⚡ Invest on Fast Tick (~0ms)", value=cfg.mc_fast_tick_invest, key="ap_r_mc_fast")
+                mc_fast_invest = st.toggle("⚡ Invest on Fast Tick (~0ms)", value=cfg.mc_fast_tick_invest, key=f"ap_r_mc_fast{kp}")
             with mc_c3:
-                mc_paths_val = st.selectbox("MC Paths / Ticker", [500, 1000, 2000, 5000], index=[500, 1000, 2000, 5000].index(cfg.mc_paths) if cfg.mc_paths in (500, 1000, 2000, 5000) else 2, key="ap_r_mc_paths")
+                mc_paths_val = st.selectbox("MC Paths / Ticker", [500, 1000, 2000, 5000], index=[500, 1000, 2000, 5000].index(cfg.mc_paths) if cfg.mc_paths in (500, 1000, 2000, 5000) else 2, key=f"ap_r_mc_paths{kp}")
             with mc_c4:
-                mc_min_win = st.number_input("Min MC Win Prob (%)", 45.0, 80.0, float(cfg.mc_min_win_prob_pct), 1.0, key="ap_r_mc_win")
-                allow_short_dep = st.toggle("Allow Auto-Short Setups", value=cfg.allow_short_auto_deploy, key="ap_r_mc_short")
+                mc_min_win = st.number_input("Min MC Win Prob (%)", 45.0, 80.0, float(cfg.mc_min_win_prob_pct), 1.0, key=f"ap_r_mc_win{kp}")
+                allow_short_dep = st.toggle("Allow Auto-Short Setups", value=cfg.allow_short_auto_deploy, key=f"ap_r_mc_short{kp}")
             st.markdown("---")
             ap_c1, ap_c2, ap_c3, ap_c4 = st.columns(4)
             with ap_c1:
-                mirror_alpaca = st.toggle("🦙 Mirror Auto-Pilot to Alpaca", value=cfg.mirror_to_alpaca, key="ap_r_alpaca_mirror")
+                mirror_alpaca = st.toggle("🦙 Mirror Auto-Pilot to Alpaca", value=(False if eff_region == "IN" else cfg.mirror_to_alpaca), disabled=(eff_region == "IN"), key=f"ap_r_alpaca_mirror{kp}")
             with ap_c2:
-                alpaca_brackets = st.toggle("🛡️ Alpaca Bracket Stops", value=cfg.use_alpaca_bracket_orders, key="ap_r_alpaca_bracket")
+                alpaca_brackets = st.toggle("🛡️ Alpaca Bracket Stops", value=(False if eff_region == "IN" else cfg.use_alpaca_bracket_orders), disabled=(eff_region == "IN"), key=f"ap_r_alpaca_bracket{kp}")
             with ap_c3:
-                enforce_dts = st.toggle("📘 Force Day-Trader Skill", value=getattr(cfg, "enforce_day_trader_skill", True), key="ap_r_dts_force")
+                enforce_dts = st.toggle("📘 Force Day-Trader Skill", value=getattr(cfg, "enforce_day_trader_skill", True), key=f"ap_r_dts_force{kp}")
             with ap_c4:
-                dts_min_rr = st.number_input("Day-Trader Min R:R", 1.0, 5.0, float(getattr(cfg, "day_trader_min_rr", 1.5)), 0.1, key="ap_r_dts_rr")
+                dts_min_rr = st.number_input("Day-Trader Min R:R", 1.0, 5.0, float(getattr(cfg, "day_trader_min_rr", 1.5)), 0.1, key=f"ap_r_dts_rr{kp}")
             st.markdown("---")
             dv_c1, dv_c2, dv_c3, dv_c4 = st.columns(4)
             with dv_c1:
-                day_trade_on = st.toggle("⚡ Day-Trading Mode (5m ORB)", value=getattr(cfg, "enable_day_trading_mode", False), key="ap_r_day_trade")
+                day_trade_on = st.toggle("⚡ Day-Trading Mode (5m ORB)", value=getattr(cfg, "enable_day_trading_mode", False), key=f"ap_r_day_trade{kp}")
             with dv_c2:
-                deriv_on = st.toggle("🎯 Derivatives Auto-Deploy (Options)", value=getattr(cfg, "enable_derivatives_auto_deploy", False), key="ap_r_deriv_on")
+                deriv_on = st.toggle("🎯 Derivatives Auto-Deploy (Options)", value=getattr(cfg, "enable_derivatives_auto_deploy", False), disabled=(eff_region == "IN"), key=f"ap_r_deriv_on{kp}")
             with dv_c3:
-                fut_on = st.toggle("🛢️ Futures Auto-Deploy", value=getattr(cfg, "enable_futures_auto_deploy", False), key="ap_r_fut_on")
-                lev_etf_on = st.toggle("🚀 Leveraged ETFs (TQQQ/SOXL)", value=getattr(cfg, "enable_leveraged_etfs", False), key="ap_r_lev_etf")
+                fut_on = st.toggle("🛢️ Futures Auto-Deploy", value=getattr(cfg, "enable_futures_auto_deploy", False), disabled=(eff_region == "IN"), key=f"ap_r_fut_on{kp}")
+                lev_etf_on = st.toggle("🚀 Leveraged ETFs (TQQQ/SOXL)", value=getattr(cfg, "enable_leveraged_etfs", False), disabled=(eff_region == "IN"), key=f"ap_r_lev_etf{kp}")
             with dv_c4:
-                max_lev_val = st.number_input("Max Leverage (x)", 1.0, 4.0, float(getattr(cfg, "max_leverage_ratio", 1.0)), 0.5, key="ap_r_max_lev")
+                max_lev_val = st.number_input("Max Leverage (x)", 1.0, 4.0, float(getattr(cfg, "max_leverage_ratio", 1.0)), 0.5, key=f"ap_r_max_lev{kp}")
 
         period_map = {"5m": "5d", "15m": "5d", "1h": "1mo", "1d": "6mo"}
         cfg_dict = cfg.to_dict()
         cfg_dict.update({
+            "market_region": eff_region,
             "enabled": enabled_val,
             "refresh_seconds": int(refresh_sec),
             "fast_tick_seconds": int(fast_tick_sec),
@@ -908,14 +963,14 @@ def render_auto_portfolio_monitor() -> None:
             "mc_paths": int(mc_paths_val),
             "mc_min_win_prob_pct": float(mc_min_win),
             "allow_short_auto_deploy": bool(allow_short_dep),
-            "mirror_to_alpaca": bool(mirror_alpaca),
-            "use_alpaca_bracket_orders": bool(alpaca_brackets),
+            "mirror_to_alpaca": bool(mirror_alpaca) if eff_region == "US" else False,
+            "use_alpaca_bracket_orders": bool(alpaca_brackets) if eff_region == "US" else False,
             "enforce_day_trader_skill": bool(enforce_dts),
             "day_trader_min_rr": float(dts_min_rr),
             "enable_day_trading_mode": bool(day_trade_on),
-            "enable_derivatives_auto_deploy": bool(deriv_on),
-            "enable_futures_auto_deploy": bool(fut_on),
-            "enable_leveraged_etfs": bool(lev_etf_on),
+            "enable_derivatives_auto_deploy": bool(deriv_on) if eff_region == "US" else False,
+            "enable_futures_auto_deploy": bool(fut_on) if eff_region == "US" else False,
+            "enable_leveraged_etfs": bool(lev_etf_on) if eff_region == "US" else False,
             "max_leverage_ratio": float(max_lev_val),
             "equity_stop_loss_pct": float(stop_pct),
             "equity_take_profit_pct": float(tp_pct),
@@ -937,7 +992,7 @@ def render_auto_portfolio_monitor() -> None:
     if (cfg.enabled or daemon_alive) and hasattr(st, "fragment"):
         @st.fragment(run_every=datetime.timedelta(seconds=int(cfg.refresh_seconds)))
         def _auto_live_fragment() -> None:
-            cur_d = load_fast_daemon_status()
+            cur_d = load_fast_daemon_status(status_path=daemon_status_path)
             cur_alive = bool(cur_d.get("running")) and _is_pid_alive(cur_d.get("pid"))
             _render_live_monitor_body(
                 mgr,
@@ -959,203 +1014,430 @@ def render_auto_portfolio_monitor() -> None:
             daemon_alive=daemon_alive,
         )
 
-    # Alpaca Paper Live Account & Execution Desk
-    ap_client = AlpacaBrokerClient(is_paper=True)
-    with st.expander("🦙 Alpaca Paper Live Account & Server-Side Bracket Desk", expanded=ap_client.is_configured):
-        if not ap_client.is_configured:
-            st.info("Alpaca Paper API credentials not configured (`APCA_API_KEY_ID` / `APCA_API_SECRET_KEY`).")
-        else:
-            ap_snap = get_alpaca_desk_snapshot()
-            ap_acct = ap_snap.get("account") or {}
-            ap_pos = ap_snap.get("positions") or []
-            ap_orders = ap_snap.get("orders") or []
-            d_stat_now = load_fast_daemon_status()
-            daemon_alive_now = bool(d_stat_now.get("running")) and _is_pid_alive(d_stat_now.get("pid"))
-            ap_stream_info = resolve_alpaca_stream_status(
-                get_alpaca_stream().get_status(),
-                d_stat_now,
-                daemon_alive=daemon_alive_now,
-            )
-            if ap_snap.get("error"):
-                st.warning(f"Alpaca Paper API unavailable (graceful fallback): {html.escape(str(ap_snap['error']))}")
-            ak1, ak2, ak3, ak4, ak5 = st.columns(5)
-            ak1.metric("Alpaca Equity", f"${float(ap_acct.get('equity_usd') or 0.0):,.2f}", ap_acct.get("status", ""))
-            ak2.metric("Alpaca Cash", f"${float(ap_acct.get('cash_usd') or 0.0):,.2f}")
-            ak3.metric("Buying Power", f"${float(ap_acct.get('buying_power_usd') or 0.0):,.2f}")
-            ak4.metric("Open Positions", len(ap_pos), f"{len(ap_orders)} open orders")
-            ak5.metric(
-                "IEX Stream",
-                ap_stream_info["label"],
-                f"{ap_stream_info['source_label']} · Mirror: {'ON' if cfg.mirror_to_alpaca else 'OFF'}",
-            )
-            if st.button("🔄 Refresh Alpaca Desk", key="ap_alpaca_refresh_btn"):
-                clear_alpaca_desk_cache()
-                st.rerun()
+    if eff_region == "IN":
+        from tools.kite_client import KiteClient
+        kc = KiteClient()
+        with st.expander("🪔 Zerodha Kite CLI Live Desk, Holdings Sync & Dry-Run Order Preview", expanded=False):
+            _render_kite_desk_controls(pe=pe, kc=kc, key_prefix="ap_kite")
+    else:
+        # Alpaca Paper Live Account & Execution Desk
+        ap_client = AlpacaBrokerClient(is_paper=True)
+        with st.expander("🦙 Alpaca Paper Live Account & Server-Side Bracket Desk", expanded=ap_client.is_configured):
+            if not ap_client.is_configured:
+                st.info("Alpaca Paper API credentials not configured (`APCA_API_KEY_ID` / `APCA_API_SECRET_KEY`).")
+            else:
+                ap_snap = get_alpaca_desk_snapshot()
+                ap_acct = ap_snap.get("account") or {}
+                ap_pos = ap_snap.get("positions") or []
+                ap_orders = ap_snap.get("orders") or []
+                d_stat_now = load_fast_daemon_status()
+                daemon_alive_now = bool(d_stat_now.get("running")) and _is_pid_alive(d_stat_now.get("pid"))
+                ap_stream_info = resolve_alpaca_stream_status(
+                    get_alpaca_stream().get_status(),
+                    d_stat_now,
+                    daemon_alive=daemon_alive_now,
+                )
+                if ap_snap.get("error"):
+                    st.warning(f"Alpaca Paper API unavailable (graceful fallback): {html.escape(str(ap_snap['error']))}")
+                ak1, ak2, ak3, ak4, ak5 = st.columns(5)
+                ak1.metric("Alpaca Equity", f"${float(ap_acct.get('equity_usd') or 0.0):,.2f}", ap_acct.get("status", ""))
+                ak2.metric("Alpaca Cash", f"${float(ap_acct.get('cash_usd') or 0.0):,.2f}")
+                ak3.metric("Buying Power", f"${float(ap_acct.get('buying_power_usd') or 0.0):,.2f}")
+                ak4.metric("Open Positions", len(ap_pos), f"{len(ap_orders)} open orders")
+                ak5.metric(
+                    "IEX Stream",
+                    ap_stream_info["label"],
+                    f"{ap_stream_info['source_label']} · Mirror: {'ON' if cfg.mirror_to_alpaca else 'OFF'}",
+                )
+                if st.button("🔄 Refresh Alpaca Desk", key="ap_alpaca_refresh_btn"):
+                    clear_alpaca_desk_cache()
+                    st.rerun()
 
-            oc1, oc2, oc3, oc4, oc5 = st.columns([1.2, 1.0, 1.0, 1.2, 1.4])
-            with oc1:
-                ap_sym = st.text_input("Alpaca Symbol", value="NVDA", key="ap_alpaca_sym").strip().upper()
-            with oc2:
-                ap_side = st.selectbox("Side", ["BUY", "SELL"], key="ap_alpaca_side")
-            with oc3:
-                ap_qty = st.number_input("Shares", min_value=1, max_value=10000, value=10, step=1, key="ap_alpaca_qty")
-            with oc4:
-                ap_bracket = st.toggle("Bracket SL/TP", value=cfg.use_alpaca_bracket_orders, key="ap_alpaca_brk")
-            with oc5:
-                st.write("")
-                if st.button(f"⚡ Send {ap_side} {ap_sym} to Alpaca", key="ap_alpaca_submit", type="primary", width="stretch"):
-                    snaps = ap_client.get_latest_snapshots([ap_sym])
-                    ref_px = float(snaps.get(ap_sym) or 0.0)
-                    if ap_bracket and ref_px > 0:
-                        if ap_side == "BUY":
-                            sl = round(ref_px * (1.0 - abs(cfg.equity_stop_loss_pct) / 100.0), 2)
-                            tp = round(ref_px * (1.0 + abs(cfg.equity_take_profit_pct) / 100.0), 2)
-                        else:
-                            sl = round(ref_px * (1.0 + abs(cfg.equity_stop_loss_pct) / 100.0), 2)
-                            tp = round(ref_px * (1.0 - abs(cfg.equity_take_profit_pct) / 100.0), 2)
-                        ok_ap, msg_ap, _ = ap_client.submit_order(
-                            symbol=ap_sym,
-                            quantity=float(ap_qty),
-                            side=ap_side,
-                            order_type="market",
-                            time_in_force="day",
-                            order_class="bracket",
-                            take_profit_price=tp,
-                            stop_loss_price=sl,
-                        )
-                    else:
-                        ok_ap, msg_ap, _ = ap_client.submit_order(
-                            symbol=ap_sym,
-                            quantity=float(ap_qty),
-                            side=ap_side,
-                            order_type="market",
-                            time_in_force="day",
-                        )
-                    if ok_ap:
-                        clear_alpaca_desk_cache()
-                        st.toast(msg_ap, icon="🦙")
-                        st.rerun()
-                    else:
-                        st.error(msg_ap)
-
-            if ap_pos:
-                st.markdown("##### 📋 Open Alpaca Paper Positions")
-                st.dataframe(pd.DataFrame(ap_pos), width="stretch", hide_index=True)
-                for p in ap_pos:
-                    pc1, pc2 = st.columns([4.0, 1.2])
-                    with pc1:
-                        st.caption(f"**{p['symbol']}** · {p['side']} {p['quantity']} sh @ `${p['current_price']:,.2f}` · P&L `${p['unrealized_pnl_usd']:+,.2f}` (`{p['unrealized_pnl_pct']:+.2f}%`)")
-                    with pc2:
-                        if st.button(f"🔴 Close {p['symbol']}", key=f"ap_alpaca_close_{p['symbol']}", width="stretch"):
-                            ok_cl, msg_cl, _ = ap_client.close_position(p["symbol"])
-                            if ok_cl:
-                                clear_alpaca_desk_cache()
-                                st.toast(msg_cl, icon="🟢")
-                                st.rerun()
+                oc1, oc2, oc3, oc4, oc5 = st.columns([1.2, 1.0, 1.0, 1.2, 1.4])
+                with oc1:
+                    ap_sym = st.text_input("Alpaca Symbol", value="NVDA", key="ap_alpaca_sym").strip().upper()
+                with oc2:
+                    ap_side = st.selectbox("Side", ["BUY", "SELL"], key="ap_alpaca_side")
+                with oc3:
+                    ap_qty = st.number_input("Shares", min_value=1, max_value=10000, value=10, step=1, key="ap_alpaca_qty")
+                with oc4:
+                    ap_bracket = st.toggle("Bracket SL/TP", value=cfg.use_alpaca_bracket_orders, key="ap_alpaca_brk")
+                with oc5:
+                    st.write("")
+                    if st.button(f"⚡ Send {ap_side} {ap_sym} to Alpaca", key="ap_alpaca_submit", type="primary", width="stretch"):
+                        snaps = ap_client.get_latest_snapshots([ap_sym])
+                        ref_px = float(snaps.get(ap_sym) or 0.0)
+                        if ap_bracket and ref_px > 0:
+                            if ap_side == "BUY":
+                                sl = round(ref_px * (1.0 - abs(cfg.equity_stop_loss_pct) / 100.0), 2)
+                                tp = round(ref_px * (1.0 + abs(cfg.equity_take_profit_pct) / 100.0), 2)
                             else:
-                                st.error(msg_cl)
+                                sl = round(ref_px * (1.0 + abs(cfg.equity_stop_loss_pct) / 100.0), 2)
+                                tp = round(ref_px * (1.0 - abs(cfg.equity_take_profit_pct) / 100.0), 2)
+                            ok_ap, msg_ap, _ = ap_client.submit_order(
+                                symbol=ap_sym,
+                                quantity=float(ap_qty),
+                                side=ap_side,
+                                order_type="market",
+                                time_in_force="day",
+                                order_class="bracket",
+                                take_profit_price=tp,
+                                stop_loss_price=sl,
+                            )
+                        else:
+                            ok_ap, msg_ap, _ = ap_client.submit_order(
+                                symbol=ap_sym,
+                                quantity=float(ap_qty),
+                                side=ap_side,
+                                order_type="market",
+                                time_in_force="day",
+                            )
+                        if ok_ap:
+                            clear_alpaca_desk_cache()
+                            st.toast(msg_ap, icon="🦙")
+                            st.rerun()
+                        else:
+                            st.error(msg_ap)
 
-            if ap_orders:
-                st.markdown("##### 🕒 Open / Queued Alpaca Orders")
-                ord_rows = [
-                    {
-                        "ID": str(o.get("id", ""))[:12],
-                        "Symbol": o.get("symbol"),
-                        "Side": str(o.get("side", "")).upper(),
-                        "Qty": o.get("qty"),
-                        "Type": o.get("type"),
-                        "Class": o.get("order_class", "simple"),
-                        "Status": o.get("status"),
+                if ap_pos:
+                    st.markdown("##### 📋 Open Alpaca Paper Positions")
+                    st.dataframe(pd.DataFrame(ap_pos), width="stretch", hide_index=True)
+                    for p in ap_pos:
+                        pc1, pc2 = st.columns([4.0, 1.2])
+                        with pc1:
+                            st.caption(f"**{p['symbol']}** · {p['side']} {p['quantity']} sh @ `${p['current_price']:,.2f}` · P&L `${p['unrealized_pnl_usd']:+,.2f}` (`{p['unrealized_pnl_pct']:+.2f}%`)")
+                        with pc2:
+                            if st.button(f"🔴 Close {p['symbol']}", key=f"ap_alpaca_close_{p['symbol']}", width="stretch"):
+                                ok_cl, msg_cl, _ = ap_client.close_position(p["symbol"])
+                                if ok_cl:
+                                    clear_alpaca_desk_cache()
+                                    st.toast(msg_cl, icon="🟢")
+                                    st.rerun()
+                                else:
+                                    st.error(msg_cl)
+
+                if ap_orders:
+                    st.markdown("##### 🕒 Open / Queued Alpaca Orders")
+                    ord_rows = [
+                        {
+                            "ID": str(o.get("id", ""))[:12],
+                            "Symbol": o.get("symbol"),
+                            "Side": str(o.get("side", "")).upper(),
+                            "Qty": o.get("qty"),
+                            "Type": o.get("type"),
+                            "Class": o.get("order_class", "simple"),
+                            "Status": o.get("status"),
+                        }
+                        for o in ap_orders
+                    ]
+                    st.dataframe(pd.DataFrame(ord_rows), width="stretch", hide_index=True)
+
+                st.markdown("---")
+                st.markdown("##### 🛡️ 6-Gate Institutional Committee, cuOpt QP & Day-Trader Skill Planner")
+                st.caption("Runs Audited Research Dossiers + ConvictionPipeline + cuOpt PortfolioQPOptimizer + CrossAssetRiskOfficer VaR (<4.0%) + Day-Trader Skill (trader-budget/risk) + ProvenanceLedger.")
+                cg1, cg2, cg3 = st.columns([2.6, 1.2, 1.2])
+                with cg1:
+                    comm_cands_str = st.text_input(
+                        "Committee Universe (comma-separated)",
+                        value="MU, NVDA, META, MSFT, AAPL, GOOGL, AMZN, AVGO, VRTX",
+                        key="ap_comm_cands",
+                    )
+                with cg2:
+                    comm_budget = st.number_input(
+                        "QP Budget ($)",
+                        min_value=1000.0,
+                        max_value=1000000.0,
+                        value=float(max(10000.0, float(ap_acct.get("equity_usd") or 100000.0))),
+                        step=5000.0,
+                        key="ap_comm_budget",
+                    )
+                with cg3:
+                    comm_min_conv = st.number_input("Min Conviction", 40, 95, 60, 5, key="ap_comm_conv")
+
+                cb1, cb2 = st.columns(2)
+                with cb1:
+                    preview_comm_btn = st.button("🔍 Preview 6-Gate Due Diligence & QP (Dry-Run)", key="ap_comm_preview_btn", width="stretch")
+                with cb2:
+                    exec_comm_btn = st.button("🚀 Execute Committee Plan on Alpaca", key="ap_comm_exec_btn", width="stretch")
+
+                if preview_comm_btn or exec_comm_btn:
+                    cand_list = [s.strip().upper() for s in comm_cands_str.split(",") if s.strip()]
+                    with st.spinner("Running 6-Gate Research, Conviction, cuOpt QP & Risk Officer Audit..."):
+                        investor = AlpacaCommitteeInvestor(
+                            broker=ap_client,
+                            budget_usd=float(comm_budget),
+                            min_conviction_score=int(comm_min_conv),
+                        )
+                        comm_rep = investor.run_committee_rebalance(
+                            candidate_tickers=cand_list,
+                            dry_run=bool(preview_comm_btn and not exec_comm_btn),
+                            cancel_unaudited_open_orders=bool(exec_comm_btn),
+                        )
+                    st.session_state["ap_last_committee_report"] = {
+                        "status": comm_rep.status,
+                        "error": comm_rep.error,
+                        "approved": comm_rep.approved_tickers,
+                        "rejected": comm_rep.rejected_tickers,
+                        "order_plans": comm_rep.order_plans,
+                        "risk_gate_passed": comm_rep.risk_gate_passed,
+                        "risk_result": comm_rep.risk_result,
+                        "ledger_ids": comm_rep.ledger_ids,
                     }
-                    for o in ap_orders
-                ]
-                st.dataframe(pd.DataFrame(ord_rows), width="stretch", hide_index=True)
+                    if exec_comm_btn and comm_rep.submitted_orders:
+                        st.toast(f"✅ Submitted {len(comm_rep.submitted_orders)} committee-gated bracket orders!", icon="🦙")
 
-            st.markdown("---")
-            st.markdown("##### 🛡️ 6-Gate Institutional Committee, cuOpt QP & Day-Trader Skill Planner")
-            st.caption("Runs Audited Research Dossiers + ConvictionPipeline + cuOpt PortfolioQPOptimizer + CrossAssetRiskOfficer VaR (<4.0%) + Day-Trader Skill (trader-budget/risk) + ProvenanceLedger.")
-            cg1, cg2, cg3 = st.columns([2.6, 1.2, 1.2])
-            with cg1:
-                comm_cands_str = st.text_input(
-                    "Committee Universe (comma-separated)",
-                    value="MU, NVDA, META, MSFT, AAPL, GOOGL, AMZN, AVGO, VRTX",
-                    key="ap_comm_cands",
-                )
-            with cg2:
-                comm_budget = st.number_input(
-                    "QP Budget ($)",
-                    min_value=1000.0,
-                    max_value=1000000.0,
-                    value=float(max(10000.0, float(ap_acct.get("equity_usd") or 100000.0))),
-                    step=5000.0,
-                    key="ap_comm_budget",
-                )
-            with cg3:
-                comm_min_conv = st.number_input("Min Conviction", 40, 95, 60, 5, key="ap_comm_conv")
-
-            cb1, cb2 = st.columns(2)
-            with cb1:
-                preview_comm_btn = st.button("🔍 Preview 6-Gate Due Diligence & QP (Dry-Run)", key="ap_comm_preview_btn", width="stretch")
-            with cb2:
-                exec_comm_btn = st.button("🚀 Execute Committee Plan on Alpaca", key="ap_comm_exec_btn", width="stretch")
-
-            if preview_comm_btn or exec_comm_btn:
-                cand_list = [s.strip().upper() for s in comm_cands_str.split(",") if s.strip()]
-                with st.spinner("Running 6-Gate Research, Conviction, cuOpt QP & Risk Officer Audit..."):
-                    investor = AlpacaCommitteeInvestor(
-                        broker=ap_client,
-                        budget_usd=float(comm_budget),
-                        min_conviction_score=int(comm_min_conv),
+                saved_comm = st.session_state.get("ap_last_committee_report")
+                if saved_comm:
+                    vm = (saved_comm.get("risk_result") or {}).get("var_metrics") or {}
+                    st.caption(
+                        f"Status: `{saved_comm.get('status')}` · Approved: `{', '.join(saved_comm.get('approved') or []) or 'None'}` · "
+                        f"1D 99% VaR: `{vm.get('var_99_pct', 'N/A')}%` (`{'PASS' if saved_comm.get('risk_gate_passed') else 'FAIL'}`) · "
+                        f"Ledger: `{', '.join(saved_comm.get('ledger_ids') or [])}`"
                     )
-                    comm_rep = investor.run_committee_rebalance(
-                        candidate_tickers=cand_list,
-                        dry_run=bool(preview_comm_btn and not exec_comm_btn),
-                        cancel_unaudited_open_orders=bool(exec_comm_btn),
-                    )
-                st.session_state["ap_last_committee_report"] = {
-                    "status": comm_rep.status,
-                    "error": comm_rep.error,
-                    "approved": comm_rep.approved_tickers,
-                    "rejected": comm_rep.rejected_tickers,
-                    "order_plans": comm_rep.order_plans,
-                    "risk_gate_passed": comm_rep.risk_gate_passed,
-                    "risk_result": comm_rep.risk_result,
-                    "ledger_ids": comm_rep.ledger_ids,
-                }
-                if exec_comm_btn and comm_rep.submitted_orders:
-                    st.toast(f"✅ Submitted {len(comm_rep.submitted_orders)} committee-gated bracket orders!", icon="🦙")
-
-            saved_comm = st.session_state.get("ap_last_committee_report")
-            if saved_comm:
-                vm = (saved_comm.get("risk_result") or {}).get("var_metrics") or {}
-                st.caption(
-                    f"Status: `{saved_comm.get('status')}` · Approved: `{', '.join(saved_comm.get('approved') or []) or 'None'}` · "
-                    f"1D 99% VaR: `{vm.get('var_99_pct', 'N/A')}%` (`{'PASS' if saved_comm.get('risk_gate_passed') else 'FAIL'}`) · "
-                    f"Ledger: `{', '.join(saved_comm.get('ledger_ids') or [])}`"
-                )
-                if saved_comm.get("order_plans"):
-                    st.dataframe(pd.DataFrame(saved_comm["order_plans"]), width="stretch", hide_index=True)
-                if saved_comm.get("rejected"):
-                    with st.expander("Rejected Candidates (Failed Due Diligence Gates)", expanded=False):
-                        for sym, reason in saved_comm["rejected"].items():
-                            st.caption(f"• **{sym}**: {reason}")
+                    if saved_comm.get("order_plans"):
+                        st.dataframe(pd.DataFrame(saved_comm["order_plans"]), width="stretch", hide_index=True)
+                    if saved_comm.get("rejected"):
+                        with st.expander("Rejected Candidates (Failed Due Diligence Gates)", expanded=False):
+                            for sym, reason in saved_comm["rejected"].items():
+                                st.caption(f"• **{sym}**: {reason}")
 
     # Recent Automation Log
     with st.expander("📜 Automation Cycle Audit Log", expanded=False):
-        logs = read_recent_auto_logs(limit=15)
+        logs = read_recent_auto_logs(limit=15, log_path=mgr.log_path)
         if not logs:
             st.caption("No automation cycles logged yet.")
         else:
             log_rows = [
                 {
-                    "Timestamp ET": str(r.get("timestamp_et", ""))[:19],
+                    "Timestamp": str(r.get("timestamp_et", ""))[:19],
                     "Market Open": r.get("market_open", False),
                     "Latency (ms)": r.get("latency_ms", "—"),
-                    "Equity": f"${float(r.get('total_equity', 0.0)):,.2f}",
-                    "Cash": f"${float(r.get('cash_balance', 0.0)):,.2f}",
-                    "Unrealized P&L": f"${float(r.get('unrealized_pnl', 0.0)):+,.2f}",
+                    "Equity": f"{curr_sym}{float(r.get('total_equity', 0.0)):,.2f}",
+                    "Cash": f"{curr_sym}{float(r.get('cash_balance', 0.0)):,.2f}",
+                    "Unrealized P&L": f"{curr_sym}{float(r.get('unrealized_pnl', 0.0)):+,.2f}",
                     "Actions": len(r.get("actions_taken") or []),
                 }
                 for r in logs
             ]
             st.dataframe(pd.DataFrame(log_rows), width="stretch", hide_index=True)
+
+
+def _render_kite_desk_controls(
+    pe: PaperTradingEngine,
+    kc: Any,
+    key_prefix: str = "ap_kite",
+) -> None:
+    """Shared Zerodha Kite session summary, holdings sync, dry-run order preview, and INR capital reset."""
+    from tools.indian_market_intel import sync_kite_holdings_to_indian_paper
+
+    doc = kc.get_doctor()
+    kc1, kc2, kc3, kc4 = st.columns([1.4, 1.4, 1.4, 1.8])
+    kc1.metric("Kite CLI", f"v{doc.get('version') or 'N/A'}", "Installed" if doc.get("installed") else "Missing")
+    kc2.metric("Session", "ACTIVE" if doc.get("authenticated") else "LOGIN NEEDED", "Read/Dry-Run Safe")
+    if doc.get("authenticated"):
+        ok_m, margins_d, _ = kc.get_margins()
+        eq_m = (margins_d.get("equity") or {}) if isinstance(margins_d, dict) else {}
+        avail_m = float((eq_m.get("available") or {}).get("live_balance") or eq_m.get("net") or 0.0)
+        kc3.metric("Kite Equity Margin", f"₹{avail_m:,.2f}" if ok_m else "N/A")
+        with kc4:
+            st.write("")
+            if st.button("📥 Sync Kite Holdings → INR Paper", key=f"{key_prefix}_sync_holdings", width="stretch"):
+                sync_res = sync_kite_holdings_to_indian_paper(engine=pe, kite_client=kc)
+                if sync_res.get("ok"):
+                    st.toast(sync_res.get("message", "Synced!"), icon="🪔")
+                    st.rerun()
+                else:
+                    st.warning(sync_res.get("message", "Sync failed"))
+    else:
+        kc3.metric("Paper Starting Capital", "₹10,00,000.00", "INR Desk")
+        with kc4:
+            st.info("Use the launcher below or run `kite auth login` when live to unlock Kite quotes, holdings, and F&O chains.")
+
+    kd1, kd2, kd3, kd4, kd5 = st.columns([1.3, 0.9, 0.9, 1.0, 1.3])
+    with kd1:
+        k_sym = st.text_input("NSE/BSE Symbol", value="RELIANCE.NS", key=f"{key_prefix}_sym").strip().upper()
+    with kd2:
+        k_side = st.selectbox("Side", ["BUY", "SELL"], key=f"{key_prefix}_side")
+    with kd3:
+        k_qty = st.number_input("Qty", min_value=1, max_value=10000, value=10, step=1, key=f"{key_prefix}_qty")
+    with kd4:
+        k_prod = st.selectbox("Product", ["CNC", "MIS"], key=f"{key_prefix}_prod")
+    with kd5:
+        st.write("")
+        if st.button("🔍 Kite Dry-Run Preview", key=f"{key_prefix}_dryrun_btn", width="stretch"):
+            st.session_state[f"{key_prefix}_dryrun_res"] = kc.preview_order(
+                symbol=k_sym,
+                side=k_side,
+                quantity=int(k_qty),
+                order_type="MARKET",
+                product=k_prod,
+            )
+    if st.session_state.get(f"{key_prefix}_dryrun_res"):
+        st.json(st.session_state[f"{key_prefix}_dryrun_res"])
+
+    cap_r1, cap_r2, cap_r3, cap_r4 = st.columns([2.0, 1.0, 1.0, 1.0])
+    with cap_r1:
+        st.caption("Quick-reset INR Paper Capital (`journal/paper_portfolio_in.json`):")
+    with cap_r2:
+        if st.button("Reset ₹5L", key=f"{key_prefix}_cap_5l", width="stretch"):
+            pe.reset_portfolio(initial_cash=500_000.0, currency="INR")
+            st.rerun()
+    with cap_r3:
+        if st.button("Reset ₹10L", key=f"{key_prefix}_cap_10l", width="stretch"):
+            pe.reset_portfolio(initial_cash=1_000_000.0, currency="INR")
+            st.rerun()
+    with cap_r4:
+        if st.button("Reset ₹25L", key=f"{key_prefix}_cap_25l", width="stretch"):
+            pe.reset_portfolio(initial_cash=2_500_000.0, currency="INR")
+            st.rerun()
+
+
+def render_kite_cli_terminal_tab(
+    pe: PaperTradingEngine,
+    *,
+    key_prefix: str = "kite_tab",
+) -> None:
+    """
+    Dedicated Indian Market tab to launch Zerodha Kite CLI/TUI directly, inspect live
+    Kite work (ticks, holdings, positions, orders), and analyze Nifty/BankNifty F&O option chains.
+    """
+    from tools.kite_client import KiteClient, launch_kite_terminal
+
+    kc = KiteClient()
+    st.markdown("### 🪔 Zerodha Kite CLI & Live Terminal")
+    st.caption(
+        "Launch Zerodha's interactive Kite TUI (`kite tui`) or CLI shell directly in its own console window "
+        "to watch live ticks and execution, inspect read-only CLI feeds inside Meridian, and evaluate NSE F&O Greeks."
+    )
+
+    l1, l2, l3, l4 = st.columns([1.4, 1.4, 1.4, 1.0])
+    with l1:
+        if st.button("🚀 Open Zerodha Kite TUI", key=f"{key_prefix}_launch_tui", type="primary", width="stretch"):
+            ok, msg = launch_kite_terminal("tui")
+            if ok:
+                st.success(msg)
+            else:
+                st.warning(msg)
+    with l2:
+        focus_sym = str(st.session_state.get("active_ticker") or "RELIANCE.NS")
+        if st.button("💻 Open Kite CLI Shell", key=f"{key_prefix}_launch_shell", width="stretch"):
+            ok, msg = launch_kite_terminal("shell", symbol=focus_sym)
+            if ok:
+                st.success(msg)
+            else:
+                st.warning(msg)
+    with l3:
+        if st.button("🔑 Open Kite Auth Login", key=f"{key_prefix}_launch_login", width="stretch"):
+            ok, msg = launch_kite_terminal("login")
+            if ok:
+                st.info(msg)
+            else:
+                st.warning(msg)
+    with l4:
+        if st.button("🔄 Check Status", key=f"{key_prefix}_refresh_doc", width="stretch"):
+            kc.get_doctor(force_refresh=True)
+            st.rerun()
+
+    with st.container(border=True):
+        _render_kite_desk_controls(pe=pe, kc=kc, key_prefix=key_prefix)
+
+    # Read-Only Live Kite Work Watcher inside Meridian
+    st.markdown("#### 📡 In-App Live Kite Console Watcher (Read-Only CLI Feeds)")
+    w1, w2, w3, w4 = st.columns([1.5, 1.1, 1.1, 1.1])
+    with w1:
+        watch_sym = st.text_input("Watch Symbol (.NS / NSE:SYMBOL)", value="RELIANCE.NS", key=f"{key_prefix}_watch_sym").strip().upper()
+    with w2:
+        st.write("")
+        if st.button("📊 Live Quote & Ticks", key=f"{key_prefix}_btn_ticks", width="stretch"):
+            st.session_state[f"{key_prefix}_quote_out"] = kc.get_quotes([watch_sym])
+            st.session_state[f"{key_prefix}_tick_out"] = kc.stream_ticks_snapshot(watch_sym, limit=5, timeout_seconds=5)
+    with w3:
+        st.write("")
+        if st.button("📦 Holdings & Positions", key=f"{key_prefix}_btn_port", width="stretch"):
+            ok_h, hold_d, msg_h = kc.get_holdings()
+            ok_p, pos_d, msg_p = kc.get_positions()
+            st.session_state[f"{key_prefix}_port_out"] = {
+                "holdings_ok": ok_h,
+                "holdings_msg": msg_h,
+                "holdings": hold_d,
+                "positions_ok": ok_p,
+                "positions_msg": msg_p,
+                "positions": pos_d,
+            }
+    with w4:
+        st.write("")
+        if st.button("🧾 Today's Orders Book", key=f"{key_prefix}_btn_orders", width="stretch"):
+            ok_o, ord_d, msg_o = kc.get_orders()
+            st.session_state[f"{key_prefix}_orders_out"] = {"ok": ok_o, "message": msg_o, "orders": ord_d}
+
+    if st.session_state.get(f"{key_prefix}_quote_out") or st.session_state.get(f"{key_prefix}_tick_out"):
+        qc1, qc2 = st.columns(2)
+        with qc1:
+            st.markdown("**`kite --json market quote` Snapshot**")
+            st.json(st.session_state.get(f"{key_prefix}_quote_out") or {})
+        with qc2:
+            st.markdown("**`kite --json stream ticks --limit 5` Snapshot**")
+            st.json(st.session_state.get(f"{key_prefix}_tick_out") or {})
+
+    if st.session_state.get(f"{key_prefix}_port_out"):
+        p_out = st.session_state[f"{key_prefix}_port_out"]
+        if p_out.get("holdings"):
+            st.markdown("**Live Kite Holdings**")
+            st.dataframe(pd.DataFrame(p_out["holdings"]), width="stretch", hide_index=True)
+        elif not p_out.get("holdings_ok"):
+            st.caption(f"Holdings unavailable: {p_out.get('holdings_msg')}")
+        net_pos = (p_out.get("positions") or {}).get("net") if isinstance(p_out.get("positions"), dict) else []
+        if net_pos:
+            st.markdown("**Live Kite Net Positions**")
+            st.dataframe(pd.DataFrame(net_pos), width="stretch", hide_index=True)
+
+    if st.session_state.get(f"{key_prefix}_orders_out"):
+        o_out = st.session_state[f"{key_prefix}_orders_out"]
+        if o_out.get("orders"):
+            st.markdown("**Today's Kite Orders**")
+            st.dataframe(pd.DataFrame(o_out["orders"]), width="stretch", hide_index=True)
+        else:
+            st.caption(f"Orders feed: {o_out.get('message') or 'No orders placed today.'}")
+
+    # Step 3 Integration: NSE F&O Weekly Option Chains & Greeks Lab
+    st.divider()
+    st.markdown("#### 📐 NSE F&O Option Chain & Options Greek Strategist")
+    fo1, fo2, fo3, fo4 = st.columns([1.2, 1.3, 1.0, 1.2])
+    with fo1:
+        fo_und = st.selectbox("NSE Index / Underlying", ["NIFTY", "BANKNIFTY", "FINNIFTY", "SENSEX"], key=f"{key_prefix}_fo_und")
+    with fo2:
+        fo_strat = st.selectbox(
+            "Options Structure",
+            ["iron_condor", "short_straddle", "long_straddle", "bull_call_spread"],
+            key=f"{key_prefix}_fo_strat",
+        )
+    with fo3:
+        fo_strikes = st.slider("Strikes ±ATM", min_value=3, max_value=10, value=5, key=f"{key_prefix}_fo_strikes")
+    with fo4:
+        st.write("")
+        if st.button("⚡ Analyze Option Chain & Greeks", key=f"{key_prefix}_fo_run", type="primary", width="stretch"):
+            from agents.options_greek_agent import OptionsGreekStrategist
+            with st.spinner(f"Analyzing {fo_und} option chain via Kite + Black-Scholes..."):
+                fo_res = OptionsGreekStrategist().analyze_nse_option_chain(
+                    underlying=fo_und,
+                    strikes=int(fo_strikes),
+                    strategy_type=fo_strat,
+                    kite_client=kc,
+                )
+            st.session_state[f"{key_prefix}_fo_res"] = fo_res
+
+    fo_res = st.session_state.get(f"{key_prefix}_fo_res")
+    if isinstance(fo_res, dict) and fo_res.get("ok"):
+        seval = fo_res.get("strategy_evaluation") or {}
+        sa = seval.get("strategy_analysis") or {}
+        pm = (seval.get("probability_simulation") or {}).get("probability_metrics") or {}
+        fm1, fm2, fm3, fm4, fm5 = st.columns(5)
+        fm1.metric("Spot / ATM", f"{fo_res['spot_price']:,.2f}", f"ATM {fo_res['atm_strike']:,.0f}")
+        fm2.metric("Expiry / DTE", str(fo_res.get("expiry") or "Weekly"), f"{fo_res.get('dte_days')} DTE · Lot {fo_res.get('lot_size')}")
+        fm3.metric("India VIX", f"{fo_res.get('india_vix_pct', 14.5):.2f}%", str(fo_res.get("source")))
+        fm4.metric("Net Greeks (Δ / Θ)", f"Δ {float(sa.get('net_delta') or 0.0):+.3f}", f"Θ {float(sa.get('net_theta_daily') or 0.0):+.2f}/day")
+        fm5.metric("Econometric POP", f"{float(pm.get('econometric_adjusted_pop_pct') or 0.0):.1f}%", f"Verdict: {seval.get('verdict', 'REVIEW')}")
+        if fo_res.get("chain_rows"):
+            st.dataframe(pd.DataFrame(fo_res["chain_rows"]), width="stretch", hide_index=True)
+        for rf in seval.get("red_flags") or []:
+            st.caption(f"🚩 **[{rf.get('severity')}] {rf.get('category')}**: {rf.get('message')}")

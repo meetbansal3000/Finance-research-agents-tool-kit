@@ -51,6 +51,7 @@ def _get_portfolio_thread_lock(portfolio_file: str) -> threading.RLock:
 
 PROJECT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 PORTFOLIO_FILE = os.path.join(PROJECT_DIR, "journal", "paper_portfolio.json")
+PORTFOLIO_FILE_IN = os.path.join(PROJECT_DIR, "journal", "paper_portfolio_in.json")
 
 CURRENCY_SYMBOLS: Dict[str, str] = {
     "USD": "$",
@@ -67,8 +68,9 @@ def get_currency_symbol(currency: str = "USD") -> str:
     """Return the display symbol for a given currency code."""
     return CURRENCY_SYMBOLS.get((currency or "USD").strip().upper(), f"{(currency or 'USD').strip().upper()} ")
 
-# Configurable starting capital: defaults to environment variable or $100,000.00 (NOT $1,000,000)
+# Configurable starting capital: defaults to environment variable or $100,000.00 (USD) / ₹10,00,000.00 (INR)
 DEFAULT_STARTING_CAPITAL = float(os.getenv("STARTING_CAPITAL", os.getenv("PAPER_STARTING_CAPITAL", "100000.0")))
+DEFAULT_IN_STARTING_CAPITAL = float(os.getenv("IN_STARTING_CAPITAL", os.getenv("PAPER_IN_STARTING_CAPITAL", "1000000.0")))
 DEFAULT_CURRENCY = os.getenv("PORTFOLIO_CURRENCY", os.getenv("CURRENCY", "USD")).strip().upper()
 INITIAL_PORTFOLIO_CASH = DEFAULT_STARTING_CAPITAL
 
@@ -94,13 +96,20 @@ class PaperTradingEngine:
         real_brokerage_mode: bool = False,
         max_leverage: Optional[float] = None,
         use_tca_v2: Optional[bool] = None,
+        market_region: str = "US",
     ):
-        self.portfolio_file = portfolio_file or PORTFOLIO_FILE
+        self.market_region = (market_region or "US").strip().upper()
+        if self.market_region not in ("US", "IN"):
+            self.market_region = "US"
+        default_pf = PORTFOLIO_FILE_IN if self.market_region == "IN" else PORTFOLIO_FILE
+        default_cap = DEFAULT_IN_STARTING_CAPITAL if self.market_region == "IN" else DEFAULT_STARTING_CAPITAL
+        default_curr = "INR" if self.market_region == "IN" else DEFAULT_CURRENCY
+        self.portfolio_file = portfolio_file or default_pf
         self.journal_csv_path = journal_csv_path
-        self.ledger = ledger or ProvenanceLedger(run_id="paper_trading")
+        self.ledger = ledger or ProvenanceLedger(run_id="paper_trading_in" if self.market_region == "IN" else "paper_trading")
         self.router = router or MultiExchangeRouter()
-        self.initial_capital = float(initial_capital) if initial_capital is not None else DEFAULT_STARTING_CAPITAL
-        self.currency = (currency or DEFAULT_CURRENCY).strip().upper()
+        self.initial_capital = float(initial_capital) if initial_capital is not None else default_cap
+        self.currency = (currency or default_curr).strip().upper()
         self.max_position_size_pct = float(max_position_size_pct) if max_position_size_pct is not None else float(os.getenv("MAX_POSITION_SIZE_PCT", "0.20"))
         self.enforce_journal_gate = enforce_journal_gate
         self.real_brokerage_mode = bool(real_brokerage_mode)
@@ -530,7 +539,9 @@ class PaperTradingEngine:
         if enforce_market_hours or (eff_queue_closed and clean_asset in ("Equities", "Etfs", "Options", "Bonds")):
             market_open_now, market_closed_msg = RealisticFillModel.check_market_hours(
                 asset_class=clean_asset,
-                current_time=current_time
+                current_time=current_time,
+                market_region=self.market_region,
+                symbol=sym,
             )
             if enforce_market_hours and not market_open_now:
                 return False, market_closed_msg, {
@@ -645,6 +656,7 @@ class PaperTradingEngine:
 
         # 5. Compute Institutional Pre-Trade TCA metrics
         adv = average_daily_volume if (average_daily_volume and average_daily_volume > 0) else 500000.0
+        is_intraday_order = str(horizon or "").strip().lower() == "intraday" or "intraday" in str(strategy_type or "").lower()
         if self._is_tca_v2_enabled():
             tca = TCAModelV2.calculate_execution_costs(
                 asset_class=clean_asset,
@@ -658,6 +670,9 @@ class PaperTradingEngine:
                 intraday_change_pct=intraday_change_pct,
                 is_htb=is_htb,
                 config=cfg_v2,
+                market_region=self.market_region,
+                symbol=sym,
+                is_intraday=is_intraday_order,
             )
         else:
             tca = ExecutionCostModel.calculate_execution_costs(
@@ -666,6 +681,9 @@ class PaperTradingEngine:
                 quantity=fill_qty,
                 price=px,
                 average_daily_volume=adv,
+                market_region=self.market_region,
+                symbol=sym,
+                is_intraday=is_intraday_order,
             )
         effective_px = tca["effective_price"]
 
@@ -1476,32 +1494,55 @@ class PaperTradingEngine:
             return resolved
 
         spot_prices: Dict[str, float] = {}
-        with ThreadPoolExecutor(max_workers=min(10, total_tasks)) as pool:
-            spot_futures = {pool.submit(_fetch_spot, l_sym): (l_sym, o_sym) for l_sym, o_sym in spot_symbols.items()}
-            opt_futures = {pool.submit(_fetch_option_group, k, grp): k for k, grp in option_groups.items()}
+        # Prefer Kite CLI LTP for Indian NSE/BSE equities when user session is active
+        try:
+            from tools.kite_client import KiteClient, is_indian_symbol
+            in_lookups = [l_sym for l_sym in spot_symbols if is_indian_symbol(l_sym)]
+            if in_lookups:
+                kc = KiteClient()
+                if kc.is_authenticated():
+                    kite_ltp = kc.get_ltp(in_lookups)
+                    for l_sym, k_px in kite_ltp.items():
+                        if k_px and float(k_px) > 0:
+                            spot_prices[l_sym] = float(k_px)
+                            o_sym = spot_symbols.get(l_sym, l_sym)
+                            if any(
+                                str(p.get("asset_class") or "Equities") != "Options"
+                                and str(p.get("symbol") or "").strip().upper() == o_sym
+                                for p in positions
+                            ):
+                                resolved[o_sym] = float(k_px)
+        except Exception:
+            pass
 
-            for fut in as_completed(spot_futures):
-                l_sym, o_sym = spot_futures[fut]
-                try:
-                    _, px = fut.result()
-                    if px is not None and px > 0:
-                        spot_prices[l_sym] = px
-                        # Only map non-option symbols into resolved[o_sym]
-                        if any(
-                            str(p.get("asset_class") or "Equities") != "Options"
-                            and str(p.get("symbol") or "").strip().upper() == o_sym
-                            for p in positions
-                        ):
-                            resolved[o_sym] = px
-                except Exception:
-                    pass
+        missing_spot_symbols = {l_sym: o_sym for l_sym, o_sym in spot_symbols.items() if l_sym not in spot_prices}
+        if missing_spot_symbols or option_groups:
+            with ThreadPoolExecutor(max_workers=min(10, max(1, len(missing_spot_symbols) + len(option_groups)))) as pool:
+                spot_futures = {pool.submit(_fetch_spot, l_sym): (l_sym, o_sym) for l_sym, o_sym in missing_spot_symbols.items()}
+                opt_futures = {pool.submit(_fetch_option_group, k, grp): k for k, grp in option_groups.items()}
 
-            for fut in as_completed(opt_futures):
-                try:
-                    group_out = fut.result()
-                    resolved.update(group_out)
-                except Exception:
-                    pass
+                for fut in as_completed(spot_futures):
+                    l_sym, o_sym = spot_futures[fut]
+                    try:
+                        _, px = fut.result()
+                        if px is not None and px > 0:
+                            spot_prices[l_sym] = px
+                            # Only map non-option symbols into resolved[o_sym]
+                            if any(
+                                str(p.get("asset_class") or "Equities") != "Options"
+                                and str(p.get("symbol") or "").strip().upper() == o_sym
+                                for p in positions
+                            ):
+                                resolved[o_sym] = px
+                    except Exception:
+                        pass
+
+                for fut in as_completed(opt_futures):
+                    try:
+                        group_out = fut.result()
+                        resolved.update(group_out)
+                    except Exception:
+                        pass
 
         # Black-Scholes fallback for any option missing from option_chain using already-fetched underlying spot
         for key, group_positions in option_groups.items():
@@ -1588,13 +1629,18 @@ class PaperTradingEngine:
         triggered_orders: List[Tuple[Dict[str, Any], float]] = []
 
         for ord_rec in open_orders:
-            str(ord_rec.get("symbol") or "").strip().upper()
+            ord_sym = str(ord_rec.get("symbol") or "").strip().upper()
             asset = str(ord_rec.get("asset_class") or "Equities").strip().capitalize()
             otype = str(ord_rec.get("order_type") or "MARKET").strip().lower()
             side = str(ord_rec.get("side") or "BUY").strip().upper()
 
             if asset in ("Equities", "Etfs", "Options", "Bonds"):
-                m_open, _ = RealisticFillModel.check_market_hours(asset_class=asset, current_time=current_time)
+                m_open, _ = RealisticFillModel.check_market_hours(
+                    asset_class=asset,
+                    current_time=current_time,
+                    market_region=self.market_region,
+                    symbol=ord_sym,
+                )
                 if not m_open:
                     remaining_orders.append(ord_rec)
                     continue
@@ -2629,11 +2675,22 @@ class PaperTradingEngine:
 
 
 _ENGINE_INSTANCE: Optional[PaperTradingEngine] = None
+_ENGINE_INSTANCES: Dict[str, PaperTradingEngine] = {}
 
 
-def get_paper_trading_engine(real_brokerage_mode: bool = True) -> PaperTradingEngine:
-    """Singleton getter for PaperTradingEngine (real-world brokerage rules enabled by default for live/UI use)."""
+def get_paper_trading_engine(
+    real_brokerage_mode: bool = True,
+    market_region: str = "US",
+) -> PaperTradingEngine:
+    """Singleton getter for PaperTradingEngine per market region (`US` USD or `IN` INR)."""
     global _ENGINE_INSTANCE
-    if _ENGINE_INSTANCE is None:
-        _ENGINE_INSTANCE = PaperTradingEngine(real_brokerage_mode=real_brokerage_mode)
-    return _ENGINE_INSTANCE
+    reg = (market_region or "US").strip().upper()
+    if reg not in ("US", "IN"):
+        reg = "US"
+    if reg == "US":
+        if _ENGINE_INSTANCE is None:
+            _ENGINE_INSTANCE = PaperTradingEngine(real_brokerage_mode=real_brokerage_mode, market_region="US")
+        return _ENGINE_INSTANCE
+    if reg not in _ENGINE_INSTANCES:
+        _ENGINE_INSTANCES[reg] = PaperTradingEngine(real_brokerage_mode=real_brokerage_mode, market_region="IN")
+    return _ENGINE_INSTANCES[reg]

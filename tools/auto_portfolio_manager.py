@@ -66,6 +66,8 @@ def _estimate_tca_roundtrip_pct(
     sigma_daily: float,
     side: str = "BUY",
     notional_usd: float = 50_000.0,
+    market_region: Optional[str] = None,
+    symbol: Optional[str] = None,
 ) -> float:
     """Estimate round-trip TCA v2 friction as a decimal fraction (e.g. 0.0024 = 24 bps)."""
     px = max(0.01, float(spot_price or 0.0))
@@ -81,6 +83,8 @@ def _estimate_tca_roundtrip_pct(
         price=px,
         daily_volatility_pct=vol_pct,
         average_daily_volume=adv,
+        market_region=market_region,
+        symbol=symbol,
     )
     bps = float(entry_tca.get("friction_basis_points") or 6.0)
     return round(max(0.0004, min(0.05, (bps * 2.0) / 10_000.0)), 6)
@@ -365,11 +369,70 @@ DEFAULT_CONFIG_PATH = os.path.join(PROJECT_DIR, "journal", "auto_pilot_config.js
 DEFAULT_STATE_PATH = os.path.join(PROJECT_DIR, "journal", "auto_pilot_state.json")
 DEFAULT_LOG_PATH = os.path.join(PROJECT_DIR, "journal", "auto_pilot_log.jsonl")
 DEFAULT_DAEMON_STATUS_PATH = os.path.join(PROJECT_DIR, "journal", "fast_daemon_status.json")
+DEFAULT_DAEMON_PID_LOCK_PATH = os.path.join(PROJECT_DIR, "journal", "fast_daemon.pid.lock")
+DEFAULT_DAEMON_STOP_FLAG_PATH = os.path.join(PROJECT_DIR, "journal", "fast_daemon.stop")
 DEFAULT_DYNAMIC_WATCHLIST_PATH = os.path.join(PROJECT_DIR, "journal", "dynamic_watchlist.json")
+DEFAULT_IN_CONFIG_PATH = os.path.join(PROJECT_DIR, "journal", "auto_pilot_config_in.json")
+DEFAULT_IN_STATE_PATH = os.path.join(PROJECT_DIR, "journal", "auto_pilot_state_in.json")
+DEFAULT_IN_LOG_PATH = os.path.join(PROJECT_DIR, "journal", "auto_pilot_log_in.jsonl")
+DEFAULT_IN_DAEMON_STATUS_PATH = os.path.join(PROJECT_DIR, "journal", "fast_daemon_status_in.json")
+DEFAULT_IN_DAEMON_PID_LOCK_PATH = os.path.join(PROJECT_DIR, "journal", "fast_daemon_in.pid.lock")
+DEFAULT_IN_DAEMON_STOP_FLAG_PATH = os.path.join(PROJECT_DIR, "journal", "fast_daemon_in.stop")
+DEFAULT_IN_DYNAMIC_WATCHLIST_PATH = os.path.join(PROJECT_DIR, "journal", "dynamic_watchlist_in.json")
+DEFAULT_IN_AI_CACHE_PATH = os.path.join(PROJECT_DIR, "journal", "ai_committee_cache_in.json")
 DEFAULT_MACRO_PARQUET_PATH = os.path.join(PROJECT_DIR, "data", "lake", "macro_daily.parquet")
 SIDECAR_LOG_PATH = os.getenv("MERIDIAN_SIDECAR_LOG_PATH", "")
 
+IST_TZ = ZoneInfo("Asia/Kolkata")
+ET_TZ = ZoneInfo("America/New_York")
+
 CORE_BENCHMARK_SYMBOLS = {"SPY", "QQQ", "IWM", "GLD", "TLT"}
+CORE_IN_BENCHMARK_SYMBOLS = {"NIFTYBEES.NS", "BANKBEES.NS", "GOLDBEES.NS", "^NSEI"}
+
+DEFAULT_IN_LONG_CANDIDATES = [
+    # Large-Cap Nifty 50 Leaders & Liquid NSE Equities
+    "RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "ICICIBANK.NS", "INFY.NS",
+    "BHARTIARTL.NS", "SBIN.NS", "LT.NS", "ITC.NS", "HINDUNILVR.NS",
+    "AXISBANK.NS", "KOTAKBANK.NS", "BAJFINANCE.NS", "MARUTI.NS", "M&M.NS",
+    "SUNPHARMA.NS", "TITAN.NS", "NTPC.NS", "POWERGRID.NS", "TATASTEEL.NS",
+    "WIPRO.NS", "HCLTECH.NS", "TECHM.NS", "ADANIENT.NS", "ADANIPORTS.NS",
+    "HAL.NS", "BEL.NS", "TRENT.NS", "ULTRACEMCO.NS", "ASIANPAINT.NS",
+    "COALINDIA.NS", "ONGC.NS", "CIPLA.NS",
+    # Indian Index & Sector ETFs
+    "NIFTYBEES.NS", "BANKBEES.NS", "ITBEES.NS", "GOLDBEES.NS",
+]
+DEFAULT_IN_SHORT_CANDIDATES = [
+    "BANDHANBNK.NS", "IDEA.NS", "INDUSINDBK.NS", "TATACHEM.NS",
+    "ASIANPAINT.NS", "ADANIGREEN.NS", "PAYTM.NS", "DELHIVERY.NS",
+]
+
+
+def get_auto_pilot_paths(market_region: str = "US") -> Dict[str, str]:
+    """Return isolated runtime config, state, log, AI cache, watchlist, and daemon paths per market region."""
+    reg = (market_region or "US").strip().upper()
+    if reg == "IN":
+        return {
+            "market_region": "IN",
+            "config_path": DEFAULT_IN_CONFIG_PATH,
+            "state_path": DEFAULT_IN_STATE_PATH,
+            "log_path": DEFAULT_IN_LOG_PATH,
+            "ai_cache_path": DEFAULT_IN_AI_CACHE_PATH,
+            "dynamic_watchlist_path": DEFAULT_IN_DYNAMIC_WATCHLIST_PATH,
+            "daemon_status_path": DEFAULT_IN_DAEMON_STATUS_PATH,
+            "daemon_pid_lock_path": DEFAULT_IN_DAEMON_PID_LOCK_PATH,
+            "daemon_stop_flag_path": DEFAULT_IN_DAEMON_STOP_FLAG_PATH,
+        }
+    return {
+        "market_region": "US",
+        "config_path": DEFAULT_CONFIG_PATH,
+        "state_path": DEFAULT_STATE_PATH,
+        "log_path": DEFAULT_LOG_PATH,
+        "ai_cache_path": DEFAULT_AI_CACHE_PATH,
+        "dynamic_watchlist_path": DEFAULT_DYNAMIC_WATCHLIST_PATH,
+        "daemon_status_path": DEFAULT_DAEMON_STATUS_PATH,
+        "daemon_pid_lock_path": DEFAULT_DAEMON_PID_LOCK_PATH,
+        "daemon_stop_flag_path": DEFAULT_DAEMON_STOP_FLAG_PATH,
+    }
 
 DEFAULT_LONG_CANDIDATES = [
     # Tech, AI & Semiconductors
@@ -423,6 +486,7 @@ from tools.autopilot_technicals import (  # noqa: E402
 
 @dataclass
 class AutoPilotConfig:
+    market_region: str = "US"
     enabled: bool = False
     refresh_seconds: int = 20
     fast_tick_seconds: int = 2
@@ -487,7 +551,27 @@ class AutoPilotConfig:
     max_deploy_equity_pct: float = 0.08
     chart_interval: str = "15m"
     chart_period: str = "5d"
+    mirror_to_kite_dry_run: bool = True
     _extra_fields: Dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
+
+    @classmethod
+    def default_for_region(cls, market_region: str = "US") -> "AutoPilotConfig":
+        """Build region-calibrated AutoPilotConfig defaults (`US` USD vs `IN` INR)."""
+        reg = (market_region or "US").strip().upper()
+        if reg == "IN":
+            return cls(
+                market_region="IN",
+                mirror_to_alpaca=False,
+                use_alpaca_bracket_orders=False,
+                mirror_to_kite_dry_run=True,
+                cash_reserve_usd=100_000.0,
+                min_deploy_buffer_usd=25_000.0,
+                min_order_usd=15_000.0,
+                equity_stop_loss_pct=10.0,
+                equity_take_profit_pct=25.0,
+                trailing_activation_pct=10.0,
+            )
+        return cls(market_region="US")
 
     @classmethod
     def from_dict(cls, raw: Optional[Dict[str, Any]]) -> "AutoPilotConfig":
@@ -495,6 +579,9 @@ class AutoPilotConfig:
             return cls()
         known = {k for k in cls.__dataclass_fields__ if k != "_extra_fields"}
         valid = {k: v for k, v in raw.items() if k in known}
+        if "market_region" in valid:
+            reg = str(valid["market_region"] or "US").strip().upper()
+            valid["market_region"] = reg if reg in ("US", "IN") else "US"
         extras = {k: v for k, v in raw.items() if k not in known and k != "_extra_fields"}
         if isinstance(raw.get("_extra_fields"), dict):
             extras = {**raw["_extra_fields"], **extras}
@@ -771,13 +858,29 @@ def is_us_market_open(now_et: Optional[datetime.datetime] = None) -> bool:
     """Return True during regular US equity session (NYSE trading days, 09:30 to session close ET)."""
     from tools.market_calendar import is_nyse_trading_day, nyse_session_close_time
 
-    dt = (now_et or datetime.datetime.now(ZoneInfo("America/New_York"))).astimezone(
-        ZoneInfo("America/New_York")
-    )
+    dt = (now_et or datetime.datetime.now(ET_TZ)).astimezone(ET_TZ)
     if not is_nyse_trading_day(dt.date()):
         return False
     t = dt.time()
     return datetime.time(9, 30) <= t <= nyse_session_close_time(dt.date())
+
+
+def is_indian_market_open(now_ist: Optional[datetime.datetime] = None) -> bool:
+    """Return True during regular Indian NSE/BSE equity session (trading days, 09:15 to 15:30 IST)."""
+    from tools.market_calendar import is_nse_trading_day, nse_session_close_time
+
+    dt = (now_ist or datetime.datetime.now(IST_TZ)).astimezone(IST_TZ)
+    if not is_nse_trading_day(dt.date()):
+        return False
+    t = dt.time()
+    return datetime.time(9, 15) <= t <= nse_session_close_time(dt.date())
+
+
+def is_market_open(market_region: str = "US", now: Optional[datetime.datetime] = None) -> bool:
+    """Region-aware market session check (`US` NYSE ET vs `IN` NSE IST)."""
+    if (market_region or "US").strip().upper() == "IN":
+        return is_indian_market_open(now)
+    return is_us_market_open(now)
 
 
 _JSON_LOCKS_GUARD = threading.Lock()
@@ -817,14 +920,18 @@ def _read_json_dict(path: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def load_auto_pilot_config(config_path: str = DEFAULT_CONFIG_PATH) -> AutoPilotConfig:
+def load_auto_pilot_config(
+    config_path: str = DEFAULT_CONFIG_PATH,
+    market_region: Optional[str] = None,
+) -> AutoPilotConfig:
     data = _read_json_dict(config_path)
     if data is not None:
         try:
             return AutoPilotConfig.from_dict(data)
         except Exception:
             pass
-    return AutoPilotConfig()
+    eff_reg = (market_region or ("IN" if os.path.basename(config_path) == os.path.basename(DEFAULT_IN_CONFIG_PATH) else "US")).strip().upper()
+    return AutoPilotConfig.default_for_region(eff_reg)
 
 
 def _atomic_write_json(
@@ -970,19 +1077,25 @@ def load_fast_daemon_status(status_path: str = DEFAULT_DAEMON_STATUS_PATH) -> Di
     return {"running": False, "pid": None, "ticks": 0}
 
 
-def load_dynamic_watchlist(path: str = DEFAULT_DYNAMIC_WATCHLIST_PATH) -> Dict[str, Any]:
+def load_dynamic_watchlist(
+    path: str = DEFAULT_DYNAMIC_WATCHLIST_PATH,
+    market_region: str = "US",
+) -> Dict[str, Any]:
     """Load the self-revising dynamic watchlist state from JSON."""
+    reg = (market_region or ("IN" if os.path.basename(path) == os.path.basename(DEFAULT_IN_DYNAMIC_WATCHLIST_PATH) else "US")).strip().upper()
+    def_longs = DEFAULT_IN_LONG_CANDIDATES if reg == "IN" else DEFAULT_LONG_CANDIDATES
+    def_shorts = DEFAULT_IN_SHORT_CANDIDATES if reg == "IN" else DEFAULT_SHORT_CANDIDATES
     data = _read_json_dict(path)
     if data is not None:
-        data.setdefault("longs", list(DEFAULT_LONG_CANDIDATES))
-        data.setdefault("shorts", list(DEFAULT_SHORT_CANDIDATES))
+        data.setdefault("longs", list(def_longs))
+        data.setdefault("shorts", list(def_shorts))
         data.setdefault("ticker_stats", {})
         data.setdefault("last_discovery_ts", 0.0)
         data.setdefault("last_revision_et", None)
         return data
     return {
-        "longs": list(DEFAULT_LONG_CANDIDATES),
-        "shorts": list(DEFAULT_SHORT_CANDIDATES),
+        "longs": list(def_longs),
+        "shorts": list(def_shorts),
         "ticker_stats": {},
         "last_discovery_ts": 0.0,
         "last_revision_et": None,
@@ -1005,6 +1118,24 @@ def _is_us_tradable_symbol(sym: str) -> bool:
     return s.isalpha()
 
 
+def _is_in_tradable_symbol(sym: str) -> bool:
+    s = str(sym or "").strip().upper()
+    if not s or "=" in s or "/" in s:
+        return False
+    if s.startswith("^"):
+        return s in {"^NSEI", "^NSEBANK", "^CNXIT", "^BSESN"}
+    if s.endswith((".NS", ".BO")):
+        base = s[:-3]
+        return 1 <= len(base) <= 18 and bool(re.fullmatch(r"[A-Z0-9&-]+", base))
+    return False
+
+
+def _is_tradable_symbol_for_region(sym: str, market_region: str = "US") -> bool:
+    if (market_region or "US").strip().upper() == "IN":
+        return _is_in_tradable_symbol(sym)
+    return _is_us_tradable_symbol(sym)
+
+
 _YF_SYMBOL_ALIASES: Dict[str, str] = {
     "BRK": "BRK-B",
     "BRK.B": "BRK-B",
@@ -1024,14 +1155,14 @@ def _normalize_yf_symbol(sym: str) -> str:
     return s
 
 
-def _load_external_watchlist_symbols() -> List[str]:
-    """Pull user-saved symbols from journal/watchlist.json and watchlist.txt."""
+def _load_external_watchlist_symbols(market_region: str = "US") -> List[str]:
+    """Pull user-saved symbols from journal/watchlist.json and watchlist.txt filtered by market region."""
     out: List[str] = []
     try:
         from tools.ticker_search import load_saved_watchlist
         for s in load_saved_watchlist():
             su = str(s or "").strip().upper()
-            if _is_us_tradable_symbol(su):
+            if _is_tradable_symbol_for_region(su, market_region):
                 out.append(su)
     except Exception:
         pass
@@ -1044,20 +1175,66 @@ def _load_external_watchlist_symbols() -> List[str]:
                     if not raw or raw.startswith("#"):
                         continue
                     sym = raw.split("-")[0].split()[0].strip().upper()
-                    if _is_us_tradable_symbol(sym):
+                    if _is_tradable_symbol_for_region(sym, market_region):
                         out.append(sym)
         except Exception:
             pass
     return list(dict.fromkeys(out))
 
 
-def discover_live_market_movers(max_per_bucket: int = 8) -> Dict[str, List[str]]:
+def discover_live_market_movers(
+    max_per_bucket: int = 8,
+    market_region: str = "US",
+) -> Dict[str, List[str]]:
     """
-    Best-effort live discovery of liquid US market movers via yfinance screeners
-    (day_gainers, most_actives, day_losers). Never raises on network/API errors.
+    Best-effort live discovery of liquid market movers (`US` via yfinance screeners,
+    `IN` via Kite CLI quotes with yfinance `.NS` batch mover fallback). Never raises.
     """
     gainers: List[str] = []
     losers: List[str] = []
+    if (market_region or "US").strip().upper() == "IN":
+        try:
+            from tools.kite_client import KiteClient
+            kc = KiteClient()
+            if kc.is_authenticated():
+                k_quotes = kc.get_quotes(DEFAULT_IN_LONG_CANDIDATES)
+                scored_k: List[Tuple[float, str]] = []
+                for sym, q in k_quotes.items():
+                    last_px = float(q.get("last_price") or 0.0)
+                    prev_c = float(q.get("close") or 0.0)
+                    vol = float(q.get("volume") or 0.0)
+                    if last_px >= 50.0 and prev_c > 0 and vol >= 100_000:
+                        chg = (last_px - prev_c) / prev_c
+                        scored_k.append((chg, sym))
+                if scored_k:
+                    scored_k.sort(key=lambda x: x[0], reverse=True)
+                    gainers = [s for chg, s in scored_k[:max_per_bucket] if chg > -0.02]
+                    losers = [s for chg, s in reversed(scored_k[-max_per_bucket:]) if chg < 0.0]
+                    return {"longs": gainers, "shorts": losers}
+        except Exception:
+            pass
+
+        try:
+            frames = batch_fetch_ohlcv(DEFAULT_IN_LONG_CANDIDATES, period="5d", interval="1d", ttl_seconds=60.0)
+            scored_yf: List[Tuple[float, str]] = []
+            for sym, df in frames.items():
+                if df is None or len(df) < 2 or "Close" not in df.columns:
+                    continue
+                closes = df["Close"].dropna()
+                if len(closes) < 2:
+                    continue
+                prev_c = float(closes.iloc[-2])
+                last_c = float(closes.iloc[-1])
+                vol = float(df["Volume"].dropna().iloc[-1]) if "Volume" in df.columns and not df["Volume"].dropna().empty else 0.0
+                if prev_c > 0 and last_c >= 50.0 and vol >= 100_000:
+                    scored_yf.append(((last_c - prev_c) / prev_c, sym))
+            scored_yf.sort(key=lambda x: x[0], reverse=True)
+            gainers = [s for chg, s in scored_yf[:max_per_bucket]]
+            losers = [s for chg, s in reversed(scored_yf[-max_per_bucket:]) if chg < 0.0]
+        except Exception:
+            pass
+        return {"longs": list(dict.fromkeys(gainers)), "shorts": list(dict.fromkeys(losers))}
+
     if not hasattr(yf, "screen"):
         return {"longs": gainers, "shorts": losers}
 
@@ -1435,9 +1612,9 @@ class AutoPortfolioManager:
     def __init__(
         self,
         engine: Optional[PaperTradingEngine] = None,
-        config_path: str = DEFAULT_CONFIG_PATH,
-        state_path: str = DEFAULT_STATE_PATH,
-        log_path: str = DEFAULT_LOG_PATH,
+        config_path: Optional[str] = None,
+        state_path: Optional[str] = None,
+        log_path: Optional[str] = None,
         ai_cache_path: Optional[str] = None,
         desk_v2_config: Optional[DeskV2Config] = None,
         desk_v2_config_path: Optional[str] = None,
@@ -1447,35 +1624,43 @@ class AutoPortfolioManager:
         risk_engine: Optional[PortfolioRiskEngine] = None,
         risk_config: Optional[PortfolioRiskConfig] = None,
         macro_parquet_path: Optional[str] = None,
+        market_region: Optional[str] = None,
     ):
-        self.engine = engine or get_paper_trading_engine()
-        self.config_path = config_path
-        self.state_path = state_path
-        self.log_path = log_path
+        resolved_region = (
+            market_region
+            or getattr(engine, "market_region", None)
+            or ("IN" if (config_path and os.path.basename(config_path) == os.path.basename(DEFAULT_IN_CONFIG_PATH)) else "US")
+        ).strip().upper()
+        self.market_region = resolved_region if resolved_region in ("US", "IN") else "US"
+        reg_paths = get_auto_pilot_paths(self.market_region)
+        self.engine = engine or get_paper_trading_engine(market_region=self.market_region)
+        self.config_path = config_path or reg_paths["config_path"]
+        self.state_path = state_path or reg_paths["state_path"]
+        self.log_path = log_path or reg_paths["log_path"]
         self.scanner = AlgoOpportunityScanner()
         self.gs_quant = GsQuantBridge()
         resolved_ai_cache = ai_cache_path or (
-            DEFAULT_AI_CACHE_PATH
-            if state_path == DEFAULT_STATE_PATH
-            else os.path.join(os.path.dirname(state_path), "ai_committee_cache.json")
+            reg_paths["ai_cache_path"]
+            if self.state_path == reg_paths["state_path"]
+            else os.path.join(os.path.dirname(self.state_path), "ai_committee_cache.json")
         )
         self.ai_committee = AIPortfolioCommittee(cache_path=resolved_ai_cache)
         self.dynamic_watchlist_path = (
-            DEFAULT_DYNAMIC_WATCHLIST_PATH
-            if state_path == DEFAULT_STATE_PATH
-            else os.path.join(os.path.dirname(state_path), "dynamic_watchlist.json")
+            reg_paths["dynamic_watchlist_path"]
+            if self.state_path == reg_paths["state_path"]
+            else os.path.join(os.path.dirname(self.state_path), "dynamic_watchlist.json")
         )
         self._desk_v2_config_override = desk_v2_config
         self.desk_v2_config_path = desk_v2_config_path or str(DEFAULT_DESK_V2_CONFIG_PATH)
         self.blocked_trades_log_path = blocked_trades_log_path or (
             str(DEFAULT_BLOCKED_TRADES_LOG_PATH)
-            if state_path == DEFAULT_STATE_PATH
-            else os.path.join(os.path.dirname(state_path), "blocked_trades.jsonl")
+            if self.state_path == reg_paths["state_path"] and self.market_region == "US"
+            else os.path.join(os.path.dirname(self.state_path), f"blocked_trades{'_in' if self.market_region == 'IN' else ''}.jsonl")
         )
         self.shadow_trades_log_path = shadow_trades_log_path or (
             str(DEFAULT_SHADOW_TRADES_LOG_PATH)
-            if state_path == DEFAULT_STATE_PATH
-            else os.path.join(os.path.dirname(state_path), "shadow_trades.jsonl")
+            if self.state_path == reg_paths["state_path"] and self.market_region == "US"
+            else os.path.join(os.path.dirname(self.state_path), f"shadow_trades{'_in' if self.market_region == 'IN' else ''}.jsonl")
         )
         self.alert_dispatcher = alert_dispatcher
         self._last_macro_signals: Dict[str, Dict[str, Any]] = {}
@@ -1813,58 +1998,67 @@ class AutoPortfolioManager:
     def get_active_candidate_universe(self, cfg: Optional[AutoPilotConfig] = None) -> Tuple[List[str], List[str], Dict[str, Any]]:
         """
         Build the active long/short candidate lists by combining:
-        1. Persisted self-revised dynamic watchlist (journal/dynamic_watchlist.json)
+        1. Persisted self-revised dynamic watchlist
         2. User watchlists (journal/watchlist.json + watchlist.txt)
-        3. Widened multi-sector baseline & periodic live market movers (when stale)
+        3. Region-specific baseline (`US` vs `IN` NSE/BSE) & periodic live market movers
         """
         cfg = cfg or self.get_config()
-        if not getattr(cfg, "enable_dynamic_watchlist", True):
-            return list(DEFAULT_LONG_CANDIDATES), list(DEFAULT_SHORT_CANDIDATES), {"enabled": False}
+        reg = (getattr(cfg, "market_region", None) or self.market_region or "US").strip().upper()
+        core_bench = CORE_IN_BENCHMARK_SYMBOLS if reg == "IN" else CORE_BENCHMARK_SYMBOLS
+        def_longs = DEFAULT_IN_LONG_CANDIDATES if reg == "IN" else DEFAULT_LONG_CANDIDATES
+        def_shorts = DEFAULT_IN_SHORT_CANDIDATES if reg == "IN" else DEFAULT_SHORT_CANDIDATES
 
-        dw = load_dynamic_watchlist(self.dynamic_watchlist_path)
+        if not getattr(cfg, "enable_dynamic_watchlist", True):
+            return list(def_longs), list(def_shorts), {"enabled": False, "market_region": reg}
+
+        dw = load_dynamic_watchlist(self.dynamic_watchlist_path, market_region=reg)
         now_ts = time.time()
         refresh_sec = max(60.0, float(getattr(cfg, "watchlist_refresh_minutes", 30) or 30) * 60.0)
         last_disc = float(dw.get("last_discovery_ts") or 0.0)
 
         discovered = {"longs": [], "shorts": []}
         if (now_ts - last_disc) >= refresh_sec:
-            discovered = discover_live_market_movers(max_per_bucket=8)
+            if reg == "IN":
+                discovered = discover_live_market_movers(max_per_bucket=8, market_region="IN")
+            else:
+                discovered = discover_live_market_movers(max_per_bucket=8)
             dw["last_discovery_ts"] = now_ts
 
         news_discovered: List[str] = []
         if getattr(cfg, "enable_news_discovery", True):
             try:
                 from tools.google_news_scraper import get_cached_market_news_intel
-                known_u = set(DEFAULT_LONG_CANDIDATES) | set(DEFAULT_SHORT_CANDIDATES) | set(dw.get("longs") or [])
+                known_u = set(def_longs) | set(def_shorts) | set(dw.get("longs") or [])
                 news_ttl = max(300.0, float(getattr(cfg, "news_cache_ttl_minutes", 15) or 15) * 60.0)
                 n_intel = get_cached_market_news_intel(
                     known_universe=known_u,
                     ttl_seconds=news_ttl,
+                    region=reg,
                 )
                 for sym in (n_intel.get("discovered_tickers") or [])[:12]:
                     su = str(sym or "").strip().upper()
-                    if _is_us_tradable_symbol(su):
+                    if _is_tradable_symbol_for_region(su, reg):
                         news_discovered.append(su)
             except Exception:
                 news_discovered = []
 
-        ext_syms = _load_external_watchlist_symbols()
+        ext_syms = _load_external_watchlist_symbols(market_region=reg)
         max_longs = max(15, int(getattr(cfg, "watchlist_max_long_candidates", 45) or 45))
         max_shorts = max(8, int(getattr(cfg, "watchlist_max_short_candidates", 18) or 18))
 
         merged_longs = list(dict.fromkeys(
-            list(CORE_BENCHMARK_SYMBOLS)
+            list(core_bench)
             + ext_syms
             + discovered["longs"]
             + news_discovered
-            + list(dw.get("longs") or [])
-            + list(DEFAULT_LONG_CANDIDATES)
+            + [s for s in (dw.get("longs") or []) if _is_tradable_symbol_for_region(s, reg)]
+            + list(def_longs)
         ))[:max_longs]
 
         merged_shorts = list(dict.fromkeys(
             discovered["shorts"]
-            + list(dw.get("shorts") or [])
-            + list(DEFAULT_SHORT_CANDIDATES)
+            + [s for s in (dw.get("shorts") or []) if _is_tradable_symbol_for_region(s, reg)]
+            + list(def_shorts)
         ))[:max_shorts]
 
         if discovered["longs"] or discovered["shorts"] or news_discovered or (now_ts - last_disc) >= refresh_sec:
@@ -1874,6 +2068,7 @@ class AutoPortfolioManager:
 
         return merged_longs, merged_shorts, {
             "enabled": True,
+            "market_region": reg,
             "long_count": len(merged_longs),
             "short_count": len(merged_shorts),
             "discovered_longs": discovered["longs"],
@@ -1895,14 +2090,19 @@ class AutoPortfolioManager:
         if not getattr(cfg, "enable_dynamic_watchlist", True):
             return {"enabled": False, "revised": False}
 
-        dw = load_dynamic_watchlist(self.dynamic_watchlist_path)
+        reg = (getattr(cfg, "market_region", None) or self.market_region or "US").strip().upper()
+        core_bench = CORE_IN_BENCHMARK_SYMBOLS if reg == "IN" else CORE_BENCHMARK_SYMBOLS
+        def_longs = DEFAULT_IN_LONG_CANDIDATES if reg == "IN" else DEFAULT_LONG_CANDIDATES
+        def_shorts = DEFAULT_IN_SHORT_CANDIDATES if reg == "IN" else DEFAULT_SHORT_CANDIDATES
+
+        dw = load_dynamic_watchlist(self.dynamic_watchlist_path, market_region=reg)
         stats = dw.get("ticker_stats") or {}
         open_syms = {
             str(p.get("symbol") or "").upper()
             for p in (portfolio_state or {}).get("positions", [])
             if p.get("symbol")
         }
-        protected = set(CORE_BENCHMARK_SYMBOLS) | open_syms | set(_load_external_watchlist_symbols())
+        protected = set(core_bench) | open_syms | set(_load_external_watchlist_symbols(market_region=reg))
 
         scored_longs: List[Tuple[float, str]] = []
         scored_shorts: List[Tuple[float, str]] = []
@@ -1918,8 +2118,9 @@ class AutoPortfolioManager:
             mc_ev = float(op.get("mc_expected_pnl_usd", op.get("expected_pnl_usd", 0.0)) or 0.0)
             trend = str(op.get("trend") or "NEUTRAL").upper()
 
+            min_vol_thresh = 100_000 if reg == "IN" else 400_000
             st_row = stats.get(sym) or {"misses": 0}
-            is_healthy = avg_vol >= 400_000 and (
+            is_healthy = avg_vol >= min_vol_thresh and (
                 (bias == "LONG" and mom >= 40 and trend != "DOWNTREND")
                 or (bias == "SHORT" and mom <= 60 and trend not in ("UPTREND", "BULLISH_BREAKOUT"))
             )
@@ -1948,26 +2149,27 @@ class AutoPortfolioManager:
         max_shorts = max(8, int(getattr(cfg, "watchlist_max_short_candidates", 18) or 18))
 
         new_longs = list(dict.fromkeys(
-            list(CORE_BENCHMARK_SYMBOLS)
+            list(core_bench)
             + [s for _, s in scored_longs]
             + [s for s in (dw.get("longs") or []) if s not in pruned]
-            + list(DEFAULT_LONG_CANDIDATES)
+            + list(def_longs)
         ))[:max_longs]
 
         new_shorts = list(dict.fromkeys(
             [s for _, s in scored_shorts]
             + [s for s in (dw.get("shorts") or []) if s not in pruned]
-            + list(DEFAULT_SHORT_CANDIDATES)
+            + list(def_shorts)
         ))[:max_shorts]
 
         dw["longs"] = new_longs
         dw["shorts"] = new_shorts
         dw["ticker_stats"] = stats
-        dw["last_revision_et"] = datetime.datetime.now(ZoneInfo("America/New_York")).isoformat()
+        dw["last_revision_et"] = datetime.datetime.now(IST_TZ if reg == "IN" else ET_TZ).isoformat()
         save_dynamic_watchlist(dw, self.dynamic_watchlist_path)
 
         return {
             "enabled": True,
+            "market_region": reg,
             "revised": True,
             "long_count": len(new_longs),
             "short_count": len(new_shorts),
@@ -1975,7 +2177,7 @@ class AutoPortfolioManager:
         }
 
     def get_config(self) -> AutoPilotConfig:
-        return load_auto_pilot_config(self.config_path)
+        return load_auto_pilot_config(self.config_path, market_region=self.market_region)
 
     def update_config(self, cfg: AutoPilotConfig) -> None:
         save_auto_pilot_config(cfg, self.config_path)
@@ -2103,12 +2305,16 @@ class AutoPortfolioManager:
         AlgoOpportunityScanner, technical momentum filters, and zero-latency vectorized Monte Carlo paths.
         """
         cfg = cfg or self.get_config()
+        reg = (getattr(cfg, "market_region", None) or self.market_region or "US").strip().upper()
+        def_longs = DEFAULT_IN_LONG_CANDIDATES if reg == "IN" else DEFAULT_LONG_CANDIDATES
+        def_shorts = DEFAULT_IN_SHORT_CANDIDATES if reg == "IN" else DEFAULT_SHORT_CANDIDATES
+
         if long_candidates is None and short_candidates is None and ohlcv_daily_map is None and getattr(cfg, "enable_dynamic_watchlist", True):
             longs, shorts, _ = self.get_active_candidate_universe(cfg)
         else:
-            longs = list(DEFAULT_LONG_CANDIDATES) if long_candidates is None else list(long_candidates)
-            shorts = list(DEFAULT_SHORT_CANDIDATES) if short_candidates is None else list(short_candidates)
-        if getattr(cfg, "enable_leveraged_etfs", False) and long_candidates is None:
+            longs = list(def_longs) if long_candidates is None else list(long_candidates)
+            shorts = list(def_shorts) if short_candidates is None else list(short_candidates)
+        if reg == "US" and getattr(cfg, "enable_leveraged_etfs", False) and long_candidates is None:
             longs = list(dict.fromkeys(longs + DEFAULT_LEVERAGED_ETF_CANDIDATES))
         open_syms = open_equity_symbols or set()
         all_cands = sorted(set(longs + shorts))
@@ -2122,14 +2328,18 @@ class AutoPortfolioManager:
         if getattr(cfg, "enable_day_trading_mode", False) and is_live_scan:
             intraday_map = batch_fetch_ohlcv(all_cands, period="2d", interval="5m", ttl_seconds=15.0)
 
-        spy_df = ohlcv_daily_map.get("SPY", pd.DataFrame())
+        bench_syms = ("NIFTYBEES.NS", "BANKBEES.NS", "^NSEI") if reg == "IN" else ("SPY", "QQQ", "IWM")
+        primary_bench = "NIFTYBEES.NS" if reg == "IN" else "SPY"
+        spy_df = ohlcv_daily_map.get(primary_bench, pd.DataFrame())
+        if spy_df.empty and reg == "IN":
+            spy_df = ohlcv_daily_map.get("^NSEI", pd.DataFrame())
         spy_closes = (
             [float(x) for x in spy_df["Close"].dropna().tolist()][-90:]
             if not spy_df.empty and "Close" in spy_df.columns
             else None
         )
         macro_sigs: Dict[str, Dict[str, Any]] = {}
-        for idx_sym in ("SPY", "QQQ", "IWM"):
+        for idx_sym in bench_syms:
             idx_df = ohlcv_daily_map.get(idx_sym)
             idx_5m = intraday_map.get(idx_sym) if intraday_map else None
             intraday_chg = 0.0
@@ -2164,6 +2374,7 @@ class AutoPortfolioManager:
                 n_intel = get_cached_market_news_intel(
                     known_universe=set(all_cands),
                     ttl_seconds=news_ttl,
+                    region=reg,
                 )
                 news_signals_map = dict(n_intel.get("ticker_signals") or {})
             except Exception:
@@ -2235,6 +2446,8 @@ class AutoPortfolioManager:
                 avg_volume=avg_vol,
                 sigma_daily=float(cal.get("sigma_daily", 0.018)),
                 side="SELL" if bias == "SHORT" else "BUY",
+                market_region=reg,
+                symbol=sym,
             )
             cal["news_count"] = int(n_sig.get("news_count", 0) or 0)
             cal["news_sentiment"] = float(n_sig.get("news_sentiment", 0.0) or 0.0)
@@ -2557,7 +2770,9 @@ class AutoPortfolioManager:
         if not (allow_exec and cfg.auto_deploy_cash):
             return [], pf_state
 
-        eff_now_et = (now_et or datetime.datetime.now(ZoneInfo("America/New_York"))).astimezone(ZoneInfo("America/New_York"))
+        reg = (getattr(cfg, "market_region", None) or self.market_region or "US").strip().upper()
+        eff_tz = IST_TZ if reg == "IN" else ET_TZ
+        eff_now_et = (now_et or datetime.datetime.now(eff_tz)).astimezone(eff_tz)
         desk_cfg = self.get_desk_v2_config()
         risk_engine = self.get_risk_budget_engine()
         port_risk_engine = self.get_portfolio_risk_engine(cfg)
@@ -2568,11 +2783,12 @@ class AutoPortfolioManager:
         )
         equity_curve = self._update_and_build_equity_curve(pf_state, ap_state, eff_now_et)
 
-        # Hard EOD entry cutoff (15:25 ET) and intraday circuit-breaker halt block all new entries
+        # Hard EOD entry cutoff (15:25 ET US / 15:10 IST India) and intraday circuit-breaker halt block all new entries
         eod_blocked, eod_reason = is_eod_entry_cutoff_active(
             now_et=eff_now_et,
             cutoff_hhmm=desk_cfg.eod_entry_cutoff_et,
             allow_after_hours=eff_after_hours,
+            market_region=reg,
         )
         if eod_blocked:
             record_blocked_trade(
@@ -2784,6 +3000,7 @@ class AutoPortfolioManager:
                 allow_after_hours=eff_after_hours,
                 allow_sector_scale_down=True,
                 min_order_usd=eff_min_order,
+                market_region=reg,
             )
             if not risk_eval["allowed"]:
                 actions_out.append({
@@ -2822,7 +3039,7 @@ class AutoPortfolioManager:
                         max_risk_per_trade_pct=float(getattr(cfg, "day_trader_max_risk_per_trade_pct", 2.0)),
                         max_position_pct=max(20.0, float(cfg.max_deploy_equity_pct) * 100.0 + 5.0),
                         min_reward_risk=float(getattr(cfg, "day_trader_min_rr", 1.5)),
-                        enforce_entry_window=not bool(eff_after_hours),
+                        enforce_entry_window=(False if reg == "IN" else not bool(eff_after_hours)),
                         existing_positions=pf_state.get("positions", []),
                         now_utc=eff_now_et,
                         allow_margin=allow_margin,
@@ -3038,6 +3255,7 @@ class AutoPortfolioManager:
                 continue
 
             action_name = "OPEN_SHORT" if exec_side == "SELL" else "OPEN_LONG"
+            curr_sym_lbl = "₹" if reg == "IN" else "$"
             ok, msg, trade_rec = self.engine.execute_trade(
                 symbol=pick["ticker"],
                 asset_class="Equities",
@@ -3047,13 +3265,14 @@ class AutoPortfolioManager:
                 strategy_type=strat_label,
                 signal_source=cand_signal_source,
                 horizon=cand_horizon,
+                routing_venue=("NSE" if reg == "IN" else "SMART"),
                 stop_loss_price=sl_px,
                 take_profit_price=tp_px,
                 average_daily_volume=float(pick.get("avg_volume") or 1_000_000.0),
                 queue_if_closed=not bool(eff_after_hours),
                 current_time=eff_now_et,
                 thesis=thesis_str,
-                invalidation_condition=f"Stop-loss -{eff_sl_pct:.1f}% (${sl_px:,.2f}) or trailing lock -{eff_dd_pct:.1f}%.",
+                invalidation_condition=f"Stop-loss -{eff_sl_pct:.1f}% ({curr_sym_lbl}{sl_px:,.2f}) or trailing lock -{eff_dd_pct:.1f}%.",
                 review_date=(eff_now_et.date() + datetime.timedelta(days=14 if is_day_trade else 60)).isoformat(),
                 enforce_journal_gate=True,
             )
@@ -3085,7 +3304,8 @@ class AutoPortfolioManager:
                 pf_state = self.engine.mark_to_market(quotes=quotes_override, current_time=eff_now_et)
                 should_mirror = (quotes_override is None) if allow_alpaca_mirror is None else bool(allow_alpaca_mirror)
                 if (
-                    should_mirror
+                    reg == "US"
+                    and should_mirror
                     and cfg.mirror_to_alpaca
                     and self._is_live_portfolio_engine()
                 ):
@@ -3103,6 +3323,20 @@ class AutoPortfolioManager:
                     pos_id = str((trade_rec or {}).get("position_id") or "").strip()
                     if pos_id and ap_meta:
                         self.engine.update_position_broker_meta(pos_id, ap_meta)
+                elif reg == "IN" and quotes_override is None and getattr(cfg, "mirror_to_kite_dry_run", True):
+                    try:
+                        from tools.kite_client import KiteClient
+                        kc = KiteClient()
+                        if kc.is_installed:
+                            act_rec["kite_dry_run"] = kc.preview_order(
+                                symbol=pick["ticker"],
+                                side=exec_side,
+                                quantity=int(qty),
+                                order_type="MARKET",
+                                product=("MIS" if is_day_trade else "CNC"),
+                            )
+                    except Exception:
+                        pass
             actions_out.append(act_rec)
         return actions_out, pf_state
 
@@ -3750,9 +3984,9 @@ class AutoPortfolioManager:
                 if isinstance(cached_summary, dict):
                     return {**cached_summary, "cooldown_skipped": True}
 
-            now_et = (now_et_override or datetime.datetime.now(ZoneInfo("America/New_York"))).astimezone(
-                ZoneInfo("America/New_York")
-            )
+            reg = (getattr(cfg, "market_region", None) or self.market_region or "US").strip().upper()
+            eff_tz = IST_TZ if reg == "IN" else ET_TZ
+            now_et = (now_et_override or datetime.datetime.now(eff_tz)).astimezone(eff_tz)
             today_key = now_et.date().isoformat()
             if (ap_state.get("daily_circuit_breakers") or {}).get("date") != today_key:
                 pre_mtm_state = self.engine.load_portfolio()
@@ -3764,7 +3998,7 @@ class AutoPortfolioManager:
                     "triggers": [],
                     "alert_dispatched": False,
                 }
-            market_open = is_us_market_open(now_et)
+            market_open = is_market_open(reg, now_et)
             eff_after_hours = bool(force_after_hours if force_after_hours is not None else cfg.allow_after_hours_paper)
             allow_exec = execute_trades and (market_open or eff_after_hours)
 
@@ -3785,7 +4019,7 @@ class AutoPortfolioManager:
                         "ok": True,
                         "reason": lc_ev.get("detail", "BRACKET_EXIT"),
                     }
-                    if quotes_override is None and cfg.mirror_to_alpaca and self._is_live_portfolio_engine() and lc_ev.get("symbol"):
+                    if reg == "US" and quotes_override is None and cfg.mirror_to_alpaca and self._is_live_portfolio_engine() and lc_ev.get("symbol"):
                         ap_ok, ap_msg = self._mirror_close_to_alpaca(lc_ev["symbol"])
                         act_bracket["alpaca_mirror"] = {"ok": ap_ok, "msg": ap_msg}
                     actions.append(act_bracket)
@@ -3818,7 +4052,7 @@ class AutoPortfolioManager:
                             }
                             if ok:
                                 cycle_exit_timestamps[str(ev["symbol"]).upper()] = now_et.isoformat()
-                            if ok and ev.get("asset_class") in ("Equities", "Options") and quotes_override is None and cfg.mirror_to_alpaca and self._is_live_portfolio_engine():
+                            if reg == "US" and ok and ev.get("asset_class") in ("Equities", "Options") and quotes_override is None and cfg.mirror_to_alpaca and self._is_live_portfolio_engine():
                                 mirror_sym = ev.get("display_symbol") if ev.get("asset_class") == "Options" else ev["symbol"]
                                 ap_ok, ap_msg = self._mirror_close_to_alpaca(mirror_sym)
                                 act_close["alpaca_mirror"] = {"ok": ap_ok, "msg": ap_msg}
@@ -3845,6 +4079,7 @@ class AutoPortfolioManager:
                 now_et=now_et,
                 cutoff_hhmm=desk_cfg.eod_entry_cutoff_et,
                 allow_after_hours=eff_after_hours,
+                market_region=reg,
             )
 
             open_eq_syms = {
@@ -3984,7 +4219,7 @@ class AutoPortfolioManager:
                 portfolio_cb_pre = self.get_portfolio_risk_engine(cfg).evaluate_drawdown_circuit_breaker(
                     self._update_and_build_equity_curve(pf_state, ap_state, now_et)
                 )
-                if not cb_state.get("tripped") and not portfolio_cb_pre.get("triggered") and not eod_blocked:
+                if reg == "US" and not cb_state.get("tripped") and not portfolio_cb_pre.get("triggered") and not eod_blocked:
                     try:
                         deriv_acts, pf_state = self._deploy_derivatives_setups(
                             pf_state=pf_state,
@@ -4038,6 +4273,9 @@ class AutoPortfolioManager:
             mc_compute_ms = max([float(op.get("mc_compute_ms") or 0.0) for op in opportunities] or [0.0])
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             summary = {
+                "market_region": reg,
+                "currency": pf_state.get("currency", "INR" if reg == "IN" else "USD"),
+                "currency_symbol": pf_state.get("currency_symbol", "₹" if reg == "IN" else "$"),
                 "timestamp_et": now_et.isoformat(),
                 "market_open": market_open,
                 "execution_enabled": allow_exec,
@@ -4133,9 +4371,20 @@ class AutoPortfolioManager:
         except Exception:
             pass
 
+        # 1b. Kite CLI LTP for Indian NSE/BSE symbols when authenticated
+        try:
+            from tools.kite_client import KiteClient, is_indian_symbol
+            in_missing = [s for s in clean if s not in out and is_indian_symbol(s)]
+            if in_missing:
+                kc = KiteClient()
+                if kc.is_authenticated():
+                    out.update(kc.get_ltp(in_missing))
+        except Exception:
+            pass
+
         # 2. Alpaca Data v2 REST snapshots (~250ms batch) for remaining US equity symbols
         missing = [s for s in clean if s not in out]
-        us_missing = [s for s in missing if "=" not in s and "." not in s]
+        us_missing = [s for s in missing if "=" not in s and "." not in s and not s.startswith("^")]
         if us_missing:
             try:
                 ap = AlpacaBrokerClient(is_paper=True)
@@ -4274,12 +4523,12 @@ class AutoPortfolioManager:
         """
         t0 = time.perf_counter()
         cfg = self.get_config()
+        reg = (getattr(cfg, "market_region", None) or self.market_region or "US").strip().upper()
+        eff_tz = IST_TZ if reg == "IN" else ET_TZ
         desk_cfg = self.get_desk_v2_config()
         self._sync_engine_leverage(cfg)
-        now_et = (now_et_override or datetime.datetime.now(ZoneInfo("America/New_York"))).astimezone(
-            ZoneInfo("America/New_York")
-        )
-        market_open = is_us_market_open(now_et)
+        now_et = (now_et_override or datetime.datetime.now(eff_tz)).astimezone(eff_tz)
+        market_open = is_market_open(reg, now_et)
         eff_after_hours = bool(force_after_hours if force_after_hours is not None else cfg.allow_after_hours_paper)
         allow_exec = execute_trades and (market_open or eff_after_hours)
         today_key = now_et.date().isoformat()
@@ -4344,7 +4593,7 @@ class AutoPortfolioManager:
                     "ok": True,
                     "reason": lc_ev.get("detail", "BRACKET_EXIT"),
                 }
-                if quotes_override is None and cfg.mirror_to_alpaca and self._is_live_portfolio_engine() and lc_ev.get("symbol"):
+                if reg == "US" and quotes_override is None and cfg.mirror_to_alpaca and self._is_live_portfolio_engine() and lc_ev.get("symbol"):
                     ap_ok, ap_msg = self._mirror_close_to_alpaca(lc_ev["symbol"])
                     act_bracket["alpaca_mirror"] = {"ok": ap_ok, "msg": ap_msg}
                 actions.append(act_bracket)
@@ -4388,7 +4637,7 @@ class AutoPortfolioManager:
                             sym_ex = str(ev["symbol"]).upper()
                             fast_exit_timestamps[sym_ex] = now_et.isoformat()
                             ap_state.setdefault("symbol_exit_timestamps", {})[sym_ex] = now_et.isoformat()
-                        if ok and ev.get("asset_class") in ("Equities", "Options") and quotes_override is None and cfg.mirror_to_alpaca and self._is_live_portfolio_engine():
+                        if reg == "US" and ok and ev.get("asset_class") in ("Equities", "Options") and quotes_override is None and cfg.mirror_to_alpaca and self._is_live_portfolio_engine():
                             mirror_sym = ev.get("display_symbol") if ev.get("asset_class") == "Options" else ev["symbol"]
                             ap_ok, ap_msg = self._mirror_close_to_alpaca(mirror_sym)
                             act_close["alpaca_mirror"] = {"ok": ap_ok, "msg": ap_msg}
@@ -4539,6 +4788,9 @@ class AutoPortfolioManager:
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         result = {
             "mode": "FAST_TICK",
+            "market_region": reg,
+            "currency": pf_state.get("currency", "INR" if reg == "IN" else "USD"),
+            "currency_symbol": pf_state.get("currency_symbol", "₹" if reg == "IN" else "$"),
             "timestamp_et": now_et.isoformat(),
             "market_open": market_open,
             "execution_enabled": allow_exec,

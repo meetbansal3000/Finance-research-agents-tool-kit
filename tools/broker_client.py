@@ -183,8 +183,48 @@ class ExecutionCostModel:
         "Crypto": {
             "taker_fee_pct": 0.25,              # 0.25% taker fee
             "maker_fee_pct": 0.15               # 0.15% maker fee
-        }
+        },
+        "Equities_IN": {
+            "delivery_brokerage_flat": 0.0,     # Zerodha CNC delivery ₹0 brokerage
+            "intraday_brokerage_pct": 0.0003,   # 0.03% capped at ₹20/order
+            "intraday_brokerage_cap": 20.0,
+            "stt_delivery_pct": 0.001,          # 0.1% on buy & sell
+            "stt_intraday_sell_pct": 0.00025,   # 0.025% sell-side intraday
+            "nse_txn_pct": 0.0000297,           # 0.00297% NSE cash txn charge
+            "sebi_fee_pct": 0.000001,           # ₹10 per crore
+            "stamp_duty_delivery_buy_pct": 0.00015,  # 0.015% buy-side
+            "stamp_duty_intraday_buy_pct": 0.00003,  # 0.003% buy-side
+            "gst_rate": 0.18,                   # 18% GST on brokerage + txn + SEBI
+        },
     }
+
+    @classmethod
+    def calculate_indian_equity_fees(
+        cls,
+        *,
+        side: str,
+        notional_inr: float,
+        is_intraday: bool = False,
+    ) -> float:
+        """Calculate Zerodha + statutory NSE equity charges in INR."""
+        cfg = cls.FEE_SCHEDULES["Equities_IN"]
+        notional = max(0.0, float(notional_inr))
+        clean_side = (side or "BUY").strip().upper()
+        brokerage = (
+            min(cfg["intraday_brokerage_cap"], notional * cfg["intraday_brokerage_pct"])
+            if is_intraday
+            else cfg["delivery_brokerage_flat"]
+        )
+        if is_intraday:
+            stt = notional * cfg["stt_intraday_sell_pct"] if clean_side == "SELL" else 0.0
+            stamp = notional * cfg["stamp_duty_intraday_buy_pct"] if clean_side == "BUY" else 0.0
+        else:
+            stt = notional * cfg["stt_delivery_pct"]
+            stamp = notional * cfg["stamp_duty_delivery_buy_pct"] if clean_side == "BUY" else 0.0
+        exch_txn = notional * cfg["nse_txn_pct"]
+        sebi_fee = notional * cfg["sebi_fee_pct"]
+        gst = (brokerage + exch_txn + sebi_fee) * cfg["gst_rate"]
+        return round(brokerage + stt + stamp + exch_txn + sebi_fee + gst, 2)
 
     @classmethod
     def calculate_execution_costs(
@@ -196,7 +236,10 @@ class ExecutionCostModel:
         daily_volatility_pct: float = 1.80,
         average_daily_volume: float = 500000.0,  # Allowlisted constant
         bid_ask_spread_pct: float = 0.04,        # 4 bps default spread
-        is_maker: bool = False
+        is_maker: bool = False,
+        market_region: Optional[str] = None,
+        symbol: Optional[str] = None,
+        is_intraday: bool = False,
     ) -> Dict[str, Any]:
         """
         Calculate total execution friction:
@@ -224,11 +267,22 @@ class ExecutionCostModel:
             fee_pct = cfg["maker_fee_pct"] if is_maker else cfg["taker_fee_pct"]
             commission_fees = notional_value * (fee_pct / 100.0)
         else:
-            # Equities
-            cfg = cls.FEE_SCHEDULES["Equities"]
-            sec_fee = (notional_value * cfg["regulatory_sec_fee_pct"]) if side.upper() == "SELL" else 0.0
-            finra_fee = (qty * cfg["finra_taf_per_share"]) if side.upper() == "SELL" else 0.0
-            commission_fees = sec_fee + finra_fee
+            # Equities (US SEC/FINRA vs Indian Zerodha/NSE statutory charges)
+            from tools.market_calendar import is_indian_market_symbol
+            eff_region = (market_region or "").strip().upper()
+            if not eff_region and symbol and is_indian_market_symbol(symbol):
+                eff_region = "IN"
+            if eff_region == "IN":
+                commission_fees = cls.calculate_indian_equity_fees(
+                    side=side,
+                    notional_inr=notional_value,
+                    is_intraday=is_intraday,
+                )
+            else:
+                cfg = cls.FEE_SCHEDULES["Equities"]
+                sec_fee = (notional_value * cfg["regulatory_sec_fee_pct"]) if side.upper() == "SELL" else 0.0
+                finra_fee = (qty * cfg["finra_taf_per_share"]) if side.upper() == "SELL" else 0.0
+                commission_fees = sec_fee + finra_fee
 
         # 2. Bid-Ask Spread Crossing Cost (Half-Spread)
         # Cost of demanding liquidity at the ask (BUY) or hitting bid (SELL)
@@ -251,10 +305,11 @@ class ExecutionCostModel:
         friction_bps = (total_friction_usd / notional_value) * 10000.0 if notional_value > 0 else 0.0
 
         # Effective execution price
+        per_unit_spread = (spread_cost / qty) if qty > 0 else 0.0
         if side.upper() == "BUY":
-            effective_price = px + (spread_cost / qty) + slippage_per_share
+            effective_price = px + per_unit_spread + slippage_per_share
         else:
-            effective_price = max(0.01, px - (spread_cost / qty) - slippage_per_share)
+            effective_price = max(0.01, px - per_unit_spread - slippage_per_share)
 
         return {
             "asset_class": asset,

@@ -7,6 +7,7 @@ Coverage & Screening, and Market Terminal & Charts.
 from __future__ import annotations
 
 import datetime
+import html
 import os
 from typing import Any, Dict
 
@@ -356,26 +357,51 @@ def render_my_portfolio(ctx: Dict[str, Any]) -> None:
     col_head, col_info = st.columns([4.2, 1.3])
     with col_head:
         st.markdown('<div class="header-style">💼 My Portfolio & Active Positions Book</div>', unsafe_allow_html=True)
-        st.markdown('<div class="meridian-intro">Real-time holdings tracker across Equities, Options, Futures & Crypto — monitoring Total Invested capital, Live Market Value, Unrealized & Realized Return/Loss, and open-market trading volume.</div>', unsafe_allow_html=True)
+        st.markdown('<div class="meridian-intro">Real-time holdings tracker across Equities, Options, Futures & Crypto — supporting US Markets (USD / Alpaca) and Indian Markets (INR / NSE / BSE / Zerodha Kite CLI).</div>', unsafe_allow_html=True)
     with col_info:
         render_tab_info_guide(
             title="My Portfolio & Positions",
-            purpose="Unified institutional portfolio blotter tracking invested capital, live mark-to-market return/loss, and closed trade performance.",
+            purpose="Unified institutional portfolio blotter tracking invested capital, live mark-to-market return/loss, and closed trade performance across US and Indian desks.",
             capabilities=[
+                "Dual Market Desk Switcher: US Equities (USD) and Indian NSE/BSE (INR)",
                 "Total Invested cost basis vs current live Market Value",
-                "Unrealized P&L ($ and %) and Realized Closed P&L ($)",
+                "Unrealized P&L and Realized Closed P&L with Zerodha/NSE & SEC TCA fees",
                 "Per-position Open-Market Trading Volume and 1-click Close Deal",
                 "Quick stock order execution with live volume liquidity preview"
             ],
             use_case="Inspect open risk exposure, monitor live return/loss across asset classes, and execute or close positions cleanly.",
-            methodology="Unified state synchronized from `PaperTradingEngine` (`journal/paper_portfolio.json`) with live mark-to-market pricing."
+            methodology="Unified state synchronized from `PaperTradingEngine` (`journal/paper_portfolio.json` for US, `journal/paper_portfolio_in.json` for India) with Kite CLI + Yahoo live pricing."
         )
 
-    pe_pf = get_paper_trading_engine()
-    sess_info = RealisticFillModel.compute_us_market_session_info()
+    desk_choice = st.radio(
+        "Active Paper Trading Market Desk",
+        ["🇺🇸 US Market (USD / Alpaca)", "🇮🇳 Indian Market NSE/BSE (INR / Kite CLI)"],
+        horizontal=True,
+        key="pf_active_market_desk",
+    )
+    market_region = "IN" if "Indian Market" in desk_choice else "US"
+    st.session_state["active_market_region"] = market_region
+
+    pe_pf = get_paper_trading_engine(market_region=market_region)
+    sess_info = (
+        RealisticFillModel.compute_indian_market_session_info()
+        if market_region == "IN"
+        else RealisticFillModel.compute_us_market_session_info()
+    )
     top_act1, top_act2 = st.columns([4.5, 1.5])
     with top_act1:
-        if sess_info.get("is_open"):
+        if market_region == "IN":
+            if sess_info.get("is_open"):
+                st.success(
+                    f"🟢 **NSE/BSE Indian Equity Market OPEN** (`{sess_info.get('ist_time_str')}`) · "
+                    "INR Paper Desk Active (Zerodha CNC/MIS Statutory STT, NSE Txn, SEBI, Stamp Duty & GST Modeled)"
+                )
+            else:
+                st.info(
+                    f"🕒 **NSE/BSE Indian Equity Market CLOSED** (`{sess_info.get('ist_time_str')}` · Next Open: `{sess_info.get('next_open_ist')}`) · "
+                    "Equity orders queue as `PENDING_OPEN` (or enable After-Hours Paper in Auto-Pilot to test immediately)."
+                )
+        elif sess_info.get("is_open"):
             st.success(
                 f"🟢 **US Equity/Options Market OPEN** (`{sess_info.get('et_time_str')}`) · "
                 "Real Brokerage Simulation Active (Live Bid/Ask Slippage + Commissions/SEC Fees + Brackets + Short Borrow + Corp Actions)"
@@ -386,11 +412,27 @@ def render_my_portfolio(ctx: Dict[str, Any]) -> None:
                 "Equity/Options orders queue as `PENDING_OPEN`; Crypto (`-USD`) trades 24/7."
             )
     with top_act2:
-        if st.button("🔄 Refresh Live MTM Prices", key="btn_pf_refresh_mtm", type="primary", width="stretch"):
+        if st.button("🔄 Refresh Live MTM Prices", key=f"btn_pf_refresh_mtm_{market_region}", type="primary", width="stretch"):
             _refresh_live_market_caches()
             pe_pf.mark_to_market()
             st.toast("✅ Portfolio marked to latest live market prices & brokerage lifecycle reconciled!", icon="🟢")
             st.rerun()
+
+    if market_region == "IN":
+        try:
+            from tools.indian_market_intel import get_india_macro_pulse
+            pulse = get_india_macro_pulse()
+            pm = pulse.get("metrics") or {}
+            p1, p2, p3, p4 = st.columns(4)
+            n50 = pm.get("^NSEI") or {}
+            bnk = pm.get("^NSEBANK") or {}
+            vix = pm.get("^INDIAVIX") or {}
+            p1.metric("NIFTY 50", f"{float(n50.get('price') or 0):,.2f}", f"{float(n50.get('change_pct') or 0):+.2f}%")
+            p2.metric("BANK NIFTY", f"{float(bnk.get('price') or 0):,.2f}", f"{float(bnk.get('change_pct') or 0):+.2f}%")
+            p3.metric("INDIA VIX", f"{float(vix.get('price') or 0):.2f}", f"{float(vix.get('change_pct') or 0):+.2f}%")
+            p4.metric("India Macro Regime", str(pulse.get("regime", "BALANCED")).replace("_", " "))
+        except Exception:
+            pass
 
     pf_state = pe_pf.load_portfolio()
     pf_curr = pf_state.get("currency_symbol", "$")
@@ -446,15 +488,28 @@ def render_my_portfolio(ctx: Dict[str, Any]) -> None:
     except Exception:
         pass
 
-    tab_autopilot, tab_blotter, tab_desk_v2 = st.tabs([
-        "🤖 Auto-Pilot & Live Chart Monitor",
-        "💼 Positions Blotter & Quick Trade",
-        "🛡️ Desk Risk & Attribution (V2)",
-    ])
+    if market_region == "IN":
+        tab_autopilot, tab_blotter, tab_desk_v2, tab_kite_cli = st.tabs([
+            "🤖 Auto-Pilot & Live Chart Monitor",
+            "💼 Positions Blotter & Quick Trade",
+            "🛡️ Desk Risk & Attribution (V2)",
+            "🪔 Zerodha Kite CLI & Terminal",
+        ])
+    else:
+        tab_autopilot, tab_blotter, tab_desk_v2 = st.tabs([
+            "🤖 Auto-Pilot & Live Chart Monitor",
+            "💼 Positions Blotter & Quick Trade",
+            "🛡️ Desk Risk & Attribution (V2)",
+        ])
 
     with tab_autopilot:
         from views.auto_portfolio_tab import render_auto_portfolio_monitor
-        render_auto_portfolio_monitor()
+        render_auto_portfolio_monitor(market_region=market_region)
+
+    if market_region == "IN":
+        with tab_kite_cli:
+            from views.auto_portfolio_tab import render_kite_cli_terminal_tab
+            render_kite_cli_terminal_tab(pe=pe_pf)
 
     with tab_desk_v2:
         from views.desk_v2_tab import render_desk_v2_tab
@@ -467,34 +522,39 @@ def render_my_portfolio(ctx: Dict[str, Any]) -> None:
         # Real-Life Brokerage Order Ticket (Market / Limit / Stop + Stop-Loss / Take-Profit Brackets)
         with st.expander("⚡ Brokerage Order Ticket (Market / Limit / Stop + SL/TP Brackets & Live Volume)", expanded=len(pf_open) == 0):
             qo1, qo2, qo3, qo4, qo5 = st.columns([1.2, 0.9, 0.9, 1.0, 1.0])
+            default_sym_val = (
+                st.session_state.get("active_ticker", "RELIANCE.NS")
+                if (market_region == "IN" and str(st.session_state.get("active_ticker", "")).endswith((".NS", ".BO")))
+                else ("RELIANCE.NS" if market_region == "IN" else st.session_state.get("active_ticker", "NVDA"))
+            )
             with qo1:
-                pf_order_sym = st.text_input("Ticker", value=st.session_state.get("active_ticker", "NVDA"), key="pf_quick_sym").strip().upper()
+                pf_order_sym = st.text_input("Ticker", value=default_sym_val, key=f"pf_quick_sym_{market_region}").strip().upper()
             with qo2:
-                pf_order_side = st.selectbox("Side", ["BUY", "SELL"], key="pf_quick_side")
+                pf_order_side = st.selectbox("Side", ["BUY", "SELL"], key=f"pf_quick_side_{market_region}")
             with qo3:
-                pf_order_qty = st.number_input("Quantity", min_value=0.01, max_value=50000.0, value=10.0, step=1.0, key="pf_quick_qty")
+                pf_order_qty = st.number_input("Quantity", min_value=0.01, max_value=50000.0, value=10.0, step=1.0, key=f"pf_quick_qty_{market_region}")
             with qo4:
-                pf_order_asset = st.selectbox("Asset Class", ["Equities", "Crypto"], key="pf_quick_asset")
+                pf_order_asset = st.selectbox("Asset Class", ["Equities"] if market_region == "IN" else ["Equities", "Crypto"], key=f"pf_quick_asset_{market_region}")
             with qo5:
-                pf_order_type = st.selectbox("Order Type", ["Market", "Limit", "Stop"], key="pf_quick_otype")
+                pf_order_type = st.selectbox("Order Type", ["Market", "Limit", "Stop"], key=f"pf_quick_otype_{market_region}")
 
             ob1, ob2, ob3, ob4 = st.columns([1.1, 1.1, 1.1, 2.2])
             with ob1:
                 pf_trigger_px = st.number_input(
-                    "Limit / Stop Price ($)",
+                    f"Limit / Stop Price ({pf_curr})",
                     min_value=0.0,
                     value=0.0,
                     step=0.5,
                     disabled=(pf_order_type == "Market"),
-                    key="pf_quick_trigger_px",
+                    key=f"pf_quick_trigger_px_{market_region}",
                     help="Used when Order Type is Limit or Stop.",
                 )
             with ob2:
-                pf_sl_px = st.number_input("Stop-Loss ($ optional)", min_value=0.0, value=0.0, step=0.5, key="pf_quick_sl_px")
+                pf_sl_px = st.number_input(f"Stop-Loss ({pf_curr} optional)", min_value=0.0, value=0.0, step=0.5, key=f"pf_quick_sl_px_{market_region}")
             with ob3:
-                pf_tp_px = st.number_input("Take-Profit ($ optional)", min_value=0.0, value=0.0, step=0.5, key="pf_quick_tp_px")
+                pf_tp_px = st.number_input(f"Take-Profit ({pf_curr} optional)", min_value=0.0, value=0.0, step=0.5, key=f"pf_quick_tp_px_{market_region}")
             with ob4:
-                pf_order_thesis = st.text_input("Investment Thesis", value=f"Portfolio {pf_order_side.lower()} allocation in {pf_order_sym}", key="pf_quick_thesis")
+                pf_order_thesis = st.text_input("Investment Thesis", value=f"Portfolio {pf_order_side.lower()} allocation in {pf_order_sym}", key=f"pf_quick_thesis_{market_region}")
 
             _render_stock_liquidity_strip(pf_order_sym, pf_order_qty)
             _q_preview = get_cached_fast_quotes((pf_order_sym,)).get(pf_order_sym, {}) if pf_order_sym else {}
@@ -508,16 +568,21 @@ def render_my_portfolio(ctx: Dict[str, Any]) -> None:
                     price=_ref_px,
                     average_daily_volume=float(_q_preview.get("avg_volume") or 500000.0) or 500000.0,
                     is_maker=(pf_order_type == "Limit"),
+                    market_region=market_region,
+                    symbol=pf_order_sym,
                 )
+                _disp_c = html.escape(pf_curr)
                 st.caption(
-                    f"Est. Fill Notional: **\\${float(pf_order_qty) * _ref_px:,.2f}** · "
-                    f"Est. Bid/Ask Slippage + Fees: **\\${_est_tca['total_friction_usd']:,.2f}** ({_est_tca['friction_basis_points']:.1f} bps · "
-                    f"Fees/Reg: \\${_est_tca['commission_and_clearing_fees_usd']:,.2f}, Half-Spread: \\${_est_tca['half_spread_cost_usd']:,.2f}, Impact: \\${_est_tca['market_impact_slippage_usd']:,.2f})"
+                    f"Est. Fill Notional: **{_disp_c}{float(pf_order_qty) * _ref_px:,.2f}** · "
+                    f"Est. Slippage + Statutory Fees: **{_disp_c}{_est_tca['total_friction_usd']:,.2f}** ({_est_tca['friction_basis_points']:.1f} bps · "
+                    f"Fees/Tax: {_disp_c}{_est_tca['commission_and_clearing_fees_usd']:,.2f}, Half-Spread: {_disp_c}{_est_tca['half_spread_cost_usd']:,.2f}, Impact: {_disp_c}{_est_tca['market_impact_slippage_usd']:,.2f})"
                 )
             if pf_order_asset == "Equities" and not sess_info.get("is_open"):
-                st.caption(f"🕒 US market currently closed (`{sess_info.get('et_time_str')}`). Order will reserve cash/margin and queue as `PENDING_OPEN` until `{sess_info.get('next_open_et')}`.")
+                _nxt_t = sess_info.get("next_open_ist") if market_region == "IN" else sess_info.get("next_open_et")
+                _cur_t = sess_info.get("ist_time_str") if market_region == "IN" else sess_info.get("et_time_str")
+                st.caption(f"🕒 Market currently closed (`{_cur_t}`). Order will reserve cash/margin and queue as `PENDING_OPEN` until `{_nxt_t}`.")
 
-            if st.button(f"🟢 Submit {pf_order_type} {pf_order_side} {pf_order_qty:g} {pf_order_sym}", key="btn_pf_exec_stock", type="primary"):
+            if st.button(f"🟢 Submit {pf_order_type} {pf_order_side} {pf_order_qty:g} {pf_order_sym}", key=f"btn_pf_exec_stock_{market_region}", type="primary"):
                 q_exec = get_cached_fast_quotes((pf_order_sym,)).get(pf_order_sym, {})
                 exec_px = float(q_exec.get("price") or 0.0)
                 if exec_px <= 0:

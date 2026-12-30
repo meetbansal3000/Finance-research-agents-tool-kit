@@ -216,6 +216,13 @@ class DayTraderSkillBridge:
         before any Auto-Pilot or Alpaca Paper order is placed.
         """
         sym = str(symbol or "").strip().upper()
+        import re as _re
+        from tools.market_calendar import is_indian_market_symbol
+        check_sym = (
+            (_re.sub(r"[^A-Z]", "", sym.split(".")[0].split(":")[-1])[:4] or "INDX")
+            if is_indian_market_symbol(sym)
+            else sym
+        )
         clean_side = str(side or "BUY").strip().upper()
         px = float(entry_price or 0.0)
         sl = float(stop_loss_price or 0.0)
@@ -302,7 +309,7 @@ class DayTraderSkillBridge:
 
         if clean_side == "BUY":
             plan = {
-                "symbol": sym,
+                "symbol": check_sym,
                 "side": "buy",
                 "setup": setup,
                 "date": today_et,
@@ -372,7 +379,7 @@ class DayTraderSkillBridge:
                     "max_loss_usd": 0.0,
                 }
             order = {
-                "symbol": sym,
+                "symbol": check_sym,
                 "side": "sell",
                 "qty": str(qty),
                 "type": "market",
@@ -408,7 +415,7 @@ class DayTraderSkillBridge:
                 p_val = abs(p_qty) * p_px * p_mult
 
             if p_sym == sym and p_ac != "Options":
-                pf_positions.append({"symbol": p_sym, "qty": p_qty})
+                pf_positions.append({"symbol": check_sym, "qty": p_qty})
                 accounted_value += p_qty * px
             else:
                 pos_ticker = (
@@ -416,7 +423,7 @@ class DayTraderSkillBridge:
                     if p_ac == "Options"
                     else p_sym
                 )
-                if pos_ticker == sym:
+                if pos_ticker == sym or pos_ticker == check_sym:
                     pos_ticker = f"{p_sym}_OPT"
                 pf_positions.append({
                     "symbol": pos_ticker,
@@ -434,7 +441,7 @@ class DayTraderSkillBridge:
             })
 
         portfolio_doc = {"cash": cash, "equity": eq, "positions": pf_positions}
-        prices_doc = {sym: px}
+        prices_doc = {check_sym: px}
         state_doc = {"orders": [{"time": check_now_utc.isoformat() + "Z", "side": "buy", "symbol": f"_HIST_{i}", "max_loss": 0.0} for i in range(int(trades_today))]}
 
         risk_res = risk_mod.check(
@@ -465,6 +472,8 @@ class DayTraderSkillBridge:
                 reasons = filtered
         passed = len(reasons) == 0
         status_str = "PASS" if passed else str(r0.get("status") or "BLOCK")
+        if isinstance(order, dict):
+            order["symbol"] = sym
         return {
             "available": True,
             "passed": passed,

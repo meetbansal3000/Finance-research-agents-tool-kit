@@ -35,6 +35,7 @@ DEFAULT_BLOCKED_TRADES_LOG_PATH = PROJECT_ROOT / "journal" / "blocked_trades.jso
 DEFAULT_BETA_CACHE_PATH = PROJECT_ROOT / "journal" / "beta_cache.json"
 
 ET_TZ = ZoneInfo("America/New_York")
+IST_TZ = ZoneInfo("Asia/Kolkata")
 _LOG_WRITE_LOCK = threading.Lock()
 _BETA_CACHE_LOCK = threading.Lock()
 _OCC_OPTION_RE = re.compile(r"^([A-Z]{1,6})\d{6}[CP]\d{8}$")
@@ -78,6 +79,41 @@ _ROLLING_BETA_CACHE: Dict[str, float] = {
     "WMT": 0.60,
     "COST": 0.75,
     "JPM": 1.05,
+    # Indian NSE Benchmarks & Liquid Nifty 50 Betas (vs NIFTY 50)
+    "^NSEI": 1.0,
+    "NIFTYBEES.NS": 1.0,
+    "BANKBEES.NS": 1.15,
+    "GOLDBEES.NS": 0.10,
+    "ITBEES.NS": 1.05,
+    "RELIANCE.NS": 1.05,
+    "TCS.NS": 0.85,
+    "INFY.NS": 0.95,
+    "HDFCBANK.NS": 1.05,
+    "ICICIBANK.NS": 1.10,
+    "SBIN.NS": 1.25,
+    "AXISBANK.NS": 1.20,
+    "KOTAKBANK.NS": 0.95,
+    "BAJFINANCE.NS": 1.30,
+    "BHARTIARTL.NS": 0.85,
+    "LT.NS": 1.15,
+    "ITC.NS": 0.70,
+    "HINDUNILVR.NS": 0.65,
+    "MARUTI.NS": 0.95,
+    "M&M.NS": 1.10,
+    "SUNPHARMA.NS": 0.65,
+    "TITAN.NS": 0.95,
+    "NTPC.NS": 0.95,
+    "POWERGRID.NS": 0.80,
+    "TATASTEEL.NS": 1.35,
+    "WIPRO.NS": 0.95,
+    "HCLTECH.NS": 0.90,
+    "ADANIENT.NS": 1.65,
+    "ADANIPORTS.NS": 1.40,
+    "HAL.NS": 1.25,
+    "BEL.NS": 1.30,
+    "TRENT.NS": 1.25,
+    "ULTRACEMCO.NS": 0.95,
+    "ASIANPAINT.NS": 0.75,
 }
 
 # GICS Sector classification table for core equities & sector ETFs (fallback: "OTHER")
@@ -228,6 +264,50 @@ GICS_SECTOR_MAP: Dict[str, str] = {
     "IVV": "Broad Index",
     "VOO": "Broad Index",
     "TLT": "Fixed Income",
+    # Indian NSE Equities & ETFs
+    "RELIANCE.NS": "Energy",
+    "ONGC.NS": "Energy",
+    "BPCL.NS": "Energy",
+    "COALINDIA.NS": "Energy",
+    "TCS.NS": "Information Technology",
+    "INFY.NS": "Information Technology",
+    "WIPRO.NS": "Information Technology",
+    "HCLTECH.NS": "Information Technology",
+    "TECHM.NS": "Information Technology",
+    "ITBEES.NS": "Information Technology",
+    "HDFCBANK.NS": "Financials",
+    "ICICIBANK.NS": "Financials",
+    "SBIN.NS": "Financials",
+    "AXISBANK.NS": "Financials",
+    "KOTAKBANK.NS": "Financials",
+    "BAJFINANCE.NS": "Financials",
+    "BAJAJFINSV.NS": "Financials",
+    "BANKBEES.NS": "Financials",
+    "BHARTIARTL.NS": "Communication Services",
+    "LT.NS": "Industrials",
+    "HAL.NS": "Industrials",
+    "BEL.NS": "Industrials",
+    "ADANIPORTS.NS": "Industrials",
+    "ADANIENT.NS": "Industrials",
+    "ITC.NS": "Consumer Staples",
+    "HINDUNILVR.NS": "Consumer Staples",
+    "NESTLEIND.NS": "Consumer Staples",
+    "MARUTI.NS": "Consumer Discretionary",
+    "M&M.NS": "Consumer Discretionary",
+    "TITAN.NS": "Consumer Discretionary",
+    "TRENT.NS": "Consumer Discretionary",
+    "ASIANPAINT.NS": "Materials",
+    "TATASTEEL.NS": "Materials",
+    "JSWSTEEL.NS": "Materials",
+    "ULTRACEMCO.NS": "Materials",
+    "GOLDBEES.NS": "Materials",
+    "SUNPHARMA.NS": "Health Care",
+    "CIPLA.NS": "Health Care",
+    "DRREDDY.NS": "Health Care",
+    "NTPC.NS": "Utilities",
+    "POWERGRID.NS": "Utilities",
+    "NIFTYBEES.NS": "Broad Index",
+    "^NSEI": "Broad Index",
 }
 
 
@@ -657,7 +737,7 @@ def check_macro_regime_gate(
             "reason": "OK",
         }
 
-    benchmarks = ("SPY", "QQQ", "IWM")
+    benchmarks = ("NIFTYBEES.NS", "BANKBEES.NS", "^NSEI") if any(k in macro_signals for k in ("NIFTYBEES.NS", "BANKBEES.NS", "^NSEI")) else ("SPY", "QQQ", "IWM")
     bear_count = 0
     bull_count = 0
     checked = 0
@@ -720,14 +800,29 @@ def is_eod_entry_cutoff_active(
     cutoff_hhmm: str = "15:25",
     *,
     allow_after_hours: bool = False,
+    market_region: str = "US",
 ) -> Tuple[bool, str]:
     """
-    Return `(blocked, reason)` when US Eastern time is on or after `cutoff_hhmm`
-    (shifted 35m before 13:00 ET close on NYSE half-days) or on NYSE holidays.
+    Return `(blocked, reason)` when session time is on or after `cutoff_hhmm`
+    or on exchange holidays.
     Exits and stop-losses remain active; only new entries are halted.
     """
     if allow_after_hours:
         return False, "AFTER_HOURS_OVERRIDE"
+    reg = (market_region or "US").strip().upper()
+    if reg == "IN":
+        from tools.market_calendar import is_nse_holiday
+        dt_ist = (now_et or datetime.datetime.now(IST_TZ)).astimezone(IST_TZ)
+        d_ist = dt_ist.date()
+        if is_nse_holiday(d_ist):
+            return True, f"NSE holiday ({d_ist.isoformat()}): new entries halted."
+        eff_label = "15:10" if str(cutoff_hhmm or "") in ("", "15:25") else str(cutoff_hhmm)
+        parts = eff_label.split(":", 1)
+        cutoff_t = datetime.time(int(parts[0]), int(parts[1]))
+        if dt_ist.weekday() < 5 and dt_ist.time() >= cutoff_t:
+            return True, f"NSE EOD entry cutoff active ({dt_ist.strftime('%H:%M')} IST >= {eff_label} IST)."
+        return False, "WITHIN_ENTRY_WINDOW"
+
     from tools.market_calendar import is_nyse_early_close, is_nyse_holiday, nyse_session_close_time
 
     dt_et = (now_et or datetime.datetime.now(ET_TZ)).astimezone(ET_TZ)
@@ -990,12 +1085,16 @@ class RiskBudgetEngine:
         allow_after_hours: bool = False,
         allow_sector_scale_down: bool = True,
         min_order_usd: float = 0.0,
+        market_region: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Run full Desk V2 risk checks and sizing for a proposed equity/ETF entry."""
+        from tools.market_calendar import is_indian_market_symbol
         cfg = self.config
         sym = str(symbol or "").strip().upper()
         clean_side = str(side or "BUY").upper()
-        dt_et = (now_et or datetime.datetime.now(ET_TZ)).astimezone(ET_TZ)
+        eff_region = (market_region or ("IN" if is_indian_market_symbol(sym) else "US")).strip().upper()
+        eff_tz = IST_TZ if eff_region == "IN" else ET_TZ
+        dt_et = (now_et or datetime.datetime.now(eff_tz)).astimezone(eff_tz)
 
         def _reject(rule: str, reason: str, metric: Any = None, limit: Any = None, **extra: Any) -> Dict[str, Any]:
             self._audit_block(
@@ -1018,11 +1117,12 @@ class RiskBudgetEngine:
                 **extra,
             }
 
-        # 1. Hard EOD entry cutoff (15:25 ET)
+        # 1. Hard EOD entry cutoff (15:25 ET US / 15:10 IST India)
         cutoff_hit, cutoff_reason = is_eod_entry_cutoff_active(
             now_et=dt_et,
             cutoff_hhmm=cfg.eod_entry_cutoff_et,
             allow_after_hours=allow_after_hours,
+            market_region=eff_region,
         )
         if cutoff_hit:
             return _reject("EOD_ENTRY_CUTOFF", cutoff_reason, metric=dt_et.strftime("%H:%M"), limit=cfg.eod_entry_cutoff_et)

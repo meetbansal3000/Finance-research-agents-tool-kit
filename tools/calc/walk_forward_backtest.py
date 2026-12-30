@@ -1299,7 +1299,7 @@ class AlgoOpportunityScanner:
         tca_cost_est = float(ExecutionCostModel.calculate_execution_costs(
             asset_class="Options" if "OPTIONS" in strategy_type else "Equities",
             side="BUY" if "BUY" in action else "SELL",
-            quantity=10.0 if "OPTIONS" in strategy_type else math.floor(base_alloc / spot_price),
+            quantity=10.0 if "OPTIONS" in strategy_type else max(1.0, math.floor(base_alloc / max(float(spot_price or 0.0), 0.01))),
             price=spot_price
         ).get("total_friction_usd", 0.0))
 
