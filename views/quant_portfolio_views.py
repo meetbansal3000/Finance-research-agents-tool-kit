@@ -7,6 +7,7 @@ Supply Chain & Logistics Risk, and Interactive 3D Pipeline Map.
 from __future__ import annotations
 
 import datetime
+import html as html_lib
 import os
 from typing import Any, Dict
 
@@ -16,6 +17,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 import yfinance as yf
 
+from agents.market_intelligence.schemas import AGENT_REGISTRY
 from tools.backtest import BacktestSandbox
 from tools.calc.supply_chain_opt import SupplyChainLogisticsOptimizer
 from tools.data_layer import DataLayer
@@ -927,188 +929,112 @@ def render_pipeline_map(ctx: Dict[str, Any]) -> None:
     col_head, col_info = st.columns([4.2, 1.3])
     with col_head:
         st.markdown('<div class="header-style">Interactive 3D Pipeline Map</div>', unsafe_allow_html=True)
-        st.markdown('<div class="meridian-intro">Spatial WebGL 3D visualization of the multi-agent research pipeline: orbital rotation, node inspection, and live simulation.</div>', unsafe_allow_html=True)
+        st.markdown('<div class="meridian-intro">Spatial WebGL 3D AI Agent Bot org chart of the 23-agent Market Intelligence hierarchy: orbital rotation, bot inspection, hard review firewall, and 4-phase live flow simulation.</div>', unsafe_allow_html=True)
     with col_info:
         render_tab_info_guide(
             title="Interactive 3D Pipeline Map",
-            purpose="Explore the spatial architecture of the autonomous research pipeline in interactive 3D.",
+            purpose="Explore the complete 23-agent Market Intelligence hierarchy (1 Chief, 5 Leads, 17 Specialists) rendered as interactive 3D AI agent bots.",
             capabilities=[
-                "Interactive WebGL Three.js spatial canvas with 360° orbit, pan, and zoom",
-                "Node telemetry inspection (inputs, outputs, verification rules, source links)",
-                "Live step-by-step pipeline simulation with traveling data packets",
-                "Expandable contract handoffs specification"
+                "Interactive WebGL Three.js bot org chart with Front Org View & 3D Orbit View",
+                "Click any of the 23 AI bots to inspect owned data slice, excluded scope, reused modules, and code path",
+                "4-phase live simulation: Parallel Dispatch -> Synthesis -> Hard-Firewall Review -> HMAC Verification Loop",
+                "Dynamic roster synced directly from AGENT_REGISTRY plus 14 preserved legacy/Meridian modules"
             ],
-            use_case="Verify mathematical boundaries, data handoffs, and verification policies governing the autonomous agents.",
-            methodology="Three.js r128 WebGL rendering pipeline; deterministic node-to-node contract specifications."
+            use_case="Verify disjoint specialist ownership, fetch-once source discipline, and independent review gatekeeping.",
+            methodology="Three.js r128 WebGL AI bot scene generated dynamically from agents.market_intelligence.schemas.AGENT_REGISTRY."
         )
 
     col_3d1, col_3d2, col_3d3, col_3d4 = st.columns(4)
     with col_3d1:
-        st.markdown(render_stat_card("Active Agent Nodes", "5 Core Modules", "Zero Bottleneck Flow", "🌐", True, note="EDGAR -> Analyst -> Verifier -> Skeptic -> Ledger"), unsafe_allow_html=True)
+        st.markdown(render_stat_card("AI Agent Hierarchy", "23 Agent Bots", "1 Chief · 5 Leads · 17 Specialists", "🤖", True, note="Dynamic AGENT_REGISTRY Topology"), unsafe_allow_html=True)
     with col_3d2:
-        st.markdown(render_stat_card("Pipeline Verification", "100% AUDITED", "HMAC-SHA256 Enforced", "🔒", True, note="Cryptographic Checkpoints"), unsafe_allow_html=True)
+        st.markdown(render_stat_card("Zero Duplication", "Disjoint Scopes", "Fetch-Once Source Hub", "🧩", True, note="Pairwise-Disjoint owned_inputs"), unsafe_allow_html=True)
     with col_3d3:
-        st.markdown(render_stat_card("Spatial Rendering", "60 FPS WebGL", "Three.js Hardware Accelerated", "🎮", True, note="Interactive Orbit & Pan"), unsafe_allow_html=True)
+        st.markdown(render_stat_card("Pipeline Verification", "100% AUDITED", "HMAC-SHA256 + Review Loop", "🔒", True, note="Hard-Firewall Division 5 Gate"), unsafe_allow_html=True)
     with col_3d4:
-        st.markdown(render_stat_card("Data Pipeline Throughput", "REAL-TIME", "Parallel Ingestion", "⚡", True, note="Asynchronous Queue Dispatch"), unsafe_allow_html=True)
+        st.markdown(render_stat_card("Spatial Rendering", "60 FPS WebGL", "Interactive 3D Bot Architecture", "🎮", True, note="Front Org & 3D Orbit Views"), unsafe_allow_html=True)
     st.markdown("<div style='height: 1rem;'></div>", unsafe_allow_html=True)
 
-    # 3D Interactive WebGL Component
-    workflow_3d_html = render_interactive_3d_workflow(height=620)
-    components.html(workflow_3d_html, height=640, scrolling=False)
+    # 3D Interactive WebGL AI Agent Bot Org Chart
+    workflow_3d_html = render_interactive_3d_workflow(height=700)
+    components.html(workflow_3d_html, height=720, scrolling=False)
 
-    # Detailed Multi-Agent Roster Below 3D View
+    # Dynamic 23-Agent Market Intelligence Roster
     st.divider()
-    st.markdown("### 🤖 Multi-Agent Roster & System Roles")
-    st.caption("Each agent in the research committee operates with deterministic mathematical boundaries, strict tool policies, and zero tolerance for mental arithmetic or hallucinations.")
+    st.markdown("### 🤖 23-Agent Market Intelligence Roster")
+    st.caption("Generated dynamically from `agents.market_intelligence.schemas.AGENT_REGISTRY` (1 Chief · 5 Division Leads · 17 Specialists) with disjoint ownership and fetch-once reuse.")
 
-    agent_roster = [
-        {
-            "name": "Pipeline Orchestrator",
-            "file": "run_research.py",
-            "role": "Central Workflow Conductor",
-            "badge": "CONTROLLER",
-            "color": "#38BDF8",
-            "desc": "Initializes workflow runs, generates immutable session hashes, handles multi-stage agent sequencing, manages the conditional error repair loop, and packages final cryptographic research dossiers.",
-            "rule": "Zero Hand-Written Output: Guarantees every generated report is 100% agent-authored and audits run lifecycle states."
-        },
-        {
-            "name": "Analyst Agent",
-            "file": "agents/analyst.py",
-            "role": "Primary Modeling & Thesis Engine",
-            "badge": "MODELER",
-            "color": "#10B981",
-            "desc": "Extracts raw financial line items from primary SEC EDGAR 10-K/10-Q filings, executes valuation models (DCF, multiples, operating margins) via audited calculation tools, and drafts institutional research theses.",
-            "rule": "Zero Mental Arithmetic: Banned from performing math internally; must record every calculation with a valid [LEDGER_XXXX] provenance tag."
-        },
-        {
-            "name": "Verifier Agent",
-            "file": "agents/verifier.py",
-            "role": "Adversarial Cryptographic Auditor",
-            "badge": "AUDITOR",
-            "color": "#F59E0B",
-            "desc": "Acts as an uncompromising factual compliance auditor. Intercepts the Analyst report, re-opens primary filing sidecars, recomputes every ratio from scratch, checks HMAC-SHA256 signatures, and triggers a single-pass repair loop if errors exist.",
-            "rule": "Zero Silent Pass: Every untagged figure or calculation discrepancy immediately fails verification with an audit flag in `<report>.audit.md`."
-        },
-        {
-            "name": "Skeptic Agent",
-            "file": "agents/skeptic.py",
-            "role": "Red-Team Devil's Advocate",
-            "badge": "RED-TEAM",
-            "color": "#F43F5E",
-            "desc": "Constructs the evidence-backed bear case. Stress-tests management assumptions by solving for Reverse DCF market-implied growth, shocking operating margins by -200 bps, and raising WACC by +100 bps to reveal downside fair value floors.",
-            "rule": "Evidence-Backed Skepticism: Must state 'No strong counter-evidence found' if valuation and balance sheet are pristine; prohibited from fabricating synthetic bear cases."
-        },
-        {
-            "name": "Financial Copilot Agent",
-            "file": "agents/antigravity_agent.py",
-            "role": "Interactive Conversational Assistant",
-            "badge": "COPILOT",
-            "color": "#818CF8",
-            "desc": "Powers the interactive research copilot (Module 6) using Gemini and autonomous tools. Routes natural-language queries into audited tools (quotes, metrics, DCF, portfolio optimization) with multi-turn conversational memory.",
-            "rule": "Deterministic Tool Fallback: Automatically invokes audited local computation tools if external API quotas or networks are unavailable."
-        },
-        {
-            "name": "NVIDIA Research Agent",
-            "file": "agents/nvidia_agent.py",
-            "role": "GPU Reasoning & cuOpt Optimization Specialist",
-            "badge": "OPTIMIZER",
-            "color": "#76B900",
-            "desc": "Bridges research workflows with GPU-accelerated deep reasoning (Nemotron) and cuOpt algorithmic formulation (Capacitated Vehicle Routing & Quadratic Programming portfolio optimization).",
-            "rule": "Cryptographic Attribution: Registers GPU inferences and cuOpt solver solutions into ProvenanceLedger under `NVIDIA_NIM_INFERENCE`."
-        },
-        {
-            "name": "Note Extractor Agent",
-            "file": "agents/note_extractor.py",
-            "role": "SEC 10-K Footnote Specialist",
-            "badge": "DISCLOSURES",
-            "color": "#EC4899",
-            "desc": "Parses unstructured disclosures inside SEC Item 8 Financial Statement Footnotes to uncover hidden customer concentration risks (revenue > 10%) and geographic segment shifts.",
-            "rule": "Verifiable Quote Anchoring: Quotes verbatim SEC disclosures and registers exact filing accession coordinates into the provenance vault."
-        },
-        {
-            "name": "Evidence Vault & Provenance Ledger",
-            "file": "tools/data_layer.py & tools/ledger.py",
-            "role": "Cryptographic Data Foundation",
-            "badge": "VAULT",
-            "color": "#A855F7",
-            "desc": "Serves as the immutable single source of truth for the multi-agent committee. Pulls official SEC EDGAR filings, logs calculation provenance trees, and signs outputs with HMAC-SHA256 hashes.",
-            "rule": "Tamper-Evident History: Guarantees that no data point can be altered post-execution without invalidating the cryptographic checksum."
-        },
-        {
-            "name": "Meridian Multi-Asset Master Orchestrator",
-            "file": "agents/meridian_orchestrator.py",
-            "role": "Cross-Asset Master Conductor",
-            "badge": "MULTI-ASSET",
-            "color": "#38BDF8",
-            "desc": "Coordinates 5 specialized desks across Options, Futures, Fixed Income, Crypto, and Risk. Synthesizes cross-asset investment dossiers and enforces CRO risk gatekeeping.",
-            "rule": "Mandatory CRO Gatekeeping: Prohibited from approving allocations with critical risk or leverage breaches."
-        },
-        {
-            "name": "Options Greek Strategist",
-            "file": "agents/options_greek_agent.py",
-            "role": "Derivatives & Volatility Specialist",
-            "badge": "OPTIONS",
-            "color": "#818CF8",
-            "desc": "Computes exact Black-Scholes 1st and 2nd-order Greeks, models IV skew, simulates multi-leg options strategy payoffs, and prescribes delta-hedging overlays.",
-            "rule": "Analytical Precision: Enforces zero numerical shortcuts on Gamma/Vanna/Volga and flags near-expiry gamma cliffs."
-        },
-        {
-            "name": "Futures & Commodity Desk Agent",
-            "file": "agents/futures_commodity_agent.py",
-            "role": "Curve & Roll Yield Specialist",
-            "badge": "COMMODITIES",
-            "color": "#F59E0B",
-            "desc": "Evaluates cost-of-carry pricing, analyzes Contango vs. Backwardation term structures, computes annualized roll yield decay/boost, and stress-tests exchange margins.",
-            "rule": "Margin Discipline: Enforces strict 10x leverage caps and alerts on contango roll drag >10%/year."
-        },
-        {
-            "name": "Fixed Income Macro Agent",
-            "file": "agents/fixed_income_macro_agent.py",
-            "role": "Rates & Duration Strategist",
-            "badge": "MACRO-RATES",
-            "color": "#10B981",
-            "desc": "Analyzes sovereign yield curve inversions (2Y-10Y, 3M-10Y), computes Macaulay/Modified duration, Convexity, and DV01, and simulates interest rate shocks.",
-            "rule": "Inversion Surveillance: Automatically flags 2Y-10Y curve inversions as macro recession alerts."
-        },
-        {
-            "name": "Crypto & 24/7 Derivatives Agent",
-            "file": "agents/crypto_derivatives_agent.py",
-            "role": "24/7 Digital Derivatives Specialist",
-            "badge": "CRYPTO-24/7",
-            "color": "#06B6D4",
-            "desc": "Monitors perpetual swap 8h funding rates, compound APY, cash-and-carry basis arbitrage, and models liquidation cascade risks across continuous markets.",
-            "rule": "Liquidation Protection: Flags liquidation buffers <8% and excessive speculative funding dislocations."
-        },
-        {
-            "name": "Cross-Asset Risk Officer",
-            "file": "agents/cross_asset_risk_officer.py",
-            "role": "Chief Risk Officer Gatekeeper",
-            "badge": "CRO-AUDIT",
-            "color": "#F43F5E",
-            "desc": "Independent risk gatekeeper computing Parametric VaR (95%/99%), Expected Shortfall (CVaR), historical crisis stress testing, and maintains the Master Red Flags Registry.",
-            "rule": "Binding Gatekeeper Veto: Has unconditional authority to reject portfolios exceeding institutional VaR caps."
-        }
+    division_groups = [
+        ("executive", "Tier 1 · Chief Market Intelligence Officer", "#F8FAFC", "Platinum Octagon Bot"),
+        ("market_news", "Division 1 · Market News Research (Lead + 5 Specialists)", "#FF2D55", "Crimson Sphere Bots"),
+        ("equity_research", "Division 2 · Equity Research (Lead + 3 Specialists)", "#2563EB", "Electric Blue Sphere Bots"),
+        ("industry_geopolitics", "Division 3 · Industry & Geopolitical Research (Lead + 2 Specialists)", "#F97316", "Orange Cloud Bots"),
+        ("market_activity", "Division 4 · Market Activity & Ownership (Lead + 4 Specialists)", "#10B981", "Emerald Squircle Bots"),
+        ("research_review", "Division 5 · Independent Research Review (Lead + 3 Specialists · Hard Firewall)", "#CBD5E1", "Silver Wedge Bots"),
     ]
 
-    r_cols = st.columns(2)
-    for idx, agent in enumerate(agent_roster):
-        with r_cols[idx % 2]:
-            st.markdown(f"""
-            <div style="background: rgba(14, 18, 26, 0.75); border: 1px solid var(--border-subtle); border-left: 3px solid {agent['color']}; border-radius: var(--radius-sm); padding: 14px 18px; margin-bottom: 12px; height: 210px; display: flex; flex-direction: column; justify-content: space-between;">
-                <div>
-                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
-                        <span style="font-weight: 700; color: var(--text-primary); font-size: 1.0rem;">{agent['name']}</span>
-                        <span style="background: rgba(255, 255, 255, 0.08); color: {agent['color']}; font-size: 0.7rem; font-weight: 700; padding: 2px 7px; border-radius: 4px;">{agent['badge']}</span>
+    for div_key, div_title, div_color, shape_label in division_groups:
+        div_agents = [spec for spec in AGENT_REGISTRY if spec.division == div_key]
+        if not div_agents:
+            continue
+        with st.expander(f"{div_title} — {len(div_agents)} Bot{'s' if len(div_agents) != 1 else ''} · {shape_label}", expanded=(div_key == "executive")):
+            d_cols = st.columns(1 if len(div_agents) == 1 else 2)
+            for idx, spec in enumerate(div_agents):
+                badge = spec.tier.upper()
+                owned_txt = html_lib.escape(", ".join(spec.owned_inputs) if spec.owned_inputs else "—")
+                reused_txt = html_lib.escape(", ".join(spec.reused_modules) if spec.reused_modules else "—")
+                excl_txt = html_lib.escape(", ".join(spec.excluded_scope) if spec.excluded_scope else "—")
+                name_esc = html_lib.escape(spec.name)
+                resp_esc = html_lib.escape(spec.responsibility)
+                impl_esc = html_lib.escape(f"{spec.module_path} :: {spec.class_name}")
+                with d_cols[idx % len(d_cols)]:
+                    st.markdown(f"""
+                    <div style="background: rgba(14, 18, 26, 0.78); border: 1px solid var(--border-subtle); border-left: 3px solid {div_color}; border-radius: var(--radius-sm); padding: 13px 16px; margin-bottom: 10px;">
+                        <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 4px;">
+                            <span style="font-weight: 700; color: var(--text-primary); font-size: 0.96rem;">{name_esc}</span>
+                            <span style="background: rgba(255, 255, 255, 0.08); color: {div_color}; font-size: 0.68rem; font-weight: 700; padding: 2px 7px; border-radius: 4px;">{badge}</span>
+                        </div>
+                        <div style="font-size: 0.74rem; color: {div_color}; margin-bottom: 7px; font-family: monospace;">{impl_esc}</div>
+                        <div style="font-size: 0.82rem; color: var(--text-secondary); line-height: 1.42; margin-bottom: 8px;">{resp_esc}</div>
+                        <div style="font-size: 0.75rem; color: var(--text-muted); border-top: 1px solid rgba(255, 255, 255, 0.07); padding-top: 6px; line-height: 1.48;">
+                            <div><b>Owned Data Slice:</b> <code>{owned_txt}</code></div>
+                            <div><b>Reused Modules / Filings:</b> <code>{reused_txt}</code></div>
+                            <div><b>Excluded Scope:</b> {excl_txt}</div>
+                        </div>
                     </div>
-                    <div style="font-size: 0.78rem; color: {agent['color']}; margin-bottom: 8px; font-family: monospace;">{agent['file']} • {agent['role']}</div>
-                    <div style="font-size: 0.84rem; color: var(--text-secondary); line-height: 1.45;">{agent['desc']}</div>
+                    """, unsafe_allow_html=True)
+
+    # Compact preserved legacy / Meridian multi-asset modules section
+    st.markdown("### 🧱 Preserved Core & Meridian Modules (14 Legacy Engines)")
+    st.caption("All 14 original specialist, verification, and cross-asset modules remain intact and are actively reused by the 23-agent Market Intelligence hierarchy.")
+
+    preserved_modules = [
+        ("Analyst Agent", "agents/analyst.py", "Primary SEC EDGAR modeling, DCF & thesis drafting"),
+        ("Antigravity Copilot Agent", "agents/antigravity_agent.py", "Interactive multi-turn conversational research assistant"),
+        ("Conviction Pipeline", "agents/conviction_pipeline.py", "Multi-stage catalyst & dual-lens sentiment scoring"),
+        ("Cross-Asset Risk Officer", "agents/cross_asset_risk_officer.py", "Parametric VaR/CVaR, crisis stress tests & CRO veto"),
+        ("Crypto & 24/7 Derivatives Agent", "agents/crypto_derivatives_agent.py", "Perpetual funding carry, basis & liquidation modeling"),
+        ("Fixed Income Macro Agent", "agents/fixed_income_macro_agent.py", "Yield curve inversions, duration, convexity & DV01"),
+        ("Futures & Commodity Desk Agent", "agents/futures_commodity_agent.py", "Cost-of-carry pricing, contango/backwardation & margins"),
+        ("Meridian Multi-Asset Orchestrator", "agents/meridian_orchestrator.py", "Cross-asset portfolio coordinator & desk synthesizer"),
+        ("Note Extractor Agent", "agents/note_extractor.py", "SEC Item 8 footnote & concentration disclosure parser"),
+        ("NVIDIA Research Agent", "agents/nvidia_agent.py", "NVIDIA NIM GPU reasoning & cuOpt solver integration"),
+        ("Options Greek Strategist", "agents/options_greek_agent.py", "Black-Scholes 1st/2nd-order Greeks & multi-leg strategies"),
+        ("Skeptic Agent", "agents/skeptic.py", "Adversarial bear-case & Reverse DCF stress engine"),
+        ("Verifier Agent", "agents/verifier.py", "4-tier HMAC provenance & factual audit verifier"),
+        ("Watchlist Screener", "agents/watchlist_screener.py", "Systematic multi-factor ticker screening engine"),
+    ]
+    with st.expander("View all 14 Preserved Legacy & Meridian Modules", expanded=False):
+        p_cols = st.columns(2)
+        for idx, (mod_name, mod_path, mod_role) in enumerate(preserved_modules):
+            with p_cols[idx % 2]:
+                st.markdown(f"""
+                <div style="background: rgba(14, 18, 26, 0.55); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); padding: 9px 13px; margin-bottom: 8px;">
+                    <div style="font-weight: 600; color: var(--text-primary); font-size: 0.88rem;">{html_lib.escape(mod_name)}</div>
+                    <div style="font-size: 0.72rem; color: #38BDF8; font-family: monospace;">{html_lib.escape(mod_path)}</div>
+                    <div style="font-size: 0.78rem; color: var(--text-secondary); margin-top: 2px;">{html_lib.escape(mod_role)}</div>
                 </div>
-                <div style="font-size: 0.76rem; color: var(--text-muted); border-top: 1px solid rgba(255, 255, 255, 0.06); padding-top: 6px; margin-top: 6px;">
-                    <b>Guardrail:</b> {agent['rule']}
-                </div>
-            </div>
-            """, unsafe_allow_html=True)
+                """, unsafe_allow_html=True)
 
     st.markdown("### 📋 Formal Agent-to-Agent Handoff Contracts")
     handoffs = [

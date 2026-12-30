@@ -420,6 +420,8 @@ def main():
     parser = argparse.ArgumentParser(description="Autonomous Research Pipeline Orchestrator")
     parser.add_argument("ticker", type=str, help="Ticker symbol (e.g. AAPL, TCS.NS, MSFT)")
     parser.add_argument("workflow", type=int, nargs="?", default=1, help="Playbook workflow number (default: 1)")
+    parser.add_argument("--mode", choices=["legacy", "intelligence"], default="legacy", help="Execution mode (default: legacy)")
+    parser.add_argument("--offline", action="store_true", help="Run intelligence mode without live network fetches")
     parser.add_argument("--no-refetch", action="store_true", help="Disable live network re-fetch in Verifier")
     parser.add_argument("--output-dir", type=str, default=None, help="Custom output directory")
     parser.add_argument("--enable-nvidia", action="store_true", help="Enable NVIDIA NIM AI synthesis & adversarial stress-testing")
@@ -436,6 +438,33 @@ def main():
         if not target_out.startswith(cwd_base + os.sep):
             raise ValueError(f"Output directory must reside within workspace: {args.output_dir!r}")
         safe_output_dir = target_out
+
+    if args.mode == "intelligence":
+        from agents.market_intelligence.chief import ChiefMarketIntelligenceOfficer
+
+        clean_ticker = _sanitize_identifier(args.ticker.strip().upper(), label="ticker")
+        date_str = datetime.datetime.now().strftime("%Y-%m-%d")
+        target_dir = safe_output_dir or os.path.normpath(
+            os.path.realpath(os.path.join("reports", f"{clean_ticker}_{date_str}"))
+        )
+        os.makedirs(target_dir, exist_ok=True)
+
+        chief = ChiefMarketIntelligenceOfficer(offline=args.offline)
+        report = chief.run_intelligence_brief(
+            clean_ticker,
+            context={"enable_llm": bool(args.enable_nvidia)},
+        )
+        markdown = chief.render_markdown(report)
+
+        brief_path = _contain_path(target_dir, "market_intelligence_brief.md")
+        sidecar_path = _contain_path(target_dir, "market_intelligence_brief.provenance.json")
+        with open(brief_path, "w", encoding="utf-8") as f:
+            f.write(markdown)
+        chief.ledger.save_sidecar(sidecar_path)
+
+        print(markdown)
+        print(f"\n[Saved Market Intelligence Brief to {brief_path}]")
+        return
 
     run_pipeline(
         ticker=args.ticker,
