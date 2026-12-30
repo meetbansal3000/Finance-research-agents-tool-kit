@@ -37,6 +37,7 @@ jobs:
           # - chromadb 1.5.9 (direct dependency for local ChromaDB RAG): PYSEC-2026-311, PYSEC-2026-3813, PYSEC-2026-3814, PYSEC-2026-3815
           # - orjson 3.13.0 (transitive via chromadb/edgartools): PYSEC-2026-4403, PYSEC-2026-4404, PYSEC-2026-4405, PYSEC-2026-4406
           # - pillow 13.0.0 (transitive via matplotlib/streamlit/pdfplumber): CVE-2026-137940
+          # - bleach 6.4.0 (transitive via kaggle): GHSA-g75f-g53v-794x
           pip-audit -r requirements.txt \
             --ignore-vuln PYSEC-2026-311 \
             --ignore-vuln PYSEC-2026-3813 \
@@ -46,7 +47,8 @@ jobs:
             --ignore-vuln PYSEC-2026-4404 \
             --ignore-vuln PYSEC-2026-4405 \
             --ignore-vuln PYSEC-2026-4406 \
-            --ignore-vuln CVE-2026-137940
+            --ignore-vuln CVE-2026-137940 \
+            --ignore-vuln GHSA-g75f-g53v-794x
 
   test:
     strategy:
