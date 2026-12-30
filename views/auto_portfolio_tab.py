@@ -21,6 +21,7 @@ import streamlit as st
 from tools.ai_portfolio_committee import load_ai_committee_cache
 from tools.alpaca_committee_investor import AlpacaCommitteeInvestor
 from tools.alpaca_stream import get_alpaca_stream
+from tools.auto_portfolio_chat import collect_system_diagnostics
 from tools.auto_portfolio_manager import (
     PROJECT_DIR,
     AutoPilotConfig,
@@ -1199,8 +1200,16 @@ def render_auto_portfolio_monitor(market_region: Optional[str] = None) -> None:
                             for sym, reason in saved_comm["rejected"].items():
                                 st.caption(f"• **{sym}**: {reason}")
 
+    # Direct Conversational Portfolio Manager & Real-Time Diagnostics
+    st.markdown("---")
+    render_auto_portfolio_chat_panel(
+        active_ticker=st.session_state.get("active_ticker", "NVDA"),
+        key_prefix="ap_tab_chat",
+        compact=False,
+    )
+
     # Recent Automation Log
-    with st.expander("📜 Automation Cycle Audit Log", expanded=False):
+    with st.expander("Automation Cycle Audit Log", expanded=False):
         logs = read_recent_auto_logs(limit=15, log_path=mgr.log_path)
         if not logs:
             st.caption("No automation cycles logged yet.")
@@ -1439,3 +1448,98 @@ def render_kite_cli_terminal_tab(
             st.dataframe(pd.DataFrame(fo_res["chain_rows"]), width="stretch", hide_index=True)
         for rf in seval.get("red_flags") or []:
             st.caption(f"🚩 **[{rf.get('severity')}] {rf.get('category')}**: {rf.get('message')}")
+
+
+def render_auto_portfolio_chat_panel(
+    active_ticker: str = "NVDA",
+    key_prefix: str = "ap_chat",
+    compact: bool = False,
+) -> None:
+    """
+    Render the direct conversational chat with Meridian (Autonomous Portfolio Manager),
+    backed by AutoPortfolioManager, AIPortfolioCommittee, CrossAssetRiskOfficer,
+    OptionsGreekStrategist, and live journal diagnostics.
+    """
+    from agents.voice_agent import VoiceDeskAgent
+
+    msg_key = f"{key_prefix}_messages"
+    if msg_key not in st.session_state:
+        st.session_state[msg_key] = []
+
+    st.markdown("#### Meridian Chat & Diagnostics")
+    st.caption(
+        "Say or type 'Meridian, buy NVDA at 135 and sell at 160' (auto-researches unless you say 'no research'), "
+        "'Why did you invest in this stock?', or ask what went wrong in the app."
+    )
+
+    diag = collect_system_diagnostics(active_ticker=active_ticker)
+    issue_count = len(diag.get("issues") or [])
+    status_label = f"{issue_count} diagnostic item(s)" if issue_count else "System healthy"
+    st.caption(
+        f"Focus: `{diag['active_ticker']}` · Book: `${diag['portfolio']['total_equity']:,.2f}` · "
+        f"Daemon: `{'RUNNING' if diag['daemon']['running'] else 'STANDBY'}` · "
+        f"Blocked Orders: `{diag['blocked_trades_count']}` · Status: `{status_label}`"
+    )
+
+    qp_cols = st.columns(3)
+    quick_prompts = [
+        ("Thesis" if compact else "Why this stock?", f"Meridian, tell me why you invested in {diag['active_ticker']}"),
+        ("Errors" if compact else "Where did things go wrong?", "Meridian, where did things go wrong in the app, daemon, or blocked trades?"),
+        ("Next" if compact else "What should we do next?", "Meridian, what should we do next with our portfolio and active ticker?"),
+    ]
+    triggered_q = None
+    for idx, (btn_lbl, prompt_txt) in enumerate(quick_prompts):
+        with qp_cols[idx]:
+            if st.button(btn_lbl, key=f"{key_prefix}_qp_{idx}", width="stretch"):
+                triggered_q = prompt_txt
+
+    with st.form(key=f"{key_prefix}_form", clear_on_submit=True):
+        c_in, c_send = st.columns([3.2, 1.3] if compact else [4.2, 1.0])
+        with c_in:
+            user_prompt = st.text_input(
+                "Ask Meridian",
+                placeholder="e.g. 'Meridian, why did you invest in this stock?' or 'Meridian, invest in NVDA'",
+                label_visibility="collapsed",
+                key=f"{key_prefix}_input",
+            )
+        with c_send:
+            submitted = st.form_submit_button("Ask", width="stretch")
+
+    final_q = triggered_q or (user_prompt.strip() if submitted and user_prompt.strip() else None)
+    if final_q:
+        v_agent = VoiceDeskAgent()
+        res = v_agent.handle_utterance(
+            final_q,
+            active_ticker=active_ticker,
+            watchlist=st.session_state.get("watchlist"),
+            history=st.session_state[msg_key],
+            use_llm=True,
+        )
+        meta = res.get("advisor_meta") or {}
+        meta_lbl = (
+            f"{meta['provider']} ({meta.get('model', '')}) · {meta.get('latency_ms', 0)} ms"
+            if meta.get("provider")
+            else f"Meridian Intent: {res.get('intent', 'CHAT')}"
+        )
+        st.session_state[msg_key].append({"role": "user", "content": final_q})
+        st.session_state[msg_key].append(
+            {
+                "role": "assistant",
+                "content": res["reply"],
+                "meta": meta_lbl,
+            }
+        )
+
+    history = st.session_state[msg_key]
+    visible_turns = history[-4:] if compact else history[-8:]
+    for turn in visible_turns:
+        role_lbl = "You" if turn["role"] == "user" else "Meridian"
+        with st.container(border=True):
+            st.markdown(f"**{role_lbl}**")
+            st.markdown(turn["content"])
+            if turn.get("meta"):
+                st.caption(turn["meta"])
+
+    if history and st.button("Clear Chat", key=f"{key_prefix}_clear"):
+        st.session_state[msg_key] = []
+        st.rerun()

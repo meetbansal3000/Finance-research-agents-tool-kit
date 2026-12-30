@@ -74,87 +74,6 @@ def render_executive_summary(ctx: Dict[str, Any]) -> None:
     report_dirs.sort(key=lambda entry: entry.stat().st_mtime, reverse=True)
     latest_date = datetime.datetime.fromtimestamp(report_dirs[0].stat().st_mtime).strftime("%d %b %Y") if report_dirs else "No dossiers yet"
 
-    # Flagship macOS Chrome StatsCards with Hover Physics
-    col_s1, col_s2, col_s3 = st.columns(3)
-    with col_s1:
-        st.markdown(f'''
-        <div class="mac-window">
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; padding-bottom:8px; border-bottom:1px solid rgba(255,255,255,0.06);">
-                <div class="mac-dots">
-                    <span class="mac-dot mac-dot-red"></span>
-                    <span class="mac-dot mac-dot-yellow"></span>
-                    <span class="mac-dot mac-dot-green"></span>
-                </div>
-                <span style="background:rgba(41,151,255,0.12); border:1px solid rgba(41,151,255,0.3); color:#2997FF; font-size:0.70rem; font-weight:700; padding:2px 8px; border-radius:9999px;">
-                    ↗ ACTIVE WATCHLIST
-                </span>
-            </div>
-            <div style="color:rgba(255,255,255,0.55); font-size:0.72rem; font-weight:600; letter-spacing:0.06em; text-transform:uppercase;">
-                COVERAGE UNIVERSE
-            </div>
-            <div style="font-family:var(--font-mono); font-size:2.2rem; font-weight:800; color:#FFFFFF; margin:6px 0 2px;">
-                {len(st.session_state["watchlist"])}
-            </div>
-            <div style="color:rgba(255,255,255,0.45); font-size:0.80rem;">
-                Active equities on institutional watchlist
-            </div>
-        </div>
-        ''', unsafe_allow_html=True)
-
-    with col_s2:
-        st.markdown(f'''
-        <div class="mac-window">
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; padding-bottom:8px; border-bottom:1px solid rgba(255,255,255,0.06);">
-                <div class="mac-dots">
-                    <span class="mac-dot mac-dot-red"></span>
-                    <span class="mac-dot mac-dot-yellow"></span>
-                    <span class="mac-dot mac-dot-green"></span>
-                </div>
-                <span style="background:rgba(16,185,129,0.12); border:1px solid rgba(16,185,129,0.3); color:#10B981; font-size:0.70rem; font-weight:700; padding:2px 8px; border-radius:9999px;">
-                    ● SHA-256 AUDITED
-                </span>
-            </div>
-            <div style="color:rgba(255,255,255,0.55); font-size:0.72rem; font-weight:600; letter-spacing:0.06em; text-transform:uppercase;">
-                AUDITED DOSSIERS
-            </div>
-            <div style="font-family:var(--font-mono); font-size:2.2rem; font-weight:800; color:#FFFFFF; margin:6px 0 2px;">
-                {len(report_dirs)}
-            </div>
-            <div style="color:rgba(255,255,255,0.45); font-size:0.80rem;">
-                Cryptographically audited research reports in workspace
-            </div>
-        </div>
-        ''', unsafe_allow_html=True)
-
-    with col_s3:
-        st.markdown(f'''
-        <div class="mac-window">
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; padding-bottom:8px; border-bottom:1px solid rgba(255,255,255,0.06);">
-                <div class="mac-dots">
-                    <span class="mac-dot mac-dot-red"></span>
-                    <span class="mac-dot mac-dot-yellow"></span>
-                    <span class="mac-dot mac-dot-green"></span>
-                </div>
-                <span style="background:rgba(168,85,247,0.12); border:1px solid rgba(168,85,247,0.3); color:#C084FC; font-size:0.70rem; font-weight:700; padding:2px 8px; border-radius:9999px;">
-                    ★ LATEST DOSSIER
-                </span>
-            </div>
-            <div style="color:rgba(255,255,255,0.55); font-size:0.72rem; font-weight:600; letter-spacing:0.06em; text-transform:uppercase;">
-                LATEST SYNTHESIS
-            </div>
-            <div style="font-family:var(--font-mono); font-size:2.2rem; font-weight:800; color:#FFFFFF; margin:6px 0 2px;">
-                {latest_date}
-            </div>
-            <div style="color:rgba(255,255,255,0.45); font-size:0.80rem;">
-                Timestamp of most recently generated investment memo
-            </div>
-        </div>
-        ''', unsafe_allow_html=True)
-
-    # =========================================================================
-    # RESPONSIVE TRADING DESK & QUICK ORDER EXECUTION CONTROLS
-    # =========================================================================
-    st.markdown("<div style='height: 1.2rem;'></div>", unsafe_allow_html=True)
     pe_engine = get_paper_trading_engine()
     p_port = pe_engine.load_portfolio()
     cash_val = float(p_port.get("cash_balance", 100000.0) or 100000.0)
@@ -163,49 +82,63 @@ def render_executive_summary(ctx: Dict[str, Any]) -> None:
     net_ret_usd = float(p_port.get("net_return_dollar", 0.0) or 0.0)
     pnl_pct = float(p_port.get("portfolio_return_pct", 0.0) or 0.0)
     pnl_sign = "+" if pnl_pct >= 0 else ""
-    pnl_color = "#10B981" if pnl_pct >= 0 else "#EF4444"
+    pnl_color = "#34D399" if pnl_pct >= 0 else "#F87171"
     net_sign = "+" if net_ret_usd >= 0 else ""
+    active_sym = st.session_state.get("active_ticker", "NVDA")
 
-    with st.container(border=True):
-        col_t1, col_t2 = st.columns([2.5, 3.5])
-        with col_t1:
+    # Clean Unboxed Horizontal Verdict Strip (Humanist Sans + Hairline Divider)
+    st.markdown(f'''
+    <div style="border-top:1px solid #242830; border-bottom:1px solid #242830; padding:14px 4px; margin:6px 0 18px 0; display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:18px; font-family:var(--font-sans); font-variant-numeric:tabular-nums;">
+        <div>
+            <div style="font-size:0.75rem; color:#8C94A4;">Paper Equity</div>
+            <div style="font-size:1.55rem; font-weight:600; color:#FFFFFF; letter-spacing:-0.02em; margin-top:2px;">${eq_val:,.2f}</div>
+            <div style="font-size:0.76rem; color:{pnl_color}; margin-top:2px;">{net_sign}${net_ret_usd:,.2f} ({pnl_sign}{pnl_pct:.2f}%)</div>
+        </div>
+        <div>
+            <div style="font-size:0.75rem; color:#8C94A4;">Active Focus</div>
+            <div style="font-size:1.55rem; font-weight:600; color:#FFFFFF; letter-spacing:-0.02em; margin-top:2px;">{active_sym}</div>
+            <div style="font-size:0.76rem; color:#8C94A4; margin-top:2px;">Buying Power ${cash_val:,.2f}</div>
+        </div>
+        <div>
+            <div style="font-size:0.75rem; color:#8C94A4;">Coverage Universe</div>
+            <div style="font-size:1.55rem; font-weight:600; color:#FFFFFF; letter-spacing:-0.02em; margin-top:2px;">{len(st.session_state["watchlist"])} Tickers</div>
+            <div style="font-size:0.76rem; color:#93C5FD; margin-top:2px;">Live watchlist</div>
+        </div>
+        <div>
+            <div style="font-size:0.75rem; color:#8C94A4;">Audited Dossiers</div>
+            <div style="font-size:1.55rem; font-weight:600; color:#FFFFFF; letter-spacing:-0.02em; margin-top:2px;">{len(report_dirs)}</div>
+            <div style="font-size:0.76rem; color:#34D399; margin-top:2px;">Latest: {latest_date}</div>
+        </div>
+    </div>
+    ''', unsafe_allow_html=True)
+
+    # Compact Module Quick-Launch Strip (Replaces 3 duplicate boxes)
+    q_cols = st.columns(3)
+    quick_actions = [
+        ("Research Committee", "✦ Autonomous Research Studio"),
+        ("Coverage Screener", "◎ Coverage & Screening"),
+        ("DCF Valuation", "◇ Intrinsic Valuation (DCF)"),
+    ]
+    for col, (btn_label, target_page) in zip(q_cols, quick_actions):
+        with col:
+            if st.button(btn_label, key=f"home_{target_page}", width="stretch"):
+                st.session_state["pending_page"] = target_page
+                st.rerun()
+
+    st.markdown("<div style='height: 0.75rem;'></div>", unsafe_allow_html=True)
+
+    # 62/38 Two-Column Workspace: Execution & Watchlist (Left) | Cited Brief & Memoranda (Right)
+    left_main, right_brief = st.columns([1.45, 1.0])
+
+    with left_main:
+        with st.container(border=True):
             st.markdown(f'''
-            <div style="display:flex; align-items:center; gap:8px; margin-bottom:6px;">
-                <span style="width:8px; height:8px; border-radius:50%; background:#10B981; box-shadow:0 0 8px #10B981;"></span>
-                <span style="font-weight:700; font-size:0.95rem; color:#FFFFFF;">Trading Desk & Portfolio Summary</span>
-            </div>
-            <div style="display:flex; gap:14px; flex-wrap:wrap; margin-top:8px;">
-                <div>
-                    <span style="font-size:0.68rem; color:rgba(255,255,255,0.5); text-transform:uppercase; display:block;">Total Equity</span>
-                    <span style="font-family:var(--font-mono); font-size:1.10rem; font-weight:700; color:#FFFFFF;">${eq_val:,.2f}</span>
-                </div>
-                <div>
-                    <span style="font-size:0.68rem; color:rgba(255,255,255,0.5); text-transform:uppercase; display:block;">Total Invested</span>
-                    <span style="font-family:var(--font-mono); font-size:1.10rem; font-weight:700; color:#38BDF8;">${tot_invested_val:,.2f}</span>
-                </div>
-                <div>
-                    <span style="font-size:0.68rem; color:rgba(255,255,255,0.5); text-transform:uppercase; display:block;">Buying Power</span>
-                    <span style="font-family:var(--font-mono); font-size:1.10rem; font-weight:700; color:#E2E8F0;">${cash_val:,.2f}</span>
-                </div>
-                <div>
-                    <span style="font-size:0.68rem; color:rgba(255,255,255,0.5); text-transform:uppercase; display:block;">Return / Loss</span>
-                    <span style="font-family:var(--font-mono); font-size:1.10rem; font-weight:700; color:{pnl_color};">{net_sign}${net_ret_usd:,.2f} ({pnl_sign}{pnl_pct:.2f}%)</span>
-                </div>
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; border-bottom:1px solid #242830; padding-bottom:8px;">
+                <span style="font-weight:600; font-size:0.95rem; color:#FFFFFF;">Trading Desk & Execution</span>
+                <span style="font-size:0.76rem; color:#8C94A4;">Invested: ${tot_invested_val:,.2f}</span>
             </div>
             ''', unsafe_allow_html=True)
-            nav_b1, nav_b2 = st.columns(2)
-            with nav_b1:
-                if st.button("💼 View My Portfolio & Positions", key="btn_goto_my_portfolio", width="stretch"):
-                    st.session_state["pending_page"] = "My Portfolio & Positions"
-                    st.rerun()
-            with nav_b2:
-                if st.button("🌐 Multi-Asset Trading Desk ↗", key="btn_goto_desk_full", width="stretch"):
-                    st.session_state["pending_page"] = "Meridian Multi-Asset Desk"
-                    st.rerun()
-
-        with col_t2:
-            st.markdown("<span style='font-size:0.75rem; font-weight:600; color:rgba(255,255,255,0.6); text-transform:uppercase;'>Instant Market Execution (Live Paper Engine)</span>", unsafe_allow_html=True)
-            col_in1, col_in2, col_in3, col_in4 = st.columns([1.5, 1.2, 1.2, 1.2])
+            col_in1, col_in2, col_in3, col_in4 = st.columns([1.5, 1.1, 1.2, 1.2])
             with col_in1:
                 exec_target_sym = st.selectbox(
                     "Asset",
@@ -217,8 +150,7 @@ def render_executive_summary(ctx: Dict[str, Any]) -> None:
             with col_in3:
                 st.write("")
                 st.write("")
-                if st.button("+ BUY (Long)", key="home_buy_action", width="stretch"):
-                    # Fetch spot via shared market resolver
+                if st.button("Buy Long", key="home_buy_action", width="stretch"):
                     live_data = resolve_and_fetch_live_asset(exec_target_sym)
                     spot_px = float(live_data.get("price", 0.0) or 0.0)
                     if spot_px <= 0:
@@ -240,11 +172,10 @@ def render_executive_summary(ctx: Dict[str, Any]) -> None:
                             st.rerun()
                         else:
                             st.error(f"Execution rejected: {msg}")
-
             with col_in4:
                 st.write("")
                 st.write("")
-                if st.button("- SELL (Short)", key="home_sell_action", width="stretch"):
+                if st.button("Sell Short", key="home_sell_action", width="stretch"):
                     live_data = resolve_and_fetch_live_asset(exec_target_sym)
                     spot_px = float(live_data.get("price", 0.0) or 0.0)
                     if spot_px <= 0:
@@ -267,62 +198,46 @@ def render_executive_summary(ctx: Dict[str, Any]) -> None:
                         else:
                             st.error(f"Execution rejected: {msg}")
             _render_stock_liquidity_strip(exec_target_sym, float(exec_qty))
-
-    # =========================================================================
-    # INSTITUTIONAL WORKFLOW CARDS (macOS Chrome + Frosted Glass)
-    # =========================================================================
-    st.markdown("<div style='height: 1.2rem;'></div>", unsafe_allow_html=True)
-    st.markdown("### Start an Institutional Workflow")
-    action_cols = st.columns(3)
-    quick_actions = [
-        ("✦ Run Research Committee", "Execute Analyst, Verifier, and Skeptic multi-agent audit pipeline.", "✦ Autonomous Research Studio", "AGENT COMMITTEE"),
-        ("◎ Screen Coverage Universe", "Multi-factor fundamental screening by operating margins and leverage.", "◎ Coverage & Screening", "SCREENING ENGINE"),
-        ("◇ Explore Valuation Model", "Adjust DCF WACC, growth projections, and sensitivity matrices.", "◇ Intrinsic Valuation (DCF)", "DCF CORRIDOR"),
-    ]
-    for col, (title, detail, target_page, badge_text) in zip(action_cols, quick_actions):
-        with col:
-            with st.container(border=True):
-                st.markdown(f'''
-                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-                    <div class="mac-dots">
-                        <span class="mac-dot mac-dot-red"></span>
-                        <span class="mac-dot mac-dot-yellow"></span>
-                        <span class="mac-dot mac-dot-green"></span>
-                    </div>
-                    <span style="font-size:0.68rem; font-weight:700; color:rgba(255,255,255,0.4); text-transform:uppercase;">
-                        {badge_text}
-                    </span>
-                </div>
-                <div style="font-size:1.05rem; font-weight:700; color:#FFFFFF; margin-bottom:4px;">
-                    {title}
-                </div>
-                <div style="font-size:0.82rem; color:#8E9BAE; line-height:1.45; min-height:42px; margin-bottom:12px;">
-                    {detail}
-                </div>
-                ''', unsafe_allow_html=True)
-                if st.button("Launch Module ↗", key=f"home_{target_page}", width="stretch"):
-                    st.session_state["pending_page"] = target_page
+            nav_b1, nav_b2 = st.columns(2)
+            with nav_b1:
+                if st.button("Portfolio & Positions", key="btn_goto_my_portfolio", width="stretch"):
+                    st.session_state["pending_page"] = "My Portfolio & Positions"
+                    st.rerun()
+            with nav_b2:
+                if st.button("Multi-Asset Desk", key="btn_goto_desk_full", width="stretch"):
+                    st.session_state["pending_page"] = "Meridian Multi-Asset Desk"
                     st.rerun()
 
-    st.markdown("<div style='height: 1.2rem;'></div>", unsafe_allow_html=True)
-    left, right = st.columns([1.2, 1])
-    with left:
-        st.markdown("### Recent Audited Memoranda")
-        if report_dirs:
-            for entry in report_dirs[:5]:
-                ticker_label = entry.name.rsplit("_", 1)[0] if len(entry.name) > 11 else entry.name
-                updated = datetime.datetime.fromtimestamp(entry.stat().st_mtime).strftime("%d %b %Y, %H:%M")
-                with st.container(border=True):
-                    col_d1, col_d2 = st.columns([3, 1])
+        with st.container(border=True):
+            st.markdown("<div style='font-weight:600; font-size:0.9rem; color:#FFFFFF; margin-bottom:8px;'>Coverage Watchlist</div>", unsafe_allow_html=True)
+            if st.session_state["watchlist"]:
+                st.markdown(
+                    '<div style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:8px;">'
+                    + " ".join(
+                        f'<span style="background:#1B1F26; border:1px solid #2E3440; color:#EAECEF; font-weight:500; font-size:0.78rem; padding:3px 9px; border-radius:6px;">{html.escape(str(ticker))}</span>'
+                        for ticker in st.session_state["watchlist"]
+                    )
+                    + "</div>"
+                    + '<div style="font-size:0.75rem; color:#7E8694;">All figures retain SHA-256 provenance ledgers.</div>',
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.info("Watchlist is currently empty.")
+
+    with right_brief:
+        with st.container(border=True):
+            st.markdown(f"<div style='font-weight:600; font-size:0.95rem; color:#FFFFFF; margin-bottom:6px;'>Cited Research & Memoranda ({active_sym})</div>", unsafe_allow_html=True)
+            if report_dirs:
+                for entry in report_dirs[:5]:
+                    ticker_label = entry.name.rsplit("_", 1)[0] if len(entry.name) > 11 else entry.name
+                    updated = datetime.datetime.fromtimestamp(entry.stat().st_mtime).strftime("%d %b %Y, %H:%M")
+                    col_d1, col_d2 = st.columns([3, 1.2])
                     with col_d1:
                         st.markdown(f'''
-                        <div style="display:flex; align-items:center; gap:8px;">
-                            <span style="background:rgba(16,185,129,0.12); color:#10B981; font-weight:700; font-size:0.75rem; padding:2px 8px; border-radius:6px; border:1px solid rgba(16,185,129,0.3);">PASS</span>
-                            <span style="font-weight:700; font-family:var(--font-mono); color:#FFFFFF; font-size:0.95rem;">{ticker_label}</span>
-                            <span style="color:rgba(255,255,255,0.4); font-size:0.78rem;">· {updated}</span>
-                        </div>
-                        <div style="font-size:0.75rem; color:#8E9BAE; font-family:var(--font-mono); margin-top:4px;">
-                            reports/{entry.name}/final_report.md
+                        <div style="padding:4px 0;">
+                            <span style="color:#34D399; font-weight:600; font-size:0.74rem;">PASS</span>
+                            <span style="font-weight:600; color:#FFFFFF; font-size:0.86rem; margin-left:6px;">{ticker_label}</span>
+                            <span style="color:#7E8694; font-size:0.74rem;">· {updated}</span>
                         </div>
                         ''', unsafe_allow_html=True)
                     with col_d2:
@@ -330,22 +245,8 @@ def render_executive_summary(ctx: Dict[str, Any]) -> None:
                             st.session_state["inspected_report_dir"] = entry.path
                             st.session_state["pending_page"] = "Autonomous Research Studio"
                             st.rerun()
-        else:
-            st.info("No research dossiers generated yet. Run your first research review in the Autonomous Research Studio.")
-    with right:
-        st.markdown("### Active Coverage Universe")
-        with st.container(border=True):
-            if st.session_state["watchlist"]:
-                st.markdown('''
-                <div style="display:flex; flex-wrap:wrap; gap:8px; margin-bottom:12px;">
-                ''' + ' '.join(f'<span style="background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.1); color:#FFFFFF; font-family:var(--font-mono); font-weight:700; font-size:0.82rem; padding:4px 10px; border-radius:8px;">{ticker}</span>' for ticker in st.session_state["watchlist"]) + '''
-                </div>
-                <div style="font-size:0.75rem; color:rgba(255,255,255,0.45); line-height:1.4;">
-                    All figures retain complete provenance ledgers with SHA-256 sidecars. Market quotes are subject to real-time exchange latency.
-                </div>
-                ''', unsafe_allow_html=True)
             else:
-                st.info("Watchlist is currently empty.")
+                st.info("No research dossiers generated yet. Run your first research review in the Autonomous Research Studio.")
 
 
 def render_my_portfolio(ctx: Dict[str, Any]) -> None:
@@ -1074,6 +975,26 @@ def render_coverage_screening(ctx: Dict[str, Any]) -> None:
     with col_c3:
         st.markdown(render_stat_card("Screened Universe", f"{len(st.session_state['watchlist'])} Assets", "Live Synced", "🎯", True, note="Watchlist & SEC EDGAR"), unsafe_allow_html=True)
     st.markdown("<div style='height: 1rem;'></div>", unsafe_allow_html=True)
+
+    _cov_sec = st.session_state.get("voice_sector_context")
+    if isinstance(_cov_sec, dict) and _cov_sec.get("tickers"):
+        with st.container(border=True):
+            _sc_h1, _sc_h2 = st.columns([3.8, 1.4])
+            with _sc_h1:
+                st.markdown(f"**Sector Screen: {_cov_sec.get('sector_name', 'Sector')}**")
+                st.caption("Peer leaders: " + ", ".join(f"`{s}`" for s in _cov_sec["tickers"]))
+            with _sc_h2:
+                if st.button("Research Lead in Studio", key="cov_sec_to_studio", width="stretch"):
+                    st.session_state["active_ticker"] = _cov_sec["primary_ticker"]
+                    st.session_state["voice_auto_run_research"] = True
+                    st.session_state["pending_page"] = "Autonomous Research Studio"
+                    st.rerun()
+            try:
+                _sec_df = get_shortlist_metrics_for_universe(tuple(_cov_sec["tickers"]))
+                if _sec_df is not None and not _sec_df.empty:
+                    st.dataframe(_sec_df, width="stretch", hide_index=True)
+            except Exception:
+                pass
 
     # Watchlist Addition Form (Enter key submits immediately)
     with st.container(border=True):
