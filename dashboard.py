@@ -1079,6 +1079,8 @@ if "pending_page" in st.session_state:
 NAV_CHOICES = [
     "Executive Summary",
     "Live Terminal (V3)",
+    "NYSE Order Imbalance",
+    "Related Companies Network",
     "Indian Markets & Kite",
     "My Portfolio & Positions",
     "Desk Risk & Attribution (V2)",
@@ -1989,6 +1991,12 @@ def _render_selected_module(selected_nav: str) -> None:
     elif "Live Terminal (V3)" in selected_nav:
         from views.live_terminal_tab import render_live_terminal_tab
         render_live_terminal_tab(active_ticker=st.session_state.get("active_ticker", "SPY"))
+    elif "NYSE Order Imbalance" in selected_nav:
+        from views.nyse_imbalance_tab import render_nyse_imbalance_tab
+        render_nyse_imbalance_tab(render_tab_info_guide=render_tab_info_guide)
+    elif "Related Companies Network" in selected_nav:
+        from views.related_network_tab import render_related_network_tab
+        render_related_network_tab(render_tab_info_guide=render_tab_info_guide)
     elif "Indian Markets & Kite" in selected_nav:
         from views.india_kite_tab import render_india_kite_tab
         render_india_kite_tab(render_tab_info_guide=render_tab_info_guide)

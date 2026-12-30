@@ -39,6 +39,13 @@ from tools.india_market import (
     to_kite_symbol,
 )
 from tools.kite_cli_client import KiteCLIClient, KiteCLIError
+from tools.nyse_imbalance import (
+    AuctionOrder,
+    NYSEImbalanceService,
+    compute_auction_clearing_price,
+    get_nyse_auction_clock,
+)
+from tools.related_companies import RelatedCompaniesService
 
 logger = logging.getLogger(__name__)
 
@@ -169,6 +176,23 @@ class IndiaOrderPreviewRequest(BaseModel):
     confirm: bool = Field(default=False, description="Ignored: preview endpoint is strictly dry-run.")
 
 
+class NYSEImbalanceIngestRequest(BaseModel):
+    """Payload for ingesting NYSE Pillar / NOI CSV text or structured JSON rows."""
+
+    csv_text: Optional[str] = None
+    rows: Optional[List[Dict[str, Any]]] = None
+    source: str = "user_upload"
+
+
+class NYSEClearingSimRequest(BaseModel):
+    """Payload for deterministic NYSE Rule 7.35P auction clearing-price simulation."""
+
+    reference_price: float = Field(..., gt=0)
+    lower_collar: Optional[float] = None
+    upper_collar: Optional[float] = None
+    orders: List[AuctionOrder] = Field(default_factory=list)
+
+
 def _estimate_indian_statutory_charges(
     *,
     exchange: str,
@@ -239,6 +263,8 @@ def create_app(
     india_market_service: Optional[HybridIndiaMarketService] = None,
     kite_provider: Optional[KiteMarketProvider] = None,
     kite_client: Optional[KiteCLIClient] = None,
+    nyse_imbalance_service: Optional[NYSEImbalanceService] = None,
+    related_companies_service: Optional[RelatedCompaniesService] = None,
 ) -> FastAPI:
     """Create and configure the Meridian Terminal FastAPI application."""
     cfg = config or get_config()
@@ -277,6 +303,11 @@ def create_app(
         config=cfg,
         cache=shared_cache,
     )
+    nyse_imbalance = nyse_imbalance_service or NYSEImbalanceService()
+    related_service = related_companies_service or RelatedCompaniesService(
+        config=cfg,
+        cache=shared_cache,
+    )
 
     resolved_static_dir = Path(static_dir) if static_dir is not None else STATIC_DIR
 
@@ -287,7 +318,7 @@ def create_app(
             yield
         finally:
             await hub.stop()
-            for prov in (finnhub, edgar, fred, massive, multi_news):
+            for prov in (finnhub, edgar, fred, massive, multi_news, related_service):
                 if prov is None:
                     continue
                 close_fn = getattr(prov, "aclose", None) or getattr(prov, "close", None)
@@ -318,6 +349,8 @@ def create_app(
     fastapi_app.state.kite_client = kite_cli
     fastapi_app.state.india_market_service = india_service
     fastapi_app.state.kite_provider = kite_prov
+    fastapi_app.state.nyse_imbalance_service = nyse_imbalance
+    fastapi_app.state.related_companies_service = related_service
 
     fastapi_app.mount(
         "/static",
@@ -995,6 +1028,149 @@ def create_app(
                 "warnings": warnings,
             }
         )
+
+    # ---------------------------------------------------------------------
+    # NYSE OPENING & CLOSING AUCTION ORDER IMBALANCE ROUTES
+    # ---------------------------------------------------------------------
+    @fastapi_app.get("/api/nyse/imbalance/clock")
+    async def api_nyse_imbalance_clock() -> Dict[str, Any]:
+        clock = get_nyse_auction_clock()
+        if massive is not None and getattr(cfg, "has_massive_key", False):
+            cache_key = "massive:marketstatus:now"
+            live_status = shared_cache.get(cache_key)
+            if not isinstance(live_status, dict):
+                try:
+                    get_json_fn = getattr(massive, "_get_json", None)
+                    if callable(get_json_fn):
+                        raw = await asyncio.wait_for(
+                            _call_maybe_async(get_json_fn, "/v1/marketstatus/now"),
+                            timeout=3.0,
+                        )
+                        if isinstance(raw, dict) and raw:
+                            exchanges = raw.get("exchanges") if isinstance(raw.get("exchanges"), dict) else {}
+                            live_status = {
+                                "nyse_exchange": exchanges.get("nyse"),
+                                "market": raw.get("market"),
+                                "early_hours": raw.get("earlyHours"),
+                                "after_hours": raw.get("afterHours"),
+                                "server_time": raw.get("serverTime"),
+                            }
+                            shared_cache.set(cache_key, live_status, ttl_seconds=15)
+                except Exception as exc:
+                    logger.debug("Optional Massive marketstatus lookup failed: %s", exc)
+                    live_status = None
+            if isinstance(live_status, dict):
+                clock["live_massive_status"] = live_status
+        return _to_jsonable(clock)
+
+    @fastapi_app.get("/api/nyse/imbalance/snapshot")
+    async def api_nyse_imbalance_snapshot(
+        auction_type: str = Query("CLOSE"),
+        symbols: Optional[str] = Query(None),
+        sim: bool = Query(False),
+        limit: int = Query(50, ge=1, le=200),
+    ) -> Dict[str, Any]:
+        sym_list: Optional[List[str]] = None
+        if symbols is not None and symbols.strip():
+            sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()]
+        try:
+            result = await _call_sync_or_async(
+                nyse_imbalance.get_snapshot,
+                auction_type=auction_type,
+                symbols=sym_list,
+                sim=bool(sim),
+                limit=limit,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _to_jsonable(result)
+
+    @fastapi_app.get("/api/nyse/imbalance/history/{symbol}")
+    async def api_nyse_imbalance_history(
+        symbol: str,
+        auction_type: str = Query("CLOSE"),
+        sim: bool = Query(False),
+        limit: int = Query(60, ge=1, le=200),
+    ) -> Dict[str, Any]:
+        clean = str(symbol or "").strip().upper()
+        if not clean:
+            raise HTTPException(status_code=400, detail="Symbol must not be empty.")
+        try:
+            result = await _call_sync_or_async(
+                nyse_imbalance.get_history,
+                clean,
+                auction_type=auction_type,
+                sim=bool(sim),
+                limit=limit,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _to_jsonable(result)
+
+    @fastapi_app.post("/api/nyse/imbalance/ingest")
+    async def api_nyse_imbalance_ingest(payload: NYSEImbalanceIngestRequest) -> Dict[str, Any]:
+        has_csv = payload.csv_text is not None and bool(payload.csv_text.strip())
+        has_rows = payload.rows is not None
+        if not has_csv and not has_rows:
+            raise HTTPException(
+                status_code=400,
+                detail="Either non-empty csv_text or rows must be provided.",
+            )
+        source = (payload.source or "user_upload").strip() or "user_upload"
+        try:
+            if has_csv:
+                result = await _call_sync_or_async(
+                    nyse_imbalance.ingest_csv,
+                    payload.csv_text or "",
+                    default_source=source,
+                )
+            else:
+                result = await _call_sync_or_async(
+                    nyse_imbalance.ingest_rows,
+                    payload.rows or [],
+                    default_source=source,
+                )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "ingested": int(result.get("ingested_count", 0)),
+            "symbols": list(result.get("symbols", [])),
+            "warnings": list(result.get("warnings", [])),
+            "data_source": source,
+        }
+
+    @fastapi_app.post("/api/nyse/imbalance/simulate-clearing")
+    async def api_nyse_imbalance_simulate_clearing(payload: NYSEClearingSimRequest) -> Dict[str, Any]:
+        try:
+            result = compute_auction_clearing_price(
+                orders=payload.orders,
+                reference_price=payload.reference_price,
+                lower_collar=payload.lower_collar,
+                upper_collar=payload.upper_collar,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _to_jsonable(result)
+
+    @fastapi_app.get("/api/network/related/{symbol}")
+    async def api_network_related(
+        symbol: str,
+        depth: int = Query(1, ge=1, le=2),
+        max_peers: int = Query(10, ge=1, le=25),
+        enrich: bool = Query(False),
+        check_mutual: bool = Query(True),
+    ) -> Dict[str, Any]:
+        clean = str(symbol or "").strip().upper()
+        if not clean:
+            raise HTTPException(status_code=400, detail="Symbol must not be empty.")
+        result = await related_service.get_network(
+            symbol=clean,
+            depth=depth,
+            max_peers=max_peers,
+            enrich=enrich,
+            check_mutual=check_mutual,
+        )
+        return result.model_dump() if hasattr(result, "model_dump") else _to_jsonable(result)
 
     @fastapi_app.websocket("/ws/market")
     async def ws_market(

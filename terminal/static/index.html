@@ -6,6 +6,7 @@
   <title>MERIDIAN TERMINAL // Live Market &amp; Research Workspace</title>
   <link rel="stylesheet" href="/static/terminal.css" />
   <script src="https://unpkg.com/lightweight-charts@5/dist/lightweight-charts.standalone.production.js"></script>
+  <script src="https://unpkg.com/vis-network@9.1.9/standalone/umd/vis-network.min.js"></script>
 </head>
 <body>
   <div id="terminal-shell" class="terminal-shell">
@@ -126,6 +127,12 @@
           </button>
           <button class="panel-tab" data-view="DESK" role="tab" aria-selected="false">
             <span class="tab-key">7</span> DESK
+          </button>
+          <button class="panel-tab" data-view="IMBAL" role="tab" aria-selected="false">
+            <span class="tab-key">8</span> IMBAL
+          </button>
+          <button class="panel-tab" data-view="NET" role="tab" aria-selected="false">
+            <span class="tab-key">9</span> NET
           </button>
         </nav>
 
@@ -328,6 +335,201 @@
         </div>
       </section>
 
+      <!-- VIEW 8: IMBAL (NYSE ORDER IMBALANCE TRACKER) -->
+      <section id="view-IMBAL" class="panel-view" data-view-panel="IMBAL">
+        <div class="panel-toolbar">
+          <div class="toolbar-group">
+            <span class="toolbar-title">NYSE ORDER IMBALANCE // AUCTION TELEMETRY</span>
+            <select id="imbal-auction-select" class="toolbar-select" aria-label="NYSE Auction Type">
+              <option value="CLOSE" selected>CLOSE (MOC/LOC)</option>
+              <option value="OPEN">OPEN (MOO/LOO)</option>
+              <option value="HALT">HALT (REOPEN)</option>
+              <option value="IPO">IPO</option>
+            </select>
+            <button id="imbal-sim-btn" class="toggle-btn sim-toggle" type="button" title="Switch between LIVE / UPLOADED feed and opt-in SYNTHETIC SIM">
+              LIVE / UPLOADED
+            </button>
+            <button id="imbal-refresh-btn" class="action-btn-sm" type="button">REFRESH</button>
+          </div>
+          <div class="toolbar-group">
+            <span id="nyse-clock-pill" class="status-pill imbal-clock-pill tabular-nums" title="NYSE Auction Phase &amp; Countdown">
+              <span class="status-dot"></span>
+              <span id="nyse-clock-text">NYSE CLOCK: --</span>
+            </span>
+          </div>
+        </div>
+        <div id="nyse-source-banner" class="imbal-banner-live">
+          LIVE / INGESTED — Zero-fabrication mode active. No synthetic data is emitted unless SYNTHETIC SIM is enabled.
+        </div>
+        <div id="imbal-warnings" class="warning-banner hidden"></div>
+        <div id="imbal-scroll" class="panel-scroll">
+          <div id="imbal-kpi-strip" class="imbal-kpi-grid"></div>
+          <div class="imbal-split">
+            <div id="imbal-leaderboard-box" class="card">
+              <div class="card-header">
+                <span>BUY VS. SELL IMBALANCE LEADERBOARD</span>
+                <span id="imbal-count-badge" class="muted">0 SYMBOLS</span>
+              </div>
+              <div id="imbal-leaderboard-body" class="table-wrap">
+                <div class="placeholder-box">Open <strong>8 IMBAL</strong> to load NYSE auction imbalance telemetry.</div>
+              </div>
+            </div>
+
+            <div class="imbal-right-col">
+              <div id="imbal-detail-card" class="card">
+                <div class="card-header">
+                  <span>SELECTED TICKER DETAIL &amp; TIMELINE</span>
+                  <span id="imbal-detail-sym" class="amber">--</span>
+                </div>
+                <div id="imbal-detail-body" class="card-body">
+                  <div class="placeholder-box">Click any ticker row in the leaderboard to inspect paired vs. imbalance breakdown, collars, and intraday flip timeline.</div>
+                </div>
+              </div>
+
+              <div id="imbal-sim-card" class="card">
+                <div class="card-header">
+                  <span>WHAT-IF D-QUOTE CLEARING SIMULATOR</span>
+                  <span class="readonly-badge">RULE 7.35P</span>
+                </div>
+                <div class="card-body">
+                  <form id="imbal-clearing-form" class="imbal-sim-form">
+                    <div class="form-row-3">
+                      <label class="field-label">REF PRICE
+                        <input id="imbal-sim-ref" class="kite-input tabular-nums" type="number" step="0.01" min="0.01" value="245.50" required />
+                      </label>
+                      <label class="field-label">LOWER COLLAR
+                        <input id="imbal-sim-low" class="kite-input tabular-nums" type="number" step="0.01" min="0.01" placeholder="Optional" />
+                      </label>
+                      <label class="field-label">UPPER COLLAR
+                        <input id="imbal-sim-high" class="kite-input tabular-nums" type="number" step="0.01" min="0.01" placeholder="Optional" />
+                      </label>
+                    </div>
+                    <div class="form-row-3">
+                      <label class="field-label">BASE IMB SIDE
+                        <select id="imbal-sim-base-side" class="kite-select">
+                          <option value="BUY">BUY (MOC)</option>
+                          <option value="SELL">SELL (MOC)</option>
+                        </select>
+                      </label>
+                      <label class="field-label">BASE IMB SHS
+                        <input id="imbal-sim-base-qty" class="kite-input tabular-nums" type="number" min="1" step="1" value="150000" required />
+                      </label>
+                      <label class="field-label">D-QUOTE SIDE
+                        <select id="imbal-sim-dq-side" class="kite-select">
+                          <option value="SELL" selected>SELL</option>
+                          <option value="BUY">BUY</option>
+                        </select>
+                      </label>
+                    </div>
+                    <div class="form-row-3">
+                      <label class="field-label">D-QUOTE QTY
+                        <input id="imbal-sim-dq-qty" class="kite-input tabular-nums" type="number" min="1" step="1" value="100000" required />
+                      </label>
+                      <label class="field-label">D-QUOTE LIMIT
+                        <input id="imbal-sim-dq-limit" class="kite-input tabular-nums" type="number" step="0.01" min="0.01" value="246.00" required />
+                      </label>
+                      <div class="field-label" style="justify-content:flex-end">
+                        <button id="imbal-sim-run-btn" class="primary-amber-btn" type="submit">SIMULATE CLEAR</button>
+                      </div>
+                    </div>
+                  </form>
+                  <div id="imbal-sim-result" class="imbal-sim-result muted mono">Submit to compute Rule 7.35P clearing price, paired shares, residual imbalance, and collar clamp state.</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 9: NET (RELATED COMPANIES NETWORK GRAPH) -->
+      <section id="view-NET" class="panel-view" data-view-panel="NET">
+        <div class="panel-toolbar">
+          <div class="toolbar-group">
+            <span class="toolbar-title">RELATED COMPANIES NETWORK // VIS.JS</span>
+            <input
+              id="net-symbol-input"
+              class="kite-input"
+              type="text"
+              spellcheck="false"
+              placeholder="Ticker (e.g. NVDA)"
+              aria-label="Root ticker for related companies network"
+              style="width:110px;text-transform:uppercase"
+            />
+            <select id="net-depth-select" class="toolbar-select" aria-label="Network Depth">
+              <option value="1" selected>1-Hop</option>
+              <option value="2">2-Hop</option>
+            </select>
+            <select id="net-max-peers-select" class="toolbar-select" aria-label="Max Peers">
+              <option value="6">6 Peers</option>
+              <option value="10" selected>10 Peers</option>
+              <option value="15">15 Peers</option>
+            </select>
+            <select id="net-layout-select" class="toolbar-select" aria-label="Graph Layout">
+              <option value="forceAtlas2Based" selected>forceAtlas2Based</option>
+              <option value="barnesHut">barnesHut</option>
+              <option value="hierarchical">hierarchical</option>
+            </select>
+          </div>
+          <div class="toolbar-group">
+            <button id="net-enrich-btn" class="toggle-btn" type="button" title="Toggle Massive metadata enrichment (market cap, SIC, exchange)">
+              ENRICH: OFF
+            </button>
+            <button id="net-physics-btn" class="toggle-btn active" type="button" title="Toggle graph physics simulation">
+              PHYSICS: ON
+            </button>
+            <button id="net-fit-btn" class="action-btn-sm" type="button" title="Fit graph to viewport">FIT</button>
+            <button id="net-build-btn" class="primary-amber-btn" type="button">BUILD GRAPH</button>
+          </div>
+        </div>
+        <div id="net-status-banner" class="net-status-banner net-source-none">
+          SOURCE: -- &middot; Open <strong>9 NET</strong> or click <strong>BUILD GRAPH</strong> to map related companies.
+        </div>
+        <div id="net-scroll" class="panel-scroll">
+          <div id="net-kpi-strip" class="net-kpi-grid"></div>
+          <div class="net-split">
+            <div class="card net-canvas-card">
+              <div class="card-header">
+                <span>INTERACTIVE PEER RELATIONSHIP GRAPH</span>
+                <span id="net-canvas-meta" class="muted">CLICK: INSPECT &middot; DOUBLE-CLICK: RE-CENTER</span>
+              </div>
+              <div class="net-canvas-wrap">
+                <div id="vis-network-canvas" class="net-canvas"></div>
+                <div class="net-legend" aria-label="Network legend">
+                  <span class="net-legend-item"><span class="net-dot net-dot-root"></span> Root</span>
+                  <span class="net-legend-item"><span class="net-dot net-dot-hop1"></span> 1-Hop</span>
+                  <span class="net-legend-item"><span class="net-dot net-dot-hop2"></span> 2-Hop</span>
+                  <span class="net-legend-item"><span class="net-line net-line-mutual"></span> Mutual</span>
+                  <span class="net-legend-item"><span class="net-line net-line-oneway"></span> One-Way &rarr;</span>
+                  <span class="net-legend-item"><span class="net-line net-line-hop2"></span> 2-Hop (Dashed)</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="net-side-col">
+              <div class="card net-inspector">
+                <div class="card-header">
+                  <span>SELECTED NODE INSPECTOR</span>
+                  <span id="net-inspector-sym" class="amber">--</span>
+                </div>
+                <div id="net-inspector-body" class="card-body">
+                  <div class="placeholder-box">Build a graph and click any node to inspect metadata, SIC industry, and peer connections.</div>
+                </div>
+              </div>
+
+              <div class="card net-peer-list">
+                <div class="card-header">
+                  <span>RANKED PEER LIST</span>
+                  <span id="net-peer-count" class="muted">0 PEERS</span>
+                </div>
+                <div id="net-peer-table-body" class="table-wrap net-peer-scroll">
+                  <div class="placeholder-box">No peers loaded yet.</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <!-- INDIA KITE TUI WORKSPACE 2: 5-LEVEL DEPTH & QUOTE -->
       <section id="view-IN_DEPTH" class="panel-view" data-view-panel="IN_DEPTH">
         <div class="panel-toolbar">
@@ -513,7 +715,7 @@
     <footer class="statusbar" role="contentinfo">
       <div class="status-left">
         <span class="kbd-hint"><kbd>Ctrl+K</kbd> / <kbd>/</kbd> Palette</span>
-        <span id="kbd-panels-hint" class="kbd-hint"><kbd>1</kbd>-<kbd>7</kbd> Panels</span>
+        <span id="kbd-panels-hint" class="kbd-hint"><kbd>1</kbd>-<kbd>9</kbd> Panels</span>
         <span class="kbd-hint"><kbd>b</kbd>/<kbd>s</kbd> Dry-Run</span>
         <span class="kbd-hint"><kbd>Esc</kbd> Blur</span>
       </div>

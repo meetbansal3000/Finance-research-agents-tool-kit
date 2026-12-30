@@ -47,12 +47,16 @@ EXPECTED_TOOL_NAMES = [
     "kite_portfolio_snapshot",
     "kite_option_chain",
     "kite_order_dry_run",
+    "nyse_imbalance_snapshot",
+    "nyse_imbalance_symbol",
+    "nyse_clearing_price_calc",
+    "related_companies_network",
 ]
 
 
 def test_mcp_tools_list_specifications():
-    """Verify that all 24 institutional tools are correctly registered with valid MCP schemas."""
-    assert len(MCP_TOOLS) == 24
+    """Verify that all 28 institutional tools are correctly registered with valid MCP schemas."""
+    assert len(MCP_TOOLS) == 28
     names = [t["name"] for t in MCP_TOOLS]
     for expected in EXPECTED_TOOL_NAMES:
         assert expected in names
@@ -68,7 +72,7 @@ def test_mcp_tools_list_specifications():
 
 def test_openai_groq_schema_specifications():
     """Verify that FINANCIAL_TOOLS_SCHEMA conforms to OpenAI & Groq tool calling specification."""
-    assert len(FINANCIAL_TOOLS_SCHEMA) == 24
+    assert len(FINANCIAL_TOOLS_SCHEMA) == 28
     for tool_entry in FINANCIAL_TOOLS_SCHEMA:
         assert tool_entry["type"] == "function"
         fn = tool_entry["function"]
@@ -98,7 +102,7 @@ def test_mcp_protocol_handshake_lifecycle():
     # 4. Tools list
     list_res = process_message({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}})
     assert list_res["id"] == 3
-    assert len(list_res["result"]["tools"]) == 24
+    assert len(list_res["result"]["tools"]) == 28
 
     # 5. Method not found error
     err_res = process_message({"jsonrpc": "2.0", "id": 4, "method": "unsupported_method"})
